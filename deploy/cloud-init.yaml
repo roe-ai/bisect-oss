@@ -1,0 +1,106 @@
+#cloud-config
+# DigitalOcean Droplet bootstrap for bisect (Ubuntu 24.04 LTS, x86_64, 4 vCPU / 8 GB RAM)
+package_update: true
+package_upgrade: true
+
+packages:
+  - ca-certificates
+  - curl
+  - fail2ban
+  - git
+  - gnupg
+  - jq
+  - ufw
+  - unattended-upgrades
+
+users:
+  - name: deploy
+    groups: [sudo]
+    shell: /bin/bash
+    sudo: ["ALL=(ALL) NOPASSWD:ALL"]
+
+write_files:
+  - path: /etc/ssh/sshd_config.d/99-bisect-hardening.conf
+    permissions: "0644"
+    content: |
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+      PermitRootLogin prohibit-password
+      PubkeyAuthentication yes
+
+  - path: /etc/apt/apt.conf.d/20auto-upgrades
+    permissions: "0644"
+    content: |
+      APT::Periodic::Update-Package-Lists "1";
+      APT::Periodic::Unattended-Upgrade "1";
+
+  - path: /usr/local/bin/bisect-backup.sh
+    permissions: "0750"
+    content: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      APP_DIR="/opt/bisect"
+      BACKUP_DIR="${APP_DIR}/backups"
+      mkdir -p "${BACKUP_DIR}"
+      set -a
+      # shellcheck disable=SC1091
+      source "${APP_DIR}/.env"
+      set +a
+      TS="$(date -u +%Y%m%dT%H%M%SZ)"
+      OUT="${BACKUP_DIR}/bisect-${TS}.dump"
+      docker compose -f "${APP_DIR}/docker-compose.prod.yml" exec -T postgres \
+        pg_dump -U "${POSTGRES_USER:-bisect}" -d "${POSTGRES_DB:-bisect}" -Fc > "${OUT}"
+      chmod 0600 "${OUT}"
+      find "${BACKUP_DIR}" -name 'bisect-*.dump' -type f -mtime +14 -delete
+
+  - path: /etc/cron.d/bisect-backup
+    permissions: "0644"
+    content: |
+      15 3 * * * root /usr/local/bin/bisect-backup.sh >> /var/log/bisect-backup.log 2>&1
+
+runcmd:
+  # Copy root's DigitalOcean SSH authorized_keys to the deploy user
+  - |
+    if [ -f /root/.ssh/authorized_keys ]; then
+      install -d -m 0700 -o deploy -g deploy /home/deploy/.ssh
+      install -m 0600 -o deploy -g deploy /root/.ssh/authorized_keys /home/deploy/.ssh/authorized_keys
+    fi
+
+  # 2 GB swapfile cushion for git fetches and image builds
+  - |
+    if [ ! -f /swapfile ]; then
+      fallocate -l 2G /swapfile
+      chmod 0600 /swapfile
+      mkswap /swapfile
+      swapon /swapfile
+      echo '/swapfile none swap sw 0 0' >> /etc/fstab
+    fi
+
+  # Install official Docker Engine + Compose plugin
+  - install -m 0755 -d /etc/apt/keyrings
+  - curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+  - chmod a+r /etc/apt/keyrings/docker.asc
+  - |
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] \
+    https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "${VERSION_CODENAME}") stable" \
+    > /etc/apt/sources.list.d/docker.list
+  - apt-get update
+  - apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+  - usermod -aG docker deploy
+  - systemctl enable --now docker
+
+  # Application directories
+  - install -d -m 0755 -o deploy -g deploy /opt/bisect
+  - install -d -m 0700 -o deploy -g deploy /opt/bisect/secrets /opt/bisect/backups
+
+  # Host firewall (tighten SSH further via DigitalOcean Cloud Firewall or Tailscale)
+  - ufw default deny incoming
+  - ufw default allow outgoing
+  - ufw allow 22/tcp
+  - ufw allow 80/tcp
+  - ufw allow 443/tcp
+  - ufw allow 443/udp
+  - ufw --force enable
+
+  - systemctl enable --now fail2ban
+  - systemctl reload ssh.service 2>/dev/null || systemctl restart ssh.socket 2>/dev/null || true

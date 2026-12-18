@@ -1,0 +1,56 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-bisect}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-bisect}
+      POSTGRES_DB: ${POSTGRES_DB:-bisect}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-bisect} -d ${POSTGRES_DB:-bisect}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build:
+      context: ./api
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-bisect}:${POSTGRES_PASSWORD:-bisect}@postgres:5432/${POSTGRES_DB:-bisect}
+      BISECT_DATA_DIR: /data/bisect
+      BISECT_KB_DIR: /data/roe-kb
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - bisect_data:/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["sh", "-c", "alembic upgrade head && uvicorn roe_bisect.server.app:app --host 0.0.0.0 --port 8000"]
+
+  web:
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+      args:
+        BISECT_API_INTERNAL_URL: http://api:8000
+    restart: unless-stopped
+    environment:
+      BISECT_API_INTERNAL_URL: http://api:8000
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      - api
+
+volumes:
+  pgdata:
+  bisect_data:

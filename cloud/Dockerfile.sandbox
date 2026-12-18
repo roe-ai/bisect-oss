@@ -1,0 +1,4 @@
+# Matching Cloudflare Sandbox SDK stable image (0.12.14) for isolated autofix verification.
+# Ephemeral sandboxes run untrusted repository test commands and NEVER receive platform secrets
+# (DATABASE_URL, GitHub App PEM, Stripe keys, BISECT_ENCRYPTION_KEYS, or R2 credentials).
+FROM docker.io/cloudflare/sandbox:0.12.14

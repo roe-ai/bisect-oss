@@ -1,0 +1,195 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "bisect-cloud",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-08",
+  "compatibility_flags": ["nodejs_compat"],
+
+  // Workers Logs & Traces for production observability
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.1
+    }
+  },
+
+  // Cloudflare D1: primary 100% Cloudflare SQLite database.
+  // Provision via `npx wrangler d1 create bisect-db`, paste the returned UUID into
+  // `database_id`, and apply `migrations/` via `npx wrangler d1 migrations apply bisect-db --remote`.
+  // `BisectApiContainer` reaches D1 in-process via `d1+http://d1.bisect.internal/query`
+  // (intercepted by `@cloudflare/containers` `outboundByHost` with zero public internet hop).
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "bisect-db",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+
+  // Cloudflare Containers:
+  // 1. BisectApiContainer runs the exact same Python bisect-api image (`../api/Dockerfile`),
+  //    built lean (INCLUDE_NODE_MERMAID=false) on `standard-2`
+  //    (1 vCPU / 6 GiB RAM / 12 GB disk) multiplexing 10-25 concurrent asyncio PR reviews
+  //    per container and sleeping after 2m idle.
+  //    Scale `max_instances` upward as active orgs grow (e.g. 20 -> 100+).
+  // 2. BisectWebContainer runs the standalone Next.js dashboard (`../web/Dockerfile`) on
+  //    `basic` (1/4 vCPU / 1 GiB RAM), port 3000, sleeping after 5m idle with zero internet egress.
+  // 3. Sandbox runs ephemeral @cloudflare/sandbox (0.12.14) Linux containers for untrusted
+  //    autofix test verification with zero platform secrets.
+  "containers": [
+    {
+      "class_name": "BisectApiContainer",
+      "image": "../api/Dockerfile",
+      "image_build_context": "../api",
+      "image_vars": {
+        "INCLUDE_NODE_MERMAID": "false"
+      },
+      "instance_type": "standard-2",
+      "max_instances": 20
+    },
+    {
+      "class_name": "BisectWebContainer",
+      "image": "../web/Dockerfile",
+      "image_build_context": "../web",
+      "instance_type": "basic",
+      "max_instances": 5
+    },
+    {
+      "class_name": "Sandbox",
+      "image": "./Dockerfile.sandbox",
+      "instance_type": "basic",
+      "max_instances": 10
+    }
+  ],
+
+  // Durable Objects:
+  // - ORG_COORDINATOR: per-org SQLite DO for hibernated WebSocket/SSE fan-out,
+  //   atomic daily PR quota (20 * paid_seats), in-flight concurrency guard, and staggered Alarms.
+  // - BISECT_API_CONTAINER: Container-enabled DO hosting multiplexed FastAPI + review workers.
+  // - BISECT_WEB_CONTAINER: Container-enabled DO hosting the standalone Next.js dashboard + Mermaid validator.
+  // - SANDBOX: @cloudflare/sandbox DO for isolated autofix verification.
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "ORG_COORDINATOR",
+        "class_name": "OrgCoordinator"
+      },
+      {
+        "name": "BISECT_API_CONTAINER",
+        "class_name": "BisectApiContainer"
+      },
+      {
+        "name": "BISECT_WEB_CONTAINER",
+        "class_name": "BisectWebContainer"
+      },
+      {
+        "name": "SANDBOX",
+        "class_name": "Sandbox"
+      }
+    ]
+  },
+
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "OrgCoordinator",
+        "BisectApiContainer",
+        "Sandbox"
+      ]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": [
+        "BisectWebContainer"
+      ]
+    }
+  ],
+
+  // Cloudflare Queues: decouple GitHub webhook ingestion (<2ms 202 Accepted) and scheduled
+  // maintenance from container job execution with automatic retry + dead-letter queue.
+  "queues": {
+    "producers": [
+      {
+        "binding": "JOB_QUEUE",
+        "queue": "bisect-jobs"
+      }
+    ],
+    "consumers": [
+      {
+        "queue": "bisect-jobs",
+        "max_batch_size": 10,
+        "max_batch_timeout": 5,
+        "max_retries": 3,
+        "dead_letter_queue": "bisect-jobs-dlq"
+      }
+    ]
+  },
+
+  // Cloudflare R2 (OPTIONAL): git mirror bundles (`mirrors/{org_id}/{repo_id}.bundle.gz`),
+  // oversized >96 KiB webhook offloading, and offloaded review traces.
+  // All Worker and container code treats `MIRROR_R2` as optional: if R2 is not yet enabled
+  // on your Cloudflare account, comment out this `r2_buckets` block before `npm run deploy`.
+  "r2_buckets": [
+    {
+      "binding": "MIRROR_R2",
+      "bucket_name": "bisect-artifacts"
+    }
+  ],
+
+  // Hyperdrive (optional scale-out alternative for external Postgres / Neon):
+  // Provision via:
+  //   npx wrangler hyperdrive create bisect-pg --connection-string="$PG_DATABASE_URL"
+  // Then uncomment and paste the returned ID below, and set `DATABASE_URL` as a Wrangler secret.
+  // "hyperdrive": [
+  //   {
+  //     "binding": "HYPERDRIVE",
+  //     "id": "<YOUR_HYPERDRIVE_CONFIG_ID>"
+  //   }
+  // ],
+
+  // Non-secret runtime configuration.
+  // Required secrets for multi-tenant Free Cloud (`npx wrangler secret put <NAME>`, NEVER commit):
+  //   - BISECT_INTERNAL_DISPATCH_SECRET   (shared secret between Worker, D1 bridge, and bisect-api /internal/*)
+  //   - GITHUB_WEBHOOK_SECRET             (GitHub App webhook HMAC-SHA256 secret)
+  //   - BISECT_ENCRYPTION_KEYS            (comma-separated Fernet keys for BYOK provider secrets)
+  //   - BISECT_SESSION_SECRET             (64-hex session signing key)
+  //   - GITHUB_APP_ID                     (Hosted GitHub App ID)
+  //   - GITHUB_APP_PRIVATE_KEY_PEM        (Hosted GitHub App private key PEM, e.g. `wrangler secret put GITHUB_APP_PRIVATE_KEY_PEM < app.pem`)
+  //   - GITHUB_OAUTH_CLIENT_ID            (GitHub App OAuth client ID)
+  //   - GITHUB_OAUTH_CLIENT_SECRET        (GitHub App OAuth client secret)
+  // Optional secrets (omit for 100% Free Cloudflare D1 mode without R2 or Stripe):
+  //   - BISECT_STRIPE_SECRET_KEY          (only if setting BISECT_BILLING_ENABLED=true)
+  //   - BISECT_STRIPE_WEBHOOK_SECRET      (only if setting BISECT_BILLING_ENABLED=true)
+  //   - BISECT_STRIPE_TEAM_PRICE_ID       (only if setting BISECT_BILLING_ENABLED=true)
+  //   - BISECT_CF_SAAS_API_TOKEN          (Cloudflare scoped API token: SSL & Certificates Edit on SaaS zone)
+  //   - DATABASE_URL                      (optional external Postgres URL; defaults to D1 `d1+http://d1.bisect.internal/query`)
+  //   - BISECT_R2_ENDPOINT_URL            (https://<account-id>.r2.cloudflarestorage.com)
+  //   - BISECT_R2_BUCKET                  (bisect-artifacts)
+  //   - BISECT_R2_ACCESS_KEY_ID           (R2 S3 API token access key ID)
+  //   - BISECT_R2_SECRET_ACCESS_KEY       (R2 S3 API token secret access key)
+  "vars": {
+    // Empty WEB_ORIGIN routes UI traffic to `BisectWebContainer` (100% Cloudflare).
+    // Set an explicit URL only if hosting the Next.js frontend externally.
+    "WEB_ORIGIN": "",
+    "BISECT_DEPLOYMENT_MODE": "saas",
+    "BISECT_BILLING_ENABLED": "false",
+    "BISECT_SAAS_FREE_DAILY_PR_LIMIT": "1000",
+    "SAAS_DAILY_PRS_PER_SEAT": "20",
+    "SAAS_MAX_CONCURRENT_JOBS_PER_ORG": "8",
+    "CONTAINER_POOL_SIZE": "4",
+    // Empty coordinator & sandbox URLs default to in-process `outboundByHost` virtual hosts:
+    // `http://coordinator.bisect.internal` and `http://sandbox.bisect.internal`.
+    "BISECT_CLOUDFLARE_COORDINATOR_URL": "",
+    "BISECT_SANDBOX_RUNNER_URL": "",
+    // Optional Cloudflare for SaaS custom hostnames: set your SaaS zone ID and fallback origin.
+    "BISECT_CF_SAAS_ZONE_ID": "",
+    "BISECT_CF_SAAS_FALLBACK_ORIGIN": ""
+  }
+}

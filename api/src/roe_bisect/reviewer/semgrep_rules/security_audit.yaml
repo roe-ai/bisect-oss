@@ -1,0 +1,85 @@
+rules:
+  - id: bisect.audit.python.weak-hash-for-security
+    languages: [python]
+    severity: WARNING
+    message: "Weak cryptographic hash (`md5` or `sha1`) called without `usedforsecurity=False`; confirm it is not used for auth, tokens, or signatures (CWE-328)."
+    metadata:
+      cwe: "CWE-328"
+      category: security
+    pattern-either:
+      - patterns:
+          - pattern: hashlib.md5(...)
+          - pattern-not: hashlib.md5(..., usedforsecurity=False)
+      - patterns:
+          - pattern: hashlib.sha1(...)
+          - pattern-not: hashlib.sha1(..., usedforsecurity=False)
+
+  - id: bisect.audit.python.flask-or-uvicorn-debug-all-interfaces
+    languages: [python]
+    severity: ERROR
+    message: "Web server started with `debug=True`; ensure debug mode is never enabled in production (CWE-489)."
+    metadata:
+      cwe: "CWE-489"
+      category: security
+    pattern-either:
+      - pattern: $APP.run(..., debug=True, ...)
+      - pattern: DEBUG = True
+
+  - id: bisect.audit.python.cors-wildcard-with-credentials
+    languages: [python]
+    severity: ERROR
+    message: "CORS configured with wildcard origin alongside `allow_credentials=True`, allowing arbitrary origins to make credentialed requests (CWE-942)."
+    metadata:
+      cwe: "CWE-942"
+      category: security
+    patterns:
+      - pattern: $APP.add_middleware(CORSMiddleware, ..., allow_origins=["*"], ..., allow_credentials=True, ...)
+
+  - id: bisect.audit.python.tempfile-mktemp
+    languages: [python]
+    severity: WARNING
+    message: "`tempfile.mktemp()` is vulnerable to TOCTOU race conditions; use `NamedTemporaryFile` or `mkstemp` (CWE-377)."
+    metadata:
+      cwe: "CWE-377"
+      category: security
+    pattern: tempfile.mktemp(...)
+
+  - id: bisect.audit.python.tarfile-extractall-unsafe
+    languages: [python]
+    severity: ERROR
+    message: "`tarfile.extractall()` without `filter=` risks path traversal (TarSlip) on untrusted archives (CWE-22)."
+    metadata:
+      cwe: "CWE-22"
+      category: security
+    patterns:
+      - pattern: $TAR.extractall(...)
+      - pattern-not: $TAR.extractall(..., filter=$F, ...)
+
+  - id: bisect.audit.ts.reject-unauthorized-false
+    languages: [typescript, javascript]
+    severity: ERROR
+    message: "TLS certificate verification disabled via `rejectUnauthorized: false` (CWE-295)."
+    metadata:
+      cwe: "CWE-295"
+      category: security
+    pattern: "{..., rejectUnauthorized: false, ...}"
+
+  - id: bisect.audit.ts.innerhtml-assignment
+    languages: [typescript, javascript]
+    severity: ERROR
+    message: "Direct `.innerHTML` assignment risks DOM XSS if value is not strictly sanitized (CWE-79)."
+    metadata:
+      cwe: "CWE-79"
+      category: security
+    patterns:
+      - pattern: $EL.innerHTML = $VAL
+      - pattern-not: $EL.innerHTML = ""
+
+  - id: bisect.audit.go.tls-insecure-skip-verify
+    languages: [go]
+    severity: ERROR
+    message: "`InsecureSkipVerify: true` disables TLS certificate validation (CWE-295)."
+    metadata:
+      cwe: "CWE-295"
+      category: security
+    pattern: "tls.Config{..., InsecureSkipVerify: true, ...}"

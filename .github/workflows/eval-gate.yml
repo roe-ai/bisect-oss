@@ -1,0 +1,92 @@
+name: Bisect Eval & Quality Gate
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: eval-gate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend-eval-gate:
+    name: Backend Tests, Lint & Eval Gate
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: api
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: uv sync --frozen --extra dev
+      - name: Configure git identity for tests
+        run: |
+          git config --global user.name "Bisect CI"
+          git config --global user.email "ci@users.noreply.github.com"
+          git config --global init.defaultBranch main
+      - name: Run pytest
+        run: uv run pytest -q
+      - name: Run ruff lint
+        run: uv run ruff check src/ tests/
+      - name: Verify single Alembic head
+        run: |
+          HEADS=$(uv run alembic heads | grep -c "(head)" || true)
+          test "$HEADS" -eq 1
+      - name: Run deterministic eval regression gate
+        run: uv run roe-bisect eval-gate
+
+  frontend-build-gate:
+    name: Frontend Typecheck, Build & UI Primitives Gate
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+      - name: TypeScript check & production build
+        run: npx tsc --noEmit && npm run build
+      - name: Verify no raw select or checkbox outside ui.tsx
+        run: |
+          BAD=$(grep -rn '<select\|type="checkbox"' src/ | grep -v '^src/components/ui.tsx:' || true)
+          if [ -n "$BAD" ]; then
+            echo "Disallowed raw <select> or type=\"checkbox\" found:"
+            echo "$BAD"
+            exit 1
+          fi
+
+  cloud-gate:
+    name: Cloudflare Worker Tests & Typecheck
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: cloud
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: cloud/package-lock.json
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Run vitest
+        run: npm test
+      - name: TypeScript check
+        run: npx tsc --noEmit

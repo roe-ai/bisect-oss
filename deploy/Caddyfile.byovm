@@ -1,0 +1,62 @@
+{$BISECT_DOMAIN} {
+	@compressible {
+		not path /api/pulls/stream /api/mcp*
+	}
+	encode @compressible zstd gzip
+
+	header {
+		-Server
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+	}
+
+	# Never expose container-internal endpoints (Mermaid validator, internal job dispatch) publicly.
+	handle /internal/* {
+		respond 404
+	}
+
+	# GitHub, incident (Sentry/Datadog), and Slack webhooks (HMAC-verified inside FastAPI)
+	handle /webhooks/* {
+		request_body {
+			max_size 25MB
+		}
+		reverse_proxy api:8000
+	}
+
+	# Unbuffered SSE stream for live PR review queue updates
+	handle /api/pulls/stream {
+		reverse_proxy api:8000 {
+			flush_interval -1
+		}
+	}
+
+	# Streamable HTTP MCP endpoints
+	handle /api/mcp* {
+		reverse_proxy api:8000 {
+			flush_interval -1
+		}
+	}
+
+	# Dashboard API, OAuth, and setup wizard backend
+	handle /api/* {
+		reverse_proxy api:8000
+	}
+
+	handle /healthz {
+		reverse_proxy api:8000
+	}
+
+	# Next.js web application
+	handle {
+		@web_non_immutable {
+			not path /_next/static/* /_next/image* /icon.svg /favicon.ico
+		}
+		header @web_non_immutable {
+			defer
+			Cache-Control "no-cache, must-revalidate"
+		}
+		reverse_proxy web:3000
+	}
+}

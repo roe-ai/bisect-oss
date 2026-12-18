@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+dist/
+build/
+
+# Node / Next.js
+node_modules/
+.next/
+out/
+
+# Local runtime state & secrets
+.env
+.env.local
+.data/
+secrets/
+backups/
+mirrors/
+worktrees/
+eval_output/
+*.pem
+*.log
+.DS_Store

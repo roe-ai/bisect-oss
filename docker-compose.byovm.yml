@@ -1,0 +1,121 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-bisect}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-bisect}
+    command:
+      - postgres
+      - -c
+      - shared_buffers=128MB
+      - -c
+      - max_connections=100
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-bisect} -d ${POSTGRES_DB:-bisect}"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  api:
+    image: ${BISECT_API_IMAGE:-ghcr.io/roe-ai/bisect-oss-api:latest}
+    pull_policy: missing
+    build:
+      context: ./api
+      dockerfile: Dockerfile
+      target: oss
+      args:
+        INCLUDE_NODE_MERMAID: "false"
+    restart: unless-stopped
+    stop_grace_period: 45s
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-bisect}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-bisect}
+      BISECT_DB_POOL_SIZE: "${BISECT_DB_POOL_SIZE:-10}"
+      BISECT_DB_MAX_OVERFLOW: "${BISECT_DB_MAX_OVERFLOW:-10}"
+      BISECT_DEPLOYMENT_MODE: "${BISECT_DEPLOYMENT_MODE:-self_hosted}"
+      BISECT_BACKEND: "gemini-api"
+      BISECT_ENABLE_AGY: "false"
+      BISECT_DATA_DIR: /data/bisect
+      BISECT_KB_DIR: /data/kb
+      BISECT_PUBLIC_URL: ${BISECT_PUBLIC_URL:-https://${BISECT_DOMAIN:?Set BISECT_DOMAIN in .env}}
+      CORS_ORIGINS: ${CORS_ORIGINS:-https://${BISECT_DOMAIN:?Set BISECT_DOMAIN in .env}}
+      BISECT_REQUIRE_AUTH: "${BISECT_REQUIRE_AUTH:-true}"
+      BISECT_COOKIE_SECURE: "${BISECT_COOKIE_SECURE:-true}"
+      BISECT_WORKER_CONCURRENCY: "${BISECT_WORKER_CONCURRENCY:-4}"
+      BISECT_MERMAID_VALIDATOR_URL: ${BISECT_MERMAID_VALIDATOR_URL:-http://web:3000/internal/validate-mermaid}
+    volumes:
+      - bisect_data:/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command:
+      - sh
+      - -c
+      - alembic upgrade head && exec bisect serve-all --host 0.0.0.0 --port 8000
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+
+  web:
+    image: ${BISECT_WEB_IMAGE:-ghcr.io/roe-ai/bisect-oss-web:latest}
+    pull_policy: missing
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+      args:
+        BISECT_API_INTERNAL_URL: http://api:8000
+    restart: unless-stopped
+    stop_grace_period: 20s
+    environment:
+      BISECT_API_INTERNAL_URL: http://api:8000
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3000/login').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+      interval: 5s
+      timeout: 3s
+      retries: 15
+      start_period: 10s
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      BISECT_DOMAIN: ${BISECT_DOMAIN:?Set BISECT_DOMAIN in .env}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./deploy/Caddyfile.byovm:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      api:
+        condition: service_healthy
+      web:
+        condition: service_started
+
+volumes:
+  pgdata:
+  bisect_data:
+  caddy_data:
+  caddy_config:

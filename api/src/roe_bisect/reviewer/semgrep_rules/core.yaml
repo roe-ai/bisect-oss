@@ -1,0 +1,181 @@
+rules:
+  - id: bisect.python.sql-fstring
+    languages: [python]
+    severity: ERROR
+    message: Raw SQL executed with an interpolated f-string; use bound parameters (CWE-89).
+    metadata:
+      cwe: "CWE-89"
+      category: security
+    patterns:
+      - pattern-either:
+          - pattern: $CURSOR.execute(f"...", ...)
+          - pattern: $CURSOR.executemany(f"...", ...)
+          - pattern: sqlalchemy.text(f"...")
+          - pattern: text(f"...")
+
+  - id: bisect.python.sql-format-or-percent
+    languages: [python]
+    severity: ERROR
+    message: Raw SQL built with `.format()` or `%` formatting; use parameterized queries (CWE-89).
+    metadata:
+      cwe: "CWE-89"
+      category: security
+    pattern-either:
+      - pattern: $CURSOR.execute($SQL.format(...), ...)
+      - pattern: $CURSOR.execute($SQL % $ARGS, ...)
+      - pattern: text($SQL.format(...))
+
+  - id: bisect.python.django-raw-sql
+    languages: [python]
+    severity: ERROR
+    message: Django `.raw()` or `.extra()` called with formatted SQL string; bind params instead (CWE-89).
+    metadata:
+      cwe: "CWE-89"
+      category: security
+    pattern-either:
+      - pattern: $MODEL.objects.raw(f"...", ...)
+      - pattern: $MODEL.objects.raw($SQL.format(...), ...)
+      - pattern: $QS.extra(where=[f"..."], ...)
+
+  - id: bisect.python.django-mark-safe-dynamic
+    languages: [python]
+    severity: ERROR
+    message: "`mark_safe()` called with a dynamic value; prefer `format_html()` to prevent XSS (CWE-79)."
+    metadata:
+      cwe: "CWE-79"
+      category: security
+    patterns:
+      - pattern: mark_safe($X)
+      - pattern-not: mark_safe("...")
+
+  - id: bisect.python.subprocess-shell-true
+    languages: [python]
+    severity: ERROR
+    message: Subprocess invoked with `shell=True` or `os.system()`; pass an argv list to prevent command injection (CWE-78).
+    metadata:
+      cwe: "CWE-78"
+      category: security
+    pattern-either:
+      - pattern: subprocess.run(..., shell=True, ...)
+      - pattern: subprocess.Popen(..., shell=True, ...)
+      - pattern: subprocess.call(..., shell=True, ...)
+      - pattern: subprocess.check_output(..., shell=True, ...)
+      - pattern: subprocess.check_call(..., shell=True, ...)
+      - pattern: os.system(...)
+
+  - id: bisect.python.unsafe-deserialization-or-eval
+    languages: [python]
+    severity: ERROR
+    message: Unsafe dynamic evaluation or deserialization (`pickle`, `eval`, `exec`, or `yaml.load` without SafeLoader) (CWE-502/CWE-95). If a custom YAML SafeLoader subclass is passed, also check whether alias or `<<:` merge-key expansion runs before any node/size limit (CWE-776).
+    metadata:
+      cwe: "CWE-502"
+      category: security
+    pattern-either:
+      - pattern: pickle.loads(...)
+      - pattern: pickle.load(...)
+      - pattern: eval(...)
+      - pattern: exec(...)
+      - patterns:
+          - pattern: yaml.load($DATA, ...)
+          - pattern-not: yaml.load($DATA, Loader=yaml.SafeLoader, ...)
+          - pattern-not: yaml.load($DATA, Loader=yaml.CSafeLoader, ...)
+          - pattern-not: yaml.load($DATA, Loader=SafeLoader, ...)
+
+  - id: bisect.python.http-missing-timeout
+    languages: [python]
+    severity: WARNING
+    message: Outbound HTTP request has no explicit `timeout=`, risking hung worker threads/tasks (CWE-1088).
+    metadata:
+      cwe: "CWE-1088"
+      category: reliability
+    pattern-either:
+      - patterns:
+          - pattern: requests.$METHOD($URL, ...)
+          - metavariable-regex:
+              metavariable: $METHOD
+              regex: ^(get|post|put|patch|delete|head|options|request)$
+          - pattern-not: requests.$METHOD($URL, ..., timeout=$T, ...)
+      - patterns:
+          - pattern: httpx.$METHOD($URL, ...)
+          - metavariable-regex:
+              metavariable: $METHOD
+              regex: ^(get|post|put|patch|delete|head|options|request)$
+          - pattern-not: httpx.$METHOD($URL, ..., timeout=$T, ...)
+
+  - id: bisect.python.tls-verify-disabled
+    languages: [python]
+    severity: ERROR
+    message: TLS certificate verification is disabled (`verify=False`) (CWE-295).
+    metadata:
+      cwe: "CWE-295"
+      category: security
+    pattern-either:
+      - pattern: requests.$METHOD(..., verify=False, ...)
+      - pattern: httpx.Client(..., verify=False, ...)
+      - pattern: httpx.AsyncClient(..., verify=False, ...)
+      - pattern: httpx.$METHOD(..., verify=False, ...)
+
+  - id: bisect.python.jwt-signature-unverified
+    languages: [python]
+    severity: ERROR
+    message: JWT decoded with signature verification disabled; verify signatures unless parsing strictly untrusted headers before lookup (CWE-347).
+    metadata:
+      cwe: "CWE-347"
+      category: security
+    pattern: 'jwt.decode(..., options={..., "verify_signature": False, ...}, ...)'
+
+  - id: bisect.python.broad-except-pass
+    languages: [python]
+    severity: WARNING
+    message: Broad exception block silently discards errors via `pass`; verify failures are not hidden unexpectedly (CWE-390).
+    metadata:
+      cwe: "CWE-390"
+      category: reliability
+    pattern: |
+      try:
+        ...
+      except Exception:
+        pass
+
+  - id: bisect.generic.hardcoded-private-key
+    languages: [generic]
+    severity: ERROR
+    message: Possible hardcoded private key material committed in source (CWE-798).
+    metadata:
+      cwe: "CWE-798"
+      category: security
+    pattern-regex: "-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----"
+
+  - id: bisect.ts.dangerously-set-inner-html
+    languages: [typescript, javascript]
+    severity: ERROR
+    message: "`dangerouslySetInnerHTML` used; confirm HTML is strictly sanitized against XSS (CWE-79)."
+    metadata:
+      cwe: "CWE-79"
+      category: security
+    pattern-either:
+      - pattern: '<$EL dangerouslySetInnerHTML={{ __html: $VAL }} />'
+      - pattern: '<$EL dangerouslySetInnerHTML={{ __html: $VAL }}>...</$EL>'
+      - pattern: 'dangerouslySetInnerHTML: { __html: $VAL }'
+
+  - id: bisect.ts.eval-or-function
+    languages: [typescript, javascript]
+    severity: ERROR
+    message: Dynamic code execution via `eval()` or `new Function()` (CWE-95).
+    metadata:
+      cwe: "CWE-95"
+      category: security
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: new Function(...)
+
+  - id: bisect.ts.child-process-exec-template
+    languages: [typescript, javascript]
+    severity: ERROR
+    message: Shell command built with template interpolation in `exec`/`execSync`; use `execFile` with an args array (CWE-78).
+    metadata:
+      cwe: "CWE-78"
+      category: security
+    pattern-either:
+      - pattern: exec(`...${$X}...`, ...)
+      - pattern: execSync(`...${$X}...`, ...)

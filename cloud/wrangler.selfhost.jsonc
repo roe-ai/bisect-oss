@@ -1,0 +1,130 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  // Self-hosted 100% Cloudflare deployment template for Bisect (BYOK, zero external DB, zero VM).
+  // Deploy in one command via `./deploy-selfhost.sh` (or click "Deploy to Cloudflare" from GitHub).
+  "name": "bisect-selfhost",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-08",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    }
+  },
+
+  // Periodic reconciliation, KB refresh, and security/CI audit maintenance tick.
+  "triggers": {
+    "crons": ["*/15 * * * *"]
+  },
+
+  // Serverless SQLite database — auto-provisioned by Deploy to Cloudflare or `./deploy-selfhost.sh`.
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "bisect-db",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+
+  // Lean API-key-only containers scaling to zero when idle.
+  "containers": [
+    {
+      "class_name": "BisectApiContainer",
+      "image": "../api/Dockerfile",
+      "image_build_context": "../api",
+      "image_vars": {
+        "INCLUDE_NODE_MERMAID": "false"
+      },
+      "instance_type": "standard-2",
+      "max_instances": 6
+    },
+    {
+      "class_name": "BisectWebContainer",
+      "image": "../web/Dockerfile",
+      "image_build_context": "../web",
+      "instance_type": "basic",
+      "max_instances": 2
+    },
+    {
+      "class_name": "Sandbox",
+      "image": "./Dockerfile.sandbox",
+      "instance_type": "basic",
+      "max_instances": 4
+    }
+  ],
+
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "ORG_COORDINATOR",
+        "class_name": "OrgCoordinator"
+      },
+      {
+        "name": "BISECT_API_CONTAINER",
+        "class_name": "BisectApiContainer"
+      },
+      {
+        "name": "BISECT_WEB_CONTAINER",
+        "class_name": "BisectWebContainer"
+      },
+      {
+        "name": "SANDBOX",
+        "class_name": "Sandbox"
+      }
+    ]
+  },
+
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "OrgCoordinator",
+        "BisectApiContainer",
+        "Sandbox"
+      ]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": [
+        "BisectWebContainer"
+      ]
+    }
+  ],
+
+  "queues": {
+    "producers": [
+      {
+        "binding": "JOB_QUEUE",
+        "queue": "bisect-jobs"
+      }
+    ],
+    "consumers": [
+      {
+        "queue": "bisect-jobs",
+        "max_batch_size": 10,
+        "max_batch_timeout": 5,
+        "max_retries": 3,
+        "dead_letter_queue": "bisect-jobs-dlq"
+      }
+    ]
+  },
+
+  // Zero manual GitHub App secrets required! Run `./deploy-selfhost.sh` (or set the 4 generated
+  // cryptographic secrets below) and finish setup in the browser at https://<your-worker>/setup.
+  "vars": {
+    "WEB_ORIGIN": "",
+    "BISECT_DEPLOYMENT_MODE": "self_hosted",
+    "BISECT_BILLING_ENABLED": "false",
+    "BISECT_BACKEND": "gemini-api",
+    "SAAS_DAILY_PRS_PER_SEAT": "20",
+    "SAAS_MAX_CONCURRENT_JOBS_PER_ORG": "8",
+    "CONTAINER_POOL_SIZE": "2",
+    "BISECT_CLOUDFLARE_COORDINATOR_URL": "",
+    "BISECT_SANDBOX_RUNNER_URL": ""
+  }
+}

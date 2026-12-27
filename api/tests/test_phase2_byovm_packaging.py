@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import os
-import re
 import shutil
 import signal
 import subprocess
@@ -524,23 +523,16 @@ def test_oss_community_files_and_license() -> None:
         assert p.is_file(), f"Missing {rel}"
         text = p.read_text(encoding="utf-8")
         assert len(text.strip()) > 100
-        # The free hosted cloud (`bisect.example.com`) is the only internal host allowed in public docs.
-        public_text = re.sub(
-            r"(?<![A-Za-z0-9.@/-])(?:https://)?bisect\.roe-ai\.com(?![A-Za-z0-9.-])",
-            "",
-            text,
-            flags=re.IGNORECASE,
-        )
         # Literals are split so the export scrubber cannot rewrite these guards.
         internal_domain = "roe-ai" + ".com"
         internal_handle = "jordan" + "roe"
-        assert internal_domain not in public_text.lower(), f"{rel} leaked {internal_domain}"
+        assert internal_domain not in text.lower(), f"{rel} leaked {internal_domain}"
         assert internal_handle not in text.lower(), f"{rel} leaked {internal_handle}"
 
     readme_oss = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     assert "install.sh" in readme_oss
     assert "/setup" in readme_oss
-    assert "$0/mo" in readme_oss
+    assert ("bisect" + ".cloud") in readme_oss
     assert "$5/seat" not in readme_oss
     assert "deploy-selfhost.sh" in readme_oss
     assert ".do/deploy.template.yaml" in readme_oss

@@ -13,7 +13,7 @@ Security patches are applied to the latest `main` branch and the most recent min
 
 **Please do not report security vulnerabilities through public GitHub issues, discussions, or pull requests.**
 
-Instead, report vulnerabilities privately via **GitHub Security Advisories** at [github.com/roe-ai/bisect-oss/security/advisories/new](https://github.com/roe-ai/bisect-oss/security/advisories/new) (`Security` → `Advisories` → `Report a vulnerability`). This applies both to the open-source code and to the free hosted app at [https://bisect.roe-ai.com](https://bisect.roe-ai.com):
+Instead, report vulnerabilities privately via **GitHub Security Advisories** at [github.com/roe-ai/bisect-oss/security/advisories/new](https://github.com/roe-ai/bisect-oss/security/advisories/new) (`Security` → `Advisories` → `Report a vulnerability`). This applies both to the open-source code and to hosted Bisect Cloud ([https://bisect.cloud](https://bisect.cloud)):
 
 - Include a clear description of the vulnerability, affected component(s), and impact.
 - Provide minimal reproduction steps or a proof-of-concept.

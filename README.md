@@ -1,14 +1,15 @@
 # Bisect
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
-[![Free Hosted Cloud](https://img.shields.io/badge/Hosted-bisect.roe--ai.com-black)](https://bisect.roe-ai.com)
+[![Website](https://img.shields.io/badge/Website-bisect.cloud-black)](https://bisect.cloud)
 
 **Open-source AI code reviewer, codebase Knowledge Base, Security & CI/CD auditor, and MCP pre-review server. Bring Your Own Key (BYOK), with zero token markup.**
 
 Bisect runs multi-turn, tool-augmented pull request reviews with **Google Gemini**, **Anthropic Claude**, or **OpenAI**. The reviews draw on a codebase Knowledge Base, deterministic Semgrep SAST pre-checks, a 5/5 GitHub Check Run gate, and an IDE MCP server for pre-push reviews. It works for **personal GitHub accounts** and **multi-engineer GitHub Organizations**.
 
 - **Source:** [github.com/roe-ai/bisect-oss](https://github.com/roe-ai/bisect-oss)
-- **Free hosted app:** [https://bisect.roe-ai.com](https://bisect.roe-ai.com)
+- **Website:** [https://bisect.cloud](https://bisect.cloud)
+- **Hosted Cloud:** Invite-only — see [bisect.cloud](https://bisect.cloud) for access details
 
 ---
 
@@ -18,23 +19,25 @@ Both paths run the same open-source engine. Either way you bring your own LLM AP
 
 | Option | Best For | Infra Cost | Setup Time |
 | --- | --- | --- | --- |
-| **[Free Hosted Cloud](https://bisect.roe-ai.com)** | No servers: sign in with GitHub, install the App, add your API key | **$0/mo** (BYOK) | ~2 minutes |
 | **Docker VM** (`install.sh`) | Any Linux VM (DigitalOcean Droplet, Hetzner, AWS EC2, home server) | ~$5–$12/mo VM | ~5 minutes |
 | **Cloudflare Workers + Containers** (`cloud/deploy-selfhost.sh`) | Serverless scale-to-zero on your own Cloudflare account (D1 + Queues + Containers, no external DB) | Workers Paid plan + usage | ~5 minutes |
 | **DigitalOcean App Platform** (`.do/deploy.template.yaml`) | Managed PaaS with Managed Postgres + automatic HTTPS, no SSH | ~$12–$25/mo | 1 click |
 | **Railway** (`railway.json`) | Managed containers + Postgres with instant HTTPS | ~$5–$10/mo | ~3 minutes |
+| **[Hosted Cloud (invite-only)](https://bisect.cloud)** | Managed hosting (BYOK, currently invite-only) | $20/mo + BYOK | On invite |
 
 ---
 
-## Option 1: Free Hosted Cloud (BYOK)
+## Option 1: Hosted Cloud (Invite-Only · BYOK)
 
-If you don't want to run servers, databases, TLS, or upgrades, use the hosted app at **[https://bisect.roe-ai.com](https://bisect.roe-ai.com)**:
+Public self-serve sign-ups for hosted Bisect Cloud are currently paused. If you don't want to run your own servers, databases, TLS, or upgrades, visit [bisect.cloud](https://bisect.cloud) to request invite-only hosted access — or self-host the full Apache 2.0 edition today using any option below.
 
-1. **Sign in with GitHub.** This works for solo developers (personal repos) and teams (GitHub Organizations).
+Once invited, setup takes ~2 minutes:
+
+1. **Sign in with GitHub.** Works for solo developers (personal repos) and teams (GitHub Organizations).
 2. **Install the Bisect GitHub App** on your personal account or organization, for all repositories or selected ones. By default it gets read-only source permissions (`Contents: Read`).
 3. **Add your API key (BYOK).** Connect **OpenAI**, **Anthropic Claude**, or **Google Gemini**, optionally set a monthly USD spend cap, then enable repositories.
 
-There are no seat fees, no credit card, no trial expiration, and no markup on LLM tokens. Your API key is encrypted at rest and only used to review your repositories.
+There are no seat fees, no per-review fees, and no markup on LLM tokens. Your API key is encrypted at rest and only used to review your repositories.
 
 ---
 

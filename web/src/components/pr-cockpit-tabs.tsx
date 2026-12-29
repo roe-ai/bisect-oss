@@ -127,6 +127,11 @@ export function PrLiveStrip({
               <span key={`${chk.name}-${idx}`}>{pill}</span>
             );
           })}
+          {(live.checks_total ?? live.checks.length) > 12 && (
+            <span className="tabular inline-flex items-center rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink-muted)]">
+              +{(live.checks_total ?? live.checks.length) - 12} more
+            </span>
+          )}
         </div>
       )}
     </section>
@@ -400,9 +405,22 @@ export function DiffViewerPanel({
     return filteredFiles[0] || files[0] || null;
   }, [files, filteredFiles, selectedFile]);
 
+  const findingsByPath = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const item of detail.findings) {
+      counts.set(item.path, (counts.get(item.path) ?? 0) + 1);
+    }
+    return counts;
+  }, [detail.findings]);
+
   const fileFindings = useMemo(
     () => (activeFile ? detail.findings.filter((f) => f.path === activeFile.filename) : []),
     [activeFile, detail.findings]
+  );
+
+  const patchLines = useMemo(
+    () => (activeFile?.patch ? activeFile.patch.split("\n") : []),
+    [activeFile?.patch]
   );
 
   if (loading) {
@@ -444,15 +462,16 @@ export function DiffViewerPanel({
           placeholder="Filter changed files…"
           wrapperClassName="w-full max-w-xs"
         />
-        <span className="text-[11.5px] text-[var(--ink-muted)]">
-          Showing {filteredFiles.length} of {files.length} files
+        <span className="tabular text-[11.5px] text-[var(--ink-muted)]">
+          Showing {filteredFiles.length} of {live?.changed_files_count ?? files.length} files
+          {live?.files_truncated ? ` (first ${files.length} loaded)` : ""}
         </span>
       </div>
 
       <div className="flex max-h-40 flex-wrap gap-1.5 overflow-y-auto rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-2">
         {filteredFiles.map((f) => {
           const active = activeFile?.filename === f.filename;
-          const count = detail.findings.filter((item) => item.path === f.filename).length;
+          const count = findingsByPath.get(f.filename) ?? 0;
           return (
             <button
               key={f.filename}
@@ -529,22 +548,29 @@ export function DiffViewerPanel({
           )}
 
           {activeFile.patch ? (
-            <pre className="max-h-[420px] overflow-auto p-0 font-mono text-[11.5px] leading-[1.55]">
-              {activeFile.patch.split("\n").map((line, i) => {
-                const cls = line.startsWith("@@")
-                  ? "bg-sky-50 text-sky-800"
-                  : line.startsWith("+")
-                    ? "bg-emerald-50/90 text-emerald-950"
-                    : line.startsWith("-")
-                      ? "bg-rose-50/90 text-rose-950"
-                      : "text-[var(--ink-secondary)]";
-                return (
-                  <div key={i} className={`whitespace-pre px-3.5 ${cls}`}>
-                    {line || " "}
-                  </div>
-                );
-              })}
-            </pre>
+            <>
+              {activeFile.truncated && (
+                <div className="border-b border-[var(--border-hairline)] bg-[var(--p1-soft)] px-3.5 py-1.5 text-[11.5px] text-[var(--p1)]">
+                  Diff patch truncated to 16 KB for fast rendering — view the full file on GitHub.
+                </div>
+              )}
+              <pre className="max-h-[420px] overflow-auto p-0 font-mono text-[11.5px] leading-[1.55]">
+                {patchLines.map((line, i) => {
+                  const cls = line.startsWith("@@")
+                    ? "bg-sky-50 text-sky-800"
+                    : line.startsWith("+")
+                      ? "bg-emerald-50/90 text-emerald-950"
+                      : line.startsWith("-")
+                        ? "bg-rose-50/90 text-rose-950"
+                        : "text-[var(--ink-secondary)]";
+                  return (
+                    <div key={i} className={`whitespace-pre px-3.5 ${cls}`}>
+                      {line || " "}
+                    </div>
+                  );
+                })}
+              </pre>
+            </>
           ) : (
             <EmptyState compact title="Binary file or empty diff patch" />
           )}
@@ -612,6 +638,7 @@ export function PrAgentChatPanel({
         body: JSON.stringify({ question: q, history: historyPayload }),
         signal: ctrl.signal,
         timeoutMs: 90_000,
+        skipCacheInvalidation: true,
       });
       if (ctrl.signal.aborted) return;
       setMessages((prev) => [

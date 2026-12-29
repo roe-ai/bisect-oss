@@ -15,6 +15,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
+  ActiveAuditRunsBanner,
   AuditFindingDrawer,
   AuditFixPacksStrip,
   AuditReposTab,
@@ -367,10 +368,22 @@ export default function CiTestsAuditPage() {
     [repoFilter, categoryTab, actionFilter, riskFilter, statusFilter, bundleFilter, debouncedSearch, offset, pageSize]
   );
 
+  const prevFilterSigRef = useRef<string | null>(null);
+  const filterSig = `${repoFilter}|${categoryTab}|${actionFilter}|${riskFilter}|${statusFilter}|${bundleFilter?.repo ?? ""}:${bundleFilter?.key ?? ""}|${debouncedSearch}|${pageSize}`;
+  const isFilterOffsetResetPending =
+    urlReady &&
+    prevFilterSigRef.current !== null &&
+    prevFilterSigRef.current !== filterSig &&
+    offset !== 0;
+
   useEffect(() => {
-    setOffset(0);
-    setSelectedIds(new Set());
-  }, [repoFilter, categoryTab, actionFilter, riskFilter, statusFilter, bundleFilter, debouncedSearch, pageSize]);
+    if (!urlReady) return;
+    if (prevFilterSigRef.current !== null && prevFilterSigRef.current !== filterSig) {
+      setOffset(0);
+      setSelectedIds(new Set());
+    }
+    prevFilterSigRef.current = filterSig;
+  }, [urlReady, filterSig]);
 
   useEffect(() => {
     setSelectedIds(new Set());
@@ -382,17 +395,30 @@ export default function CiTestsAuditPage() {
   }, [urlReady, loadOverview]);
 
   useEffect(() => {
-    if (!urlReady || view !== "recommendations") return;
+    if (!urlReady || view !== "recommendations" || isFilterOffsetResetPending) return;
     void loadFindings();
-  }, [urlReady, view, loadFindings]);
+  }, [urlReady, view, isFilterOffsetResetPending, loadFindings]);
 
-  const hasActiveRun = useMemo(
-    () =>
-      (overview?.repositories || []).some(
-        (r) => r.latest_run?.status === "queued" || r.latest_run?.status === "running"
-      ),
-    [overview]
-  );
+  const activeRuns = useMemo(() => {
+    const byId = new Map<number, NonNullable<AuditOverviewResponse["recent_runs"]>[number]>();
+    for (const r of overview?.repositories || []) {
+      const lr = r.latest_run;
+      if (lr && (lr.status === "queued" || lr.status === "running")) {
+        byId.set(lr.id, lr);
+      }
+    }
+    for (const r of overview?.recent_runs || []) {
+      if (r.status === "queued" || r.status === "running") {
+        byId.set(r.id, r);
+      }
+    }
+    return Array.from(byId.values()).sort((a, b) => {
+      if (a.status !== b.status) return a.status === "running" ? -1 : 1;
+      return b.id - a.id;
+    });
+  }, [overview]);
+
+  const hasActiveRun = activeRuns.length > 0;
 
   const hasActiveAutofix = useMemo(
     () =>
@@ -409,9 +435,9 @@ export default function CiTestsAuditPage() {
       scanningRepoId !== null ||
       autofixKey !== null ||
       busyJobId !== null,
-    intervalMs: 15_000,
-    idleIntervalMs: 45_000,
-    minFocusGapMs: 5_000,
+    intervalMs: hasActiveRun ? 5_000 : 15_000,
+    idleIntervalMs: 30_000,
+    minFocusGapMs: 3_000,
     onPoll: async (signal) => {
       if (view === "recommendations") {
         await Promise.all([
@@ -449,7 +475,7 @@ export default function CiTestsAuditPage() {
             ? `CI/Test scan already queued for ${shortRepo(fullName)}`
             : `Queued CI/Test scan for ${shortRepo(fullName)}`,
       });
-      await loadOverview();
+      await loadOverview({ force: true });
     } catch (err) {
       handleForbidden(err);
       setNotice({
@@ -859,11 +885,17 @@ export default function CiTestsAuditPage() {
               onChange={(e) => selectRepo(e.target.value)}
             >
               <option value="">All repositories</option>
-              {(overview?.repositories || []).map((r) => (
-                <option key={r.id} value={r.full_name}>
-                  {shortRepo(r.full_name)} {r.open_total > 0 ? `(${r.open_total})` : ""}
-                </option>
-              ))}
+              {(overview?.all_repositories && overview.all_repositories.length > 0
+                ? overview.all_repositories
+                : overview?.repositories || []
+              ).map((r) => {
+                const posture = overview?.repositories.find((p) => p.full_name === r.full_name);
+                return (
+                  <option key={r.id} value={r.full_name}>
+                    {shortRepo(r.full_name)} {posture && posture.open_total > 0 ? `(${posture.open_total})` : ""}
+                  </option>
+                );
+              })}
             </Select>
 
             {canEditSettings && selectedRepoObj ? (
@@ -1019,6 +1051,17 @@ export default function CiTestsAuditPage() {
           )}
         </div>
       </div>
+
+      <ActiveAuditRunsBanner
+        kind="ci_tests"
+        runs={activeRuns}
+        refreshing={loadingOverview}
+        onRefresh={async () => {
+          await loadOverview({ force: true });
+          if (view === "recommendations") await loadFindings({ force: true });
+        }}
+        onSelectRepo={(fullName) => selectRepo(fullName)}
+      />
 
       {view === "autofix" && (
         <AutofixJobsTab

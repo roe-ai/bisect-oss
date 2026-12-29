@@ -120,15 +120,138 @@ export class ApiError extends Error {
 export interface ApiFetchInit extends RequestInit {
   /** Abort the request if it does not settle within this duration (ms). Pass 0 to disable. */
   timeoutMs?: number;
+  /** Skip wiping the client GET cache for read-only POST endpoints (e.g. PR chat, key test). */
+  skipCacheInvalidation?: boolean;
+  /** Do not trigger a hard redirect to /login on 401 (used by speculative boot prefetches). */
+  suppressAuthRedirect?: boolean;
 }
 
 const DEFAULT_READ_TIMEOUT_MS = 20_000;
 const DEFAULT_WRITE_TIMEOUT_MS = 35_000;
+const INFLIGHT_STALE_SAFETY_MS = DEFAULT_READ_TIMEOUT_MS + 5_000;
+
+interface ActiveReadRequest {
+  startedAt: number;
+  triggerWakeRetry: () => void;
+}
+
+const activeReadRequests = new Set<ActiveReadRequest>();
+
+/**
+ * Recovers from laptop sleep or offline->online transitions where the browser can keep
+ * pre-sleep HTTP/2 sockets half-open until the 20s read timeout expires.
+ * Aborts & transparently retries (once) any in-flight GET request started before `wakeAtMs`.
+ */
+export function recoverFromNetworkWake(wakeAtMs = Date.now()): number {
+  let retried = 0;
+  for (const req of Array.from(activeReadRequests)) {
+    if (req.startedAt <= wakeAtMs) {
+      req.triggerWakeRetry();
+      retried += 1;
+    }
+  }
+  const now = Date.now();
+  for (const [key, startedAt] of Array.from(clientInFlightStartedAt.entries())) {
+    if (now - startedAt >= INFLIGHT_STALE_SAFETY_MS) {
+      clientInFlight.delete(key);
+      clientInFlightStartedAt.delete(key);
+      clientDefaultInFlightMeta.delete(key);
+    }
+  }
+  return retried;
+}
 
 let activeOrgId: number | null = null;
+let promotedDefaultOrgId: number | null = null;
 
 export function getActiveOrgHeader(): number | null {
   return activeOrgId;
+}
+
+function parseResolvedOrgHeader(raw: string | null): number | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
+function promoteDefaultOrgCache(targetOrgId: number): void {
+  const defaultPrefix = "org:default|";
+  const targetPrefix = `org:${targetOrgId}|`;
+  for (const [key, entry] of Array.from(clientApiCache.entries())) {
+    if (!key.startsWith(defaultPrefix)) continue;
+    clientApiCache.delete(key);
+    // Only promote boot-prefetched entries whose server response header proves they were
+    // resolved for `targetOrgId` — never promote empty or wrong-org responses.
+    if (entry.resolvedOrgId !== targetOrgId) continue;
+    const nextKey = `${targetPrefix}${key.slice(defaultPrefix.length)}`;
+    if (!clientApiCache.has(nextKey)) {
+      clientApiCache.set(nextKey, entry);
+    }
+  }
+  for (const [key, meta] of Array.from(clientDefaultInFlightMeta.entries())) {
+    if (!key.startsWith(defaultPrefix)) continue;
+    clientDefaultInFlightMeta.delete(key);
+    clientInFlight.delete(key);
+    const prevStartedAt = clientInFlightStartedAt.get(key) ?? Date.now();
+    clientInFlightStartedAt.delete(key);
+    const rawCacheKey = key.slice(defaultPrefix.length);
+    const nextKey = `${targetPrefix}${rawCacheKey}`;
+    const prevGen = clientKeyGen.get(key);
+    clientKeyGen.delete(key);
+    if (clientInFlight.has(nextKey)) continue;
+    const nextGen = (prevGen ?? (clientKeyGen.get(nextKey) ?? 0) + 1);
+    clientKeyGen.set(nextKey, nextGen);
+    const startEpoch = meta.startEpoch;
+    const verifiedPromise = meta.rawPromise
+      .then(async (result) => {
+        if (result.resolvedOrgId === targetOrgId) {
+          if (
+            clientCacheEpoch === startEpoch &&
+            activeOrgId === targetOrgId &&
+            clientKeyGen.get(nextKey) === nextGen
+          ) {
+            setScopedCachedApiData(nextKey, result.data, result.resolvedOrgId);
+          }
+          return result.data;
+        }
+        // Server resolved a different org (or none) for the unheadered boot request:
+        // if still bound to `targetOrgId`, discard it and re-fetch with X-Bisect-Org.
+        if (clientCacheEpoch !== startEpoch || activeOrgId !== targetOrgId) {
+          return result.data;
+        }
+        const fresh = await apiFetchWithMeta<unknown>(meta.path);
+        if (
+          clientCacheEpoch === startEpoch &&
+          activeOrgId === targetOrgId &&
+          clientKeyGen.get(nextKey) === nextGen
+        ) {
+          setScopedCachedApiData(nextKey, fresh.data, fresh.resolvedOrgId);
+        }
+        return fresh.data;
+      })
+      .finally(() => {
+        if (clientInFlight.get(nextKey) === verifiedPromise) {
+          clientInFlight.delete(nextKey);
+          clientInFlightStartedAt.delete(nextKey);
+        }
+      });
+    void verifiedPromise.catch(() => {});
+    clientInFlight.set(nextKey, verifiedPromise);
+    clientInFlightStartedAt.set(nextKey, prevStartedAt);
+  }
+  for (const key of Array.from(clientInFlight.keys())) {
+    if (key.startsWith(defaultPrefix)) {
+      clientInFlight.delete(key);
+      clientInFlightStartedAt.delete(key);
+    }
+  }
+  for (const key of Array.from(clientKeyGen.keys())) {
+    if (key.startsWith(defaultPrefix)) {
+      clientKeyGen.delete(key);
+    }
+  }
 }
 
 export function setActiveOrgHeader(orgId: number | null): void {
@@ -139,9 +262,14 @@ export function setActiveOrgHeader(orgId: number | null): void {
   if (activeOrgId !== normalized) {
     const prev = activeOrgId;
     activeOrgId = normalized;
-    // Initial hydration (null -> first org) should not wipe caches warmed on boot;
-    // only invalidate when switching away from an already-bound org.
-    if (prev !== null) {
+    // Initial hydration (null -> first org): promote only boot-prefetched entries proven by
+    // `X-Bisect-Resolved-Org` to belong to `normalized`; drop/re-fetch any mismatch.
+    // Any subsequent switch away from a bound org wipes the cache completely.
+    if (prev === null && normalized !== null) {
+      promotedDefaultOrgId = normalized;
+      promoteDefaultOrgCache(normalized);
+    } else if (prev !== null) {
+      promotedDefaultOrgId = null;
       invalidateApiCache();
     }
   }
@@ -154,87 +282,136 @@ export function isAbortError(err: unknown): boolean {
   );
 }
 
-export async function apiFetch<T>(path: string, init?: ApiFetchInit): Promise<T> {
-  const { timeoutMs, signal: callerSignal, ...fetchInit } = init || {};
+async function apiFetchWithMeta<T>(
+  path: string,
+  init?: ApiFetchInit
+): Promise<{ data: T; resolvedOrgId: number | null }> {
+  const {
+    timeoutMs,
+    skipCacheInvalidation,
+    suppressAuthRedirect,
+    signal: callerSignal,
+    ...fetchInit
+  } = init || {};
   const method = (fetchInit.method || "GET").toUpperCase();
   const isRead = method === "GET" || method === "HEAD" || method === "OPTIONS";
   const effectiveTimeoutMs =
     timeoutMs !== undefined ? timeoutMs : isRead ? DEFAULT_READ_TIMEOUT_MS : DEFAULT_WRITE_TIMEOUT_MS;
+  const maxAttempts = isRead ? 2 : 1;
+  const requestOrgId = activeOrgId;
 
-  const ctrl = new AbortController();
-  let timedOut = false;
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  const onCallerAbort = () => ctrl.abort(callerSignal?.reason);
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const ctrl = new AbortController();
+    let timedOut = false;
+    let wakeRetryRequested = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const onCallerAbort = () => ctrl.abort(callerSignal?.reason);
 
-  if (callerSignal) {
-    if (callerSignal.aborted) {
-      ctrl.abort(callerSignal.reason);
-    } else {
-      callerSignal.addEventListener("abort", onCallerAbort, { once: true });
-    }
-  }
-  if (effectiveTimeoutMs > 0) {
-    timer = setTimeout(() => {
-      timedOut = true;
-      ctrl.abort();
-    }, effectiveTimeoutMs);
-  }
-
-  try {
-    const headers = new Headers(fetchInit.headers);
-    if (!headers.has("Content-Type")) {
-      headers.set("Content-Type", "application/json");
-    }
-    if (activeOrgId !== null && !headers.has("X-Bisect-Org")) {
-      headers.set("X-Bisect-Org", String(activeOrgId));
-    }
-
-    const res = await fetch(path, {
-      ...fetchInit,
-      signal: ctrl.signal,
-      credentials: "same-origin",
-      headers,
-      cache: "no-store",
-    });
-    if (
-      res.status === 401 &&
-      typeof window !== "undefined" &&
-      !window.location.pathname.startsWith("/login") &&
-      !window.location.pathname.startsWith("/signup") &&
-      !window.location.pathname.startsWith("/setup")
-    ) {
-      const next = encodeURIComponent(window.location.pathname + window.location.search);
-      window.location.replace(`/login?next=${next}`);
-      throw new ApiError(401, "Authentication required");
-    }
-    if (!res.ok) {
-      const text = await res.text().catch(() => "");
-      let detail = text || `Request failed (${res.status})`;
-      if (text) {
-        try {
-          const parsed = JSON.parse(text) as { detail?: unknown };
-          if (typeof parsed.detail === "string" && parsed.detail.trim()) {
-            detail = parsed.detail.trim();
-          }
-        } catch {
-          // Keep raw body text when response is not JSON.
-        }
+    if (callerSignal) {
+      if (callerSignal.aborted) {
+        ctrl.abort(callerSignal.reason);
+      } else {
+        callerSignal.addEventListener("abort", onCallerAbort, { once: true });
       }
-      throw new ApiError(res.status, detail);
     }
-    if (!isRead) {
-      invalidateApiCache();
+    if (effectiveTimeoutMs > 0) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        ctrl.abort();
+      }, effectiveTimeoutMs);
     }
-    return (await res.json()) as T;
-  } catch (err) {
-    if (timedOut) {
-      throw new ApiError(408, "Request timed out — please try again.");
+
+    const readHandle: ActiveReadRequest | null =
+      isRead && attempt === 0
+        ? {
+            startedAt: Date.now(),
+            triggerWakeRetry: () => {
+              if (callerSignal?.aborted || timedOut || wakeRetryRequested) return;
+              wakeRetryRequested = true;
+              ctrl.abort();
+            },
+          }
+        : null;
+    if (readHandle) {
+      activeReadRequests.add(readHandle);
     }
-    throw err;
-  } finally {
-    if (timer !== null) clearTimeout(timer);
-    if (callerSignal) callerSignal.removeEventListener("abort", onCallerAbort);
+
+    try {
+      const headers = new Headers(fetchInit.headers);
+      if (!headers.has("Content-Type")) {
+        headers.set("Content-Type", "application/json");
+      }
+      if (requestOrgId !== null && !headers.has("X-Bisect-Org")) {
+        headers.set("X-Bisect-Org", String(requestOrgId));
+      }
+
+      const res = await fetch(path, {
+        ...fetchInit,
+        signal: ctrl.signal,
+        credentials: "same-origin",
+        headers,
+        cache: "no-store",
+      });
+      // Once response headers arrive, the socket is proven alive; never wake-abort body reads
+      // or error responses.
+      if (readHandle) activeReadRequests.delete(readHandle);
+      if (
+        res.status === 401 &&
+        !suppressAuthRedirect &&
+        typeof window !== "undefined" &&
+        !window.location.pathname.startsWith("/login") &&
+        !window.location.pathname.startsWith("/signup") &&
+        !window.location.pathname.startsWith("/setup")
+      ) {
+        const next = encodeURIComponent(window.location.pathname + window.location.search);
+        window.location.replace(`/login?next=${next}`);
+        throw new ApiError(401, "Authentication required");
+      }
+      if (!res.ok) {
+        const text = await res.text().catch(() => "");
+        let detail = text || `Request failed (${res.status})`;
+        if (text) {
+          try {
+            const parsed = JSON.parse(text) as { detail?: unknown };
+            if (typeof parsed.detail === "string" && parsed.detail.trim()) {
+              detail = parsed.detail.trim();
+            }
+          } catch {
+            // Keep raw body text when response is not JSON.
+          }
+        }
+        throw new ApiError(res.status, detail);
+      }
+      if (!isRead && !skipCacheInvalidation) {
+        invalidateApiCache();
+      }
+      const resolvedOrgId = parseResolvedOrgHeader(res.headers.get("X-Bisect-Resolved-Org"));
+      return { data: (await res.json()) as T, resolvedOrgId };
+    } catch (err) {
+      if (
+        wakeRetryRequested &&
+        !(err instanceof ApiError) &&
+        !callerSignal?.aborted &&
+        attempt < maxAttempts - 1
+      ) {
+        continue;
+      }
+      if (timedOut) {
+        throw new ApiError(408, "Request timed out — please try again.");
+      }
+      throw err;
+    } finally {
+      if (readHandle) activeReadRequests.delete(readHandle);
+      if (timer !== null) clearTimeout(timer);
+      if (callerSignal) callerSignal.removeEventListener("abort", onCallerAbort);
+    }
   }
+  throw new ApiError(408, "Request timed out — please try again.");
+}
+
+export async function apiFetch<T>(path: string, init?: ApiFetchInit): Promise<T> {
+  const { data } = await apiFetchWithMeta<T>(path, init);
+  return data;
 }
 
 const API_CACHE_FRESH_MS = 20_000;
@@ -244,26 +421,53 @@ const API_CACHE_MAX_ENTRIES = 64;
 interface CacheEntry<T> {
   data: T;
   fetchedAt: number;
+  resolvedOrgId: number | null;
+}
+
+interface DefaultInFlightMeta {
+  rawPromise: Promise<{ data: unknown; resolvedOrgId: number | null }>;
+  path: string;
+  startEpoch: number;
 }
 
 const clientApiCache = new Map<string, CacheEntry<unknown>>();
 const clientInFlight = new Map<string, Promise<unknown>>();
+const clientInFlightStartedAt = new Map<string, number>();
+const clientDefaultInFlightMeta = new Map<string, DefaultInFlightMeta>();
 const clientKeyGen = new Map<string, number>();
 let clientCacheEpoch = 0;
+
+function pruneClientKeyGen(): void {
+  if (clientKeyGen.size <= API_CACHE_MAX_ENTRIES * 2) return;
+  for (const key of Array.from(clientKeyGen.keys())) {
+    if (!clientApiCache.has(key) && !clientInFlight.has(key)) {
+      clientKeyGen.delete(key);
+      if (clientKeyGen.size <= API_CACHE_MAX_ENTRIES) break;
+    }
+  }
+}
 
 function scopedCacheKey(key: string, orgId: number | null = activeOrgId): string {
   const prefix = `org:${orgId ?? "default"}|`;
   return key.startsWith("org:") ? key : `${prefix}${key}`;
 }
 
-function setScopedCachedApiData<T>(fullKey: string, data: T): void {
+function setScopedCachedApiData<T>(
+  fullKey: string,
+  data: T,
+  resolvedOrgId: number | null = activeOrgId
+): void {
   clientApiCache.delete(fullKey);
-  clientApiCache.set(fullKey, { data, fetchedAt: Date.now() });
+  clientApiCache.set(fullKey, { data, fetchedAt: Date.now(), resolvedOrgId });
   while (clientApiCache.size > API_CACHE_MAX_ENTRIES) {
     const oldest = clientApiCache.keys().next().value;
     if (oldest === undefined) break;
     clientApiCache.delete(oldest);
+    if (!clientInFlight.has(oldest)) {
+      clientKeyGen.delete(oldest);
+    }
   }
+  pruneClientKeyGen();
 }
 
 export function getCachedApiEntry<T>(
@@ -291,8 +495,11 @@ export function setCachedApiData<T>(key: string, data: T): void {
 export function invalidateApiCache(prefix?: string): void {
   clientCacheEpoch += 1;
   if (!prefix) {
+    promotedDefaultOrgId = null;
     clientApiCache.clear();
     clientInFlight.clear();
+    clientInFlightStartedAt.clear();
+    clientDefaultInFlightMeta.clear();
     clientKeyGen.clear();
     return;
   }
@@ -306,15 +513,22 @@ export function invalidateApiCache(prefix?: string): void {
   for (const key of Array.from(clientInFlight.keys())) {
     if (matches(key)) {
       clientInFlight.delete(key);
+      clientInFlightStartedAt.delete(key);
       clientKeyGen.set(key, (clientKeyGen.get(key) ?? 0) + 1);
     }
   }
+  for (const key of Array.from(clientDefaultInFlightMeta.keys())) {
+    if (matches(key)) {
+      clientDefaultInFlightMeta.delete(key);
+    }
+  }
+  pruneClientKeyGen();
 }
 
 export function apiFetchCached<T>(
   cacheKey: string,
   path: string,
-  options?: { force?: boolean; freshMs?: number }
+  options?: { force?: boolean; freshMs?: number; suppressAuthRedirect?: boolean }
 ): Promise<T> {
   const freshMs = options?.freshMs ?? API_CACHE_FRESH_MS;
   const startOrgId = activeOrgId;
@@ -326,99 +540,183 @@ export function apiFetchCached<T>(
     }
     const existing = clientInFlight.get(fullKey);
     if (existing) {
-      return existing as Promise<T>;
+      const startedAt = clientInFlightStartedAt.get(fullKey) ?? 0;
+      if (startedAt > 0 && Date.now() - startedAt >= INFLIGHT_STALE_SAFETY_MS) {
+        clientInFlight.delete(fullKey);
+        clientInFlightStartedAt.delete(fullKey);
+        clientDefaultInFlightMeta.delete(fullKey);
+      } else {
+        return existing as Promise<T>;
+      }
     }
   }
   const startEpoch = clientCacheEpoch;
   const gen = (clientKeyGen.get(fullKey) ?? 0) + 1;
   clientKeyGen.set(fullKey, gen);
-  const req = apiFetch<T>(path)
-    .then((data) => {
+  const rawPromise = apiFetchWithMeta<T>(
+    path,
+    options?.suppressAuthRedirect ? { suppressAuthRedirect: true } : undefined
+  );
+  if (startOrgId === null) {
+    clientDefaultInFlightMeta.set(fullKey, {
+      rawPromise: rawPromise as Promise<{ data: unknown; resolvedOrgId: number | null }>,
+      path,
+      startEpoch,
+    });
+  }
+  const req = rawPromise
+    .then(({ data, resolvedOrgId }) => {
+      const promoted =
+        startOrgId === null &&
+        activeOrgId !== null &&
+        promotedDefaultOrgId === activeOrgId &&
+        resolvedOrgId === activeOrgId;
+      const targetKey = promoted ? scopedCacheKey(cacheKey, activeOrgId) : fullKey;
       if (
         clientCacheEpoch === startEpoch &&
-        activeOrgId === startOrgId &&
-        clientKeyGen.get(fullKey) === gen
+        (activeOrgId === startOrgId || promoted) &&
+        clientKeyGen.get(targetKey) === gen
       ) {
-        setScopedCachedApiData(fullKey, data);
+        setScopedCachedApiData(targetKey, data, resolvedOrgId);
       }
       return data;
     })
     .finally(() => {
       if (clientInFlight.get(fullKey) === req) {
         clientInFlight.delete(fullKey);
+        clientInFlightStartedAt.delete(fullKey);
       }
+      const meta = clientDefaultInFlightMeta.get(fullKey);
+      if (meta && meta.rawPromise === rawPromise) {
+        clientDefaultInFlightMeta.delete(fullKey);
+      }
+      pruneClientKeyGen();
     });
   clientInFlight.set(fullKey, req);
+  clientInFlightStartedAt.set(fullKey, Date.now());
   return req;
 }
 
-export function prefetchRouteData(href: string): void {
+export function prefetchRouteData(
+  href: string,
+  opts?: { suppressAuthRedirect?: boolean; search?: string }
+): void {
   if (typeof window === "undefined") return;
+  const normalized = href.length > 1 && href.endsWith("/") ? href.slice(0, -1) : href;
+  const target = normalized === "/" ? "/analytics" : normalized;
+  const suppress = Boolean(opts?.suppressAuthRedirect);
+  const makeOpts = (freshMs?: number) => ({
+    ...(freshMs !== undefined ? { freshMs } : {}),
+    ...(suppress ? { suppressAuthRedirect: true } : {}),
+  });
   const warmFilters = () => {
-    void apiFetchCached("/api/analytics/filters", "/api/analytics/filters", {
-      freshMs: 60_000,
-    }).catch(() => {});
+    void apiFetchCached(
+      "/api/analytics/filters",
+      "/api/analytics/filters",
+      makeOpts(60_000)
+    ).catch(() => {});
   };
-  if (href === "/analytics") {
+  if (target === "/analytics") {
     warmFilters();
     const qs = filtersToSearchParams(DEFAULT_FILTERS).toString();
     const key = semanticFilterCacheKey("/api/analytics/overview", DEFAULT_FILTERS);
-    void apiFetchCached(key, `/api/analytics/overview?${qs}`).catch(() => {});
-  } else if (href === "/analytics/usage") {
+    void apiFetchCached(key, `/api/analytics/overview?${qs}`, makeOpts()).catch(() => {});
+  } else if (target === "/analytics/usage") {
     warmFilters();
     const usageFilters: FilterState = { ...DEFAULT_FILTERS, excludeBots: false };
     const qs = filtersToSearchParams(usageFilters).toString();
     const key = semanticFilterCacheKey("/api/analytics/usage", usageFilters);
-    void apiFetchCached(key, `/api/analytics/usage?${qs}`).catch(() => {});
-  } else if (href === "/analytics/users") {
+    void apiFetchCached(key, `/api/analytics/usage?${qs}`, makeOpts()).catch(() => {});
+  } else if (target === "/analytics/users") {
     warmFilters();
     const qs = filtersToSearchParams(DEFAULT_FILTERS).toString();
     const key = semanticFilterCacheKey("/api/analytics/users", DEFAULT_FILTERS);
-    void apiFetchCached(key, `/api/analytics/users?${qs}`).catch(() => {});
-  } else if (href === "/analytics/bugs") {
+    void apiFetchCached(key, `/api/analytics/users?${qs}`, makeOpts()).catch(() => {});
+    void apiFetchCached(
+      "/api/settings/paused-users",
+      "/api/settings/paused-users",
+      makeOpts(60_000)
+    ).catch(() => {});
+  } else if (target === "/analytics/bugs") {
     warmFilters();
     const qs = filtersToSearchParams(DEFAULT_FILTERS, { limit: 25, offset: 0 }).toString();
     const key = semanticFilterCacheKey("/api/analytics/findings", DEFAULT_FILTERS, {
       limit: 25,
       offset: 0,
     });
-    void apiFetchCached(key, `/api/analytics/findings?${qs}`).catch(() => {});
-  } else if (href === "/pulls") {
-    const inboxKey = "/api/pulls/inbox|state=open|source=all|sort=activity|page=1|page_size=20";
+    void apiFetchCached(key, `/api/analytics/findings?${qs}`, makeOpts()).catch(() => {});
+  } else if (target === "/pulls") {
+    const sp = opts?.search ? new URLSearchParams(opts.search) : null;
+    const hasCustomPullFilters =
+      sp !== null &&
+      Boolean(
+        (sp.get("state") && sp.get("state") !== "open") ||
+          (sp.get("source") && sp.get("source") !== "all") ||
+          (sp.get("sort") && sp.get("sort") !== "activity") ||
+          (sp.get("page") && sp.get("page") !== "1") ||
+          (sp.get("page_size") && sp.get("page_size") !== "20") ||
+          sp.get("q") ||
+          sp.get("repo") ||
+          sp.get("author") ||
+          sp.get("label") ||
+          sp.get("review_status") ||
+          sp.get("ci") ||
+          sp.get("draft")
+      );
+    if (!hasCustomPullFilters) {
+      const inboxKey = "/api/pulls/inbox|state=open|source=all|sort=activity|page=1|page_size=20";
+      void apiFetchCached(
+        inboxKey,
+        "/api/pulls/inbox?state=open&source=all&sort=activity&page=1&page_size=20&include_recent_runs=true",
+        makeOpts()
+      ).catch(() => {});
+    }
+  } else if (target === "/security") {
     void apiFetchCached(
-      inboxKey,
-      "/api/pulls/inbox?state=open&source=all&sort=activity&page=1&page_size=20"
+      "/api/audits/security/overview",
+      "/api/audits/security/overview",
+      makeOpts(30_000)
     ).catch(() => {});
-    const firehoseKey = "/api/pulls|limit=12|offset=0|source=all";
-    void apiFetchCached(firehoseKey, "/api/pulls?limit=12&offset=0&source=all").catch(() => {});
-  } else if (href === "/security") {
-    void apiFetchCached("/api/audits/security/overview", "/api/audits/security/overview", {
-      freshMs: 30_000,
-    }).catch(() => {});
     void apiFetchCached(
       "/api/audits/security/findings|limit=25|offset=0|status=active",
       "/api/audits/security/findings?limit=25&offset=0&status=active",
-      { freshMs: 30_000 }
+      makeOpts(30_000)
     ).catch(() => {});
-  } else if (href === "/ci-tests") {
-    void apiFetchCached("/api/audits/ci_tests/overview", "/api/audits/ci_tests/overview", {
-      freshMs: 30_000,
-    }).catch(() => {});
+  } else if (target === "/ci-tests") {
+    void apiFetchCached(
+      "/api/audits/ci_tests/overview",
+      "/api/audits/ci_tests/overview",
+      makeOpts(30_000)
+    ).catch(() => {});
     void apiFetchCached(
       "/api/audits/ci_tests/findings|limit=25|offset=0|status=active",
       "/api/audits/ci_tests/findings?limit=25&offset=0&status=active",
-      { freshMs: 30_000 }
+      makeOpts(30_000)
     ).catch(() => {});
-  } else if (href === "/kb") {
-    void apiFetchCached("/api/kb/repos", "/api/kb/repos", { freshMs: 60_000 }).catch(() => {});
-  } else if (href === "/rules") {
-    void apiFetchCached("/api/rules", "/api/rules", { freshMs: 30_000 }).catch(() => {});
-  } else if (href === "/settings") {
-    void apiFetchCached("/api/settings/repos", "/api/settings/repos", { freshMs: 30_000 }).catch(
+  } else if (target === "/kb") {
+    void apiFetchCached("/api/kb/repos", "/api/kb/repos", makeOpts(60_000)).catch(() => {});
+    if (opts?.search) {
+      const sp = new URLSearchParams(opts.search);
+      const repoParam = (sp.get("repo") || "").trim();
+      const categoryParam = (sp.get("category") || "").trim();
+      const docPathParam = (sp.get("path") || "").trim();
+      if (repoParam && !repoParam.includes("/")) {
+        const treeUrl = `/api/kb/${encodeURIComponent(repoParam)}/tree`;
+        void apiFetchCached(treeUrl, treeUrl, makeOpts(60_000)).catch(() => {});
+        if (!categoryParam) {
+          const docUrl = `/api/kb/${encodeURIComponent(repoParam)}/doc?path=${encodeURIComponent(docPathParam || "index.md")}`;
+          void apiFetchCached(docUrl, docUrl, makeOpts(60_000)).catch(() => {});
+        }
+      }
+    }
+  } else if (target === "/rules") {
+    void apiFetchCached("/api/rules", "/api/rules", makeOpts(30_000)).catch(() => {});
+  } else if (target === "/settings") {
+    void apiFetchCached("/api/settings/repos", "/api/settings/repos", makeOpts(30_000)).catch(
       () => {}
     );
-  } else if (href === "/changelog") {
-    void apiFetchCached("/api/changelog", "/api/changelog", { freshMs: 60_000 }).catch(() => {});
+  } else if (target === "/changelog") {
+    void apiFetchCached("/api/changelog", "/api/changelog", makeOpts(60_000)).catch(() => {});
   }
 }
 

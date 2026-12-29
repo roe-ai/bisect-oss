@@ -2061,10 +2061,8 @@ def test_sandbox_workdir_exact_base_ref_r2_mirror_and_token_redaction(
         assert body["workDir"] == "api"
         assert "subdir" not in body
         assert body["baseRef"] == head_sha
-        assert (
-            body["cloneUrl"]
-            == "https://x-access-token:ghs_super_secret_install_token_123@github.com/acme/private-mono.git"
-        )
+        assert body["cloneUrl"] == "https://github.com/acme/private-mono.git"
+        assert body["cloneToken"] == "ghs_super_secret_install_token_123"
     finally:
         editor.cleanup()
         sb_client.close()
@@ -2415,12 +2413,14 @@ def test_strict_5_gated_repo_posts_action_required_check_run_on_saas_entitlement
         db.add_all([strict_repo, non_strict_repo])
         db.commit()
 
-        def _pr_event(repo_full: str, repo_short: str, pr_num: int, sha: str) -> dict[str, Any]:
+        def _pr_event(
+            repo_full: str, repo_short: str, pr_num: int, sha: str, *, repo_id: int = 8010
+        ) -> dict[str, Any]:
             return {
                 "action": "opened",
                 "installation": {"id": 7771},
                 "repository": {
-                    "id": 8000 + pr_num,
+                    "id": repo_id,
                     "full_name": repo_full,
                     "name": repo_short,
                     "default_branch": "main",

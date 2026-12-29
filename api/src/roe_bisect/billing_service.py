@@ -944,11 +944,14 @@ def _compute_org_author_metrics_30d(
     ts = now or datetime.now(UTC)
     cutoff = ts.astimezone(UTC) - timedelta(days=30)
 
+    # Aggregate unique (run_author, pr_author, pr_author_is_bot) groups in SQL instead of
+    # streaming every BotReviewRun from the last 30 days into Python.
     rows = db.execute(
         select(
             BotReviewRun.pr_author_login,
             PullRequest.author_login,
             PullRequest.author_is_bot,
+            func.count(BotReviewRun.id),
         )
         .join(Repo, Repo.id == BotReviewRun.repo_id)
         .outerjoin(
@@ -963,6 +966,11 @@ def _compute_org_author_metrics_30d(
             BotReviewRun.source == "bisect",
             BotReviewRun.started_at >= cutoff,
         )
+        .group_by(
+            BotReviewRun.pr_author_login,
+            PullRequest.author_login,
+            PullRequest.author_is_bot,
+        )
     ).all()
 
     if not rows:
@@ -970,27 +978,29 @@ def _compute_org_author_metrics_30d(
 
     candidate_logins = {
         str(run_author or pr_author or "").strip().lower()
-        for run_author, pr_author, _ in rows
+        for run_author, pr_author, _, _ in rows
         if (run_author or pr_author or "").strip()
     }
     known_bot_logins: set[str] = set()
     if candidate_logins:
-        bot_rows = db.scalars(
-            select(GitHubUser.login).where(
-                func.lower(GitHubUser.login).in_(tuple(candidate_logins)),
-                GitHubUser.is_bot.is_(True),
-            )
-        ).all()
-        known_bot_logins = {str(login).strip().lower() for login in bot_rows if login}
+        cand_list = list(candidate_logins)
+        for idx in range(0, len(cand_list), 80):
+            bot_rows = db.scalars(
+                select(GitHubUser.login).where(
+                    func.lower(GitHubUser.login).in_(cand_list[idx : idx + 80]),
+                    GitHubUser.is_bot.is_(True),
+                )
+            ).all()
+            known_bot_logins.update(str(login).strip().lower() for login in bot_rows if login)
 
     human_authors: set[str] = set()
     bot_prs_reviewed = 0
-    for run_author, pr_author, pr_author_is_bot in rows:
+    for run_author, pr_author, pr_author_is_bot, cnt in rows:
         login = str(run_author or pr_author or "").strip()
         norm = login.lower()
         is_bot = bool(pr_author_is_bot or (norm in known_bot_logins) or is_bot_login(login))
         if is_bot:
-            bot_prs_reviewed += 1
+            bot_prs_reviewed += int(cnt or 0)
         elif norm:
             human_authors.add(norm)
 

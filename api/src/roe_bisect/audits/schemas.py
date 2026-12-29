@@ -12,6 +12,17 @@ AuditSeverity = Literal["P0", "P1", "P2"]
 AuditRisk = Literal["low", "medium", "high"]
 Reachability = Literal["reachable", "needs_review", "unlikely", "dev_only"]
 FindingStatus = Literal["open", "claimed", "in_pr", "resolved", "snoozed", "dismissed"]
+FindingSensitivity = Literal["standard", "restricted"]
+VerificationStatus = Literal["static_only", "code_verified", "reproduced_in_test", "refuted"]
+AppSecPlaybook = Literal[
+    "authz_idor",
+    "auth_sso",
+    "ssrf_proxy",
+    "query_sandbox",
+    "data_exposure",
+    "iac_misconfig",
+]
+PrivilegeLevel = Literal["unauthenticated", "free_user", "org_member", "org_admin", "internal"]
 
 
 def make_audit_fingerprint(*parts: str) -> str:
@@ -37,6 +48,9 @@ class AuditCandidate:
     start_line: int | None = None
     end_line: int | None = None
     reachability: Reachability | None = None
+    sensitivity: FindingSensitivity = "standard"
+    verification_status: VerificationStatus | None = None
+    asvs_id: str | None = None
     package_name: str | None = None
     ecosystem: str | None = None
     current_version: str | None = None
@@ -61,6 +75,61 @@ class DependencyRecord:
 
 
 @dataclass(slots=True)
+class AttackSurfaceItem:
+    """Single deterministic trust-boundary entry point or sensitive sink extracted from code/IaC."""
+
+    playbook: str
+    kind: str  # route | proxy_rewrite | ssrf_sink | tenant_sink | auth_flow | serializer | secret_exposure | iac_config
+    path: str
+    line: int
+    symbol: str
+    summary: str
+    risk_signals: list[str] = field(default_factory=list)
+    http_method: str = ""
+    route_path: str = ""
+    auth_markers: list[str] = field(default_factory=list)
+    snippet: str = ""
+
+
+@dataclass(slots=True)
+class AttackSurfaceInventory:
+    """Full-repository deterministic trust-boundary map used by Layer 2 playbooks and /security UI."""
+
+    items: list[AttackSurfaceItem] = field(default_factory=list)
+    playbook_hashes: dict[str, str] = field(default_factory=dict)
+    overall_hash: str = ""
+    counts: dict[str, int] = field(default_factory=dict)
+    files_scanned: int = 0
+    deterministic_candidates: list[AuditCandidate] = field(default_factory=list)
+
+    def to_summary_dict(self) -> dict[str, Any]:
+        by_playbook: dict[str, list[dict[str, Any]]] = {}
+        for item in self.items:
+            bucket = by_playbook.setdefault(item.playbook, [])
+            if len(bucket) < 35:
+                bucket.append(
+                    {
+                        "kind": item.kind,
+                        "path": item.path,
+                        "line": item.line,
+                        "symbol": item.symbol,
+                        "summary": item.summary,
+                        "risk_signals": list(item.risk_signals),
+                        "http_method": item.http_method,
+                        "route_path": item.route_path,
+                        "auth_markers": list(item.auth_markers),
+                    }
+                )
+        return {
+            "overall_hash": self.overall_hash,
+            "files_scanned": self.files_scanned,
+            "counts": dict(self.counts),
+            "playbook_hashes": dict(self.playbook_hashes),
+            "samples_by_playbook": by_playbook,
+        }
+
+
+@dataclass(slots=True)
 class SecurityScanBundle:
     """Complete deterministic security scan output for one repository snapshot."""
 
@@ -68,6 +137,7 @@ class SecurityScanBundle:
     metrics: dict[str, Any]
     verify_commands: list[str]
     dependencies_scanned: int = 0
+    attack_surface: AttackSurfaceInventory | None = None
 
 
 @dataclass(slots=True)
@@ -218,3 +288,115 @@ class TestVerifierDecision(BaseModel):
 
 class TestAuditVerifierPayload(BaseModel):
     decisions: list[TestVerifierDecision] = Field(default_factory=list)
+
+
+# --- Layer 2 White-Box Pentest / AppSec Hunter & Skeptical Verifier schemas ---
+# Flat, union-free schemas for Gemini FST structured decoding compatibility.
+
+
+class RepoSecuritySpec(BaseModel):
+    """IRIS-style inferred security primitives for a repository (auth, scoping, SSRF guards, sinks)."""
+
+    framework_summary: str = Field(
+        default="",
+        description="1-2 sentences describing the stack (e.g. Django DRF + ClickHouse + Qdrant + Next.js).",
+    )
+    auth_decorators: list[str] = Field(
+        default_factory=list,
+        description="Auth/permission decorators, middleware, or dependencies used across endpoints.",
+    )
+    tenant_scope_helpers: list[str] = Field(
+        default_factory=list,
+        description="Functions/methods/filters enforcing org or tenant ownership isolation.",
+    )
+    ssrf_guards: list[str] = Field(
+        default_factory=list,
+        description="URL validation / private-IP blocking / egress guard helpers.",
+    )
+    query_sanitizers: list[str] = Field(
+        default_factory=list,
+        description="SQL/ClickHouse/vector query validators or role-scoping wrappers.",
+    )
+    sensitive_model_fields: list[str] = Field(
+        default_factory=list,
+        description="Credential, token, secret, or PII field names that must not leak in read APIs/logs.",
+    )
+    high_risk_trust_boundaries: list[str] = Field(
+        default_factory=list,
+        description="Top 3-10 trust boundaries warranting deep auditing (routes, proxies, DB/vector boundaries).",
+    )
+
+
+class PlaybookCandidateItem(BaseModel):
+    """Candidate architectural / business-logic security finding discovered by a white-box playbook."""
+
+    title: str = Field(description="Concise outcome-first title under 120 characters.")
+    severity: AuditSeverity = Field(default="P1")
+    risk_level: AuditRisk = Field(default="high")
+    asvs_id: str = Field(
+        default="",
+        description="OWASP ASVS 5.0 requirement ID (e.g. V8.4.1, V6.3.1, V10.1.1, V1.2.1).",
+    )
+    cwe_ids: list[str] = Field(
+        default_factory=list,
+        description="Relevant CWE IDs (e.g. CWE-639, CWE-918, CWE-287).",
+    )
+    prerequisite_privilege: PrivilegeLevel = Field(default="org_member")
+    entry_point: str = Field(
+        default="",
+        description="HTTP route, proxy path, CLI/worker entrypoint, or IaC resource (e.g. POST /connections/test-endpoint/).",
+    )
+    path: str = Field(description="Exact repo-relative primary file path verified in worktree.")
+    start_line: int = Field(default=1, description="1-based start line in primary file.")
+    end_line: int = Field(default=1, description="1-based end line in primary file.")
+    call_chain: list[str] = Field(
+        default_factory=list,
+        description="Ordered file:line trace from entry point to vulnerable sink (up to 8 hops).",
+    )
+    summary: str = Field(
+        description="Concrete 2-5 sentence explanation of the missing control, trust-boundary flaw, and impact.",
+    )
+    remediation_guidance: str = Field(
+        default="",
+        description="Minimal, concrete defensive fix grounded in this repository's conventions.",
+    )
+    regression_test_path: str = Field(
+        default="",
+        description="Suggested repo-relative test file path for a defensive regression test.",
+    )
+    regression_test_code: str = Field(
+        default="",
+        description="Self-contained defensive unit/integration test asserting the invariant (e.g. 403/404 cross-tenant or SSRF rejection).",
+    )
+
+
+class PlaybookHunterPayload(BaseModel):
+    """Structured output returned by one OWASP ASVS 5.0 white-box audit playbook."""
+
+    playbook_summary: str = Field(
+        default="",
+        description="1-2 sentence factual summary of trust boundaries checked by this playbook.",
+    )
+    findings: list[PlaybookCandidateItem] = Field(default_factory=list)
+    injection_detected: bool = Field(default=False)
+    injection_evidence: str = Field(default="")
+
+
+class PentestVerifierDecision(BaseModel):
+    """Independent skeptical verification decision for one candidate AppSec finding."""
+
+    index: int
+    keep: bool
+    adjusted_severity: Literal["unchanged", "P0", "P1", "P2"] = Field(default="unchanged")
+    adjusted_asvs_id: str = Field(default="")
+    verification_note: str = Field(
+        default="",
+        description="Concrete code-grounded justification for keeping or dropping this candidate.",
+    )
+    polished_title: str = Field(default="")
+    polished_summary: str = Field(default="")
+
+
+class PentestVerifierPayload(BaseModel):
+    decisions: list[PentestVerifierDecision] = Field(default_factory=list)
+    injection_detected: bool = Field(default=False)

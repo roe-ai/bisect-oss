@@ -1,5 +1,8 @@
-import { getSandbox, type ExecOptions, type ExecResult } from "@cloudflare/sandbox";
+import { Files } from "@cloudflare/sandbox";
+import { DurableObject } from "cloudflare:workers";
 import type { BisectCloudEnv, SandboxVerifyRequest, SandboxVerifyResult } from "./types";
+
+const SANDBOX_INACTIVITY_TIMEOUT_MS = 2 * 60 * 1000;
 
 export const ALLOWED_SANDBOX_BINS = new Set<string>([
   "pytest",
@@ -62,12 +65,22 @@ export function buildSandboxExecEnv(): Record<string, string> {
   };
 }
 
-export function redactCredentials(text: string): string {
-  return text.replace(URL_CREDS_RE, "$1***@");
+export function redactCredentials(text: string, extraSecrets: readonly string[] = []): string {
+  let out = text.replace(URL_CREDS_RE, "$1***@");
+  for (const secret of extraSecrets) {
+    if (secret) {
+      out = out.split(secret).join("***");
+    }
+  }
+  return out;
 }
 
-function truncateOutput(text: string, limit: number = MAX_OUTPUT_CHARS): string {
-  const redacted = redactCredentials(text);
+function truncateOutput(
+  text: string,
+  limit: number = MAX_OUTPUT_CHARS,
+  extraSecrets: readonly string[] = [],
+): string {
+  const redacted = redactCredentials(text, extraSecrets);
   if (redacted.length <= limit) {
     return redacted;
   }
@@ -239,6 +252,7 @@ function hasForbiddenNodeInlineFlag(tokens: string[]): string | null {
 export interface ValidatedSandboxRequest {
   jobId: string;
   cloneUrl?: string;
+  cloneToken?: string;
   r2MirrorKey?: string;
   baseRef?: string;
   patchDiff?: string;
@@ -336,20 +350,49 @@ export function validateSandboxRequest(
   }
 
   let cloneUrl: string | undefined;
+  let parsedCloneUrl: URL | undefined;
   if (raw.cloneUrl !== undefined && raw.cloneUrl !== "") {
     if (typeof raw.cloneUrl !== "string" || SHELL_META_RE.test(raw.cloneUrl)) {
       return { ok: false, error: "Invalid cloneUrl." };
     }
-    let parsedUrl: URL;
     try {
-      parsedUrl = new URL(raw.cloneUrl);
+      parsedCloneUrl = new URL(raw.cloneUrl);
     } catch {
       return { ok: false, error: "cloneUrl must be a valid HTTPS URL." };
     }
-    if (parsedUrl.protocol !== "https:" || !parsedUrl.hostname) {
+    if (parsedCloneUrl.protocol !== "https:" || !parsedCloneUrl.hostname) {
       return { ok: false, error: "cloneUrl must use https:// protocol." };
     }
+    if (parsedCloneUrl.username || parsedCloneUrl.password) {
+      return {
+        ok: false,
+        error: "cloneUrl must not embed credentials; pass cloneToken separately.",
+      };
+    }
     cloneUrl = raw.cloneUrl;
+  }
+
+  let cloneToken: string | undefined;
+  if (raw.cloneToken !== undefined && raw.cloneToken !== "") {
+    if (typeof raw.cloneToken !== "string") {
+      return { ok: false, error: "Invalid cloneToken." };
+    }
+    const trimmedTok = raw.cloneToken.trim();
+    if (!/^[\x21-\x7e]{1,512}$/.test(trimmedTok)) {
+      return { ok: false, error: "Invalid cloneToken." };
+    }
+    if (
+      !parsedCloneUrl ||
+      parsedCloneUrl.protocol !== "https:" ||
+      parsedCloneUrl.hostname.toLowerCase() !== "github.com" ||
+      parsedCloneUrl.port !== ""
+    ) {
+      return {
+        ok: false,
+        error: "cloneToken may only be used with https://github.com/ cloneUrl targets.",
+      };
+    }
+    cloneToken = trimmedTok;
   }
 
   let r2MirrorKey: string | undefined;
@@ -416,6 +459,7 @@ export function validateSandboxRequest(
     value: {
       jobId,
       cloneUrl,
+      cloneToken,
       r2MirrorKey,
       baseRef,
       patchDiff,
@@ -426,8 +470,24 @@ export function validateSandboxRequest(
   };
 }
 
+export interface SandboxExecOptions {
+  cwd?: string;
+  env?: Record<string, string>;
+  timeout?: number;
+}
+
+export interface SandboxExecResult {
+  success: boolean;
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  command: string;
+  duration: number;
+  timestamp: string;
+}
+
 export interface SandboxHandle {
-  exec(command: string, options?: ExecOptions): Promise<ExecResult>;
+  exec(command: string, options?: SandboxExecOptions): Promise<SandboxExecResult>;
   writeFile(
     path: string,
     content: string | ReadableStream<Uint8Array>,
@@ -436,13 +496,151 @@ export interface SandboxHandle {
   destroy(): Promise<void>;
 }
 
+/**
+ * Sandbox Durable Object built on the Cloudflare Containers native API (`this.ctx.container`)
+ * and `@cloudflare/sandbox` 1.0 `Files` helper. Preserves the `Sandbox` DO class name so
+ * existing Wrangler migrations stay unchanged while isolating untrusted autofix verification.
+ */
+export class Sandbox extends DurableObject<BisectCloudEnv> implements SandboxHandle {
+  private async ensureContainer(): Promise<Container> {
+    const container = this.ctx.container;
+    if (!container) {
+      throw new Error("The container binding is not configured");
+    }
+    if (!container.running) {
+      const configuredImages = container.images ?? {};
+      const image = configuredImages.sandbox ?? Object.values(configuredImages)[0];
+      if (image) {
+        container.start({ image, enableInternet: true });
+      } else {
+        container.start({ enableInternet: true });
+      }
+      if (typeof container.setInactivityTimeout === "function") {
+        await container.setInactivityTimeout(SANDBOX_INACTIVITY_TIMEOUT_MS);
+      }
+    }
+    return container;
+  }
+
+  async mkdir(path: string, options?: { recursive?: boolean }): Promise<void> {
+    const container = await this.ensureContainer();
+    const files = new Files(container);
+    await files.mkdir(path, options);
+  }
+
+  async writeFile(
+    path: string,
+    content: string | ReadableStream<Uint8Array>,
+  ): Promise<void> {
+    const container = await this.ensureContainer();
+    const files = new Files(container);
+    await files.writeFile(path, content);
+  }
+
+  async exec(command: string, options?: SandboxExecOptions): Promise<SandboxExecResult> {
+    const container = await this.ensureContainer();
+    const startedAt = Date.now();
+    const controller = new AbortController();
+    const timeoutMs =
+      typeof options?.timeout === "number" &&
+      Number.isFinite(options.timeout) &&
+      options.timeout > 0
+        ? Math.trunc(options.timeout)
+        : undefined;
+    let timedOut = false;
+    let proc: ExecProcess | undefined;
+    const timer =
+      timeoutMs !== undefined
+        ? setTimeout(() => {
+            timedOut = true;
+            controller.abort(new Error(`Sandbox command timed out after ${timeoutMs}ms`));
+            try {
+              proc?.kill(9);
+            } catch {
+              // Ignore if process has already exited.
+            }
+          }, timeoutMs)
+        : undefined;
+
+    try {
+      proc = await container.exec(["/bin/sh", "-c", command], {
+        cwd: options?.cwd,
+        env: options?.env,
+        signal: controller.signal,
+      });
+      if (timedOut) {
+        try {
+          proc.kill(9);
+        } catch {
+          // Ignore if process has already exited.
+        }
+        return {
+          success: false,
+          exitCode: 124,
+          stdout: "",
+          stderr: `Command timed out after ${timeoutMs}ms`,
+          command,
+          duration: Date.now() - startedAt,
+          timestamp: new Date().toISOString(),
+        };
+      }
+      const output = await proc.output();
+      const decoder = new TextDecoder();
+      const stdout = decoder.decode(output.stdout);
+      const stderr = decoder.decode(output.stderr);
+      if (timedOut) {
+        return {
+          success: false,
+          exitCode: 124,
+          stdout,
+          stderr: stderr || `Command timed out after ${timeoutMs}ms`,
+          command,
+          duration: Date.now() - startedAt,
+          timestamp: new Date().toISOString(),
+        };
+      }
+      return {
+        success: output.exitCode === 0,
+        exitCode: output.exitCode,
+        stdout,
+        stderr,
+        command,
+        duration: Date.now() - startedAt,
+        timestamp: new Date().toISOString(),
+      };
+    } catch (error) {
+      if (timedOut) {
+        return {
+          success: false,
+          exitCode: 124,
+          stdout: "",
+          stderr: `Command timed out after ${timeoutMs}ms`,
+          command,
+          duration: Date.now() - startedAt,
+          timestamp: new Date().toISOString(),
+        };
+      }
+      throw error;
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+    }
+  }
+
+  async destroy(): Promise<void> {
+    const container = this.ctx.container;
+    if (!container) {
+      return;
+    }
+    await container.destroy();
+  }
+}
+
 export type SandboxFactory = (env: BisectCloudEnv, sandboxId: string) => SandboxHandle;
 
 const defaultSandboxFactory: SandboxFactory = (env, sandboxId) =>
-  getSandbox(env.SANDBOX, sandboxId, {
-    sleepAfter: "2m",
-    normalizeId: true,
-  });
+  env.SANDBOX.getByName(sandboxId);
 
 /**
  * Executes untrusted autofix verification commands inside an ephemeral Cloudflare Sandbox
@@ -477,6 +675,15 @@ export async function runSandboxVerification(
   const stdoutParts: string[] = [];
   const stderrParts: string[] = [];
   let commandsRun = 0;
+
+  const extraSecrets: string[] = [];
+  const cloneBasicAuth = req.cloneToken ? btoa(`x-access-token:${req.cloneToken}`) : "";
+  if (req.cloneToken) {
+    extraSecrets.push(req.cloneToken);
+  }
+  if (cloneBasicAuth) {
+    extraSecrets.push(cloneBasicAuth);
+  }
 
   const remainingTimeoutMs = (): number => Math.max(1_000, deadlineMs - Date.now());
 
@@ -517,8 +724,12 @@ export async function runSandboxVerification(
         return {
           ok: false,
           exitCode: cloneRes.exitCode,
-          stdout: truncateOutput(cloneRes.stdout),
-          stderr: truncateOutput(cloneRes.stderr || "Failed to clone R2 bundle"),
+          stdout: truncateOutput(cloneRes.stdout, MAX_OUTPUT_CHARS, extraSecrets),
+          stderr: truncateOutput(
+            cloneRes.stderr || "Failed to clone R2 bundle",
+            MAX_OUTPUT_CHARS,
+            extraSecrets,
+          ),
           durationMs: Date.now() - startedAt,
           commandsRun: 0,
           error: "clone_failed",
@@ -537,8 +748,12 @@ export async function runSandboxVerification(
           return {
             ok: false,
             exitCode: checkoutRes.exitCode,
-            stdout: truncateOutput(checkoutRes.stdout),
-            stderr: truncateOutput(checkoutRes.stderr || "Failed to checkout baseRef"),
+            stdout: truncateOutput(checkoutRes.stdout, MAX_OUTPUT_CHARS, extraSecrets),
+            stderr: truncateOutput(
+              checkoutRes.stderr || "Failed to checkout baseRef",
+              MAX_OUTPUT_CHARS,
+              extraSecrets,
+            ),
             durationMs: Date.now() - startedAt,
             commandsRun: 0,
             error: "checkout_failed",
@@ -555,17 +770,29 @@ export async function runSandboxVerification(
           `git -C ${WORKSPACE_REPO_DIR} ${GIT_SAFE_CONFIG_FLAGS} checkout FETCH_HEAD`
         : `git ${GIT_SAFE_CONFIG_FLAGS} -c protocol.file.allow=never -c protocol.ext.allow=never ` +
           `clone --depth=1 ${explicitBaseRef ? `--branch ${shellSingleQuote(explicitBaseRef)} --single-branch ` : ""}${quotedUrl} ${WORKSPACE_REPO_DIR}`;
+      // Pass ephemeral GitHub authentication ONLY via process-scoped GIT_CONFIG_* env vars
+      // during clone/fetch so the token never appears in argv, remote.origin.url, or .git/config.
+      const cloneEnv: Record<string, string> = { ...safeEnv };
+      if (cloneBasicAuth) {
+        cloneEnv.GIT_CONFIG_COUNT = "1";
+        cloneEnv.GIT_CONFIG_KEY_0 = "http.https://github.com/.extraheader";
+        cloneEnv.GIT_CONFIG_VALUE_0 = `AUTHORIZATION: basic ${cloneBasicAuth}`;
+      }
       const cloneRes = await sandbox.exec(cloneCmd, {
         cwd: "/workspace",
-        env: safeEnv,
+        env: cloneEnv,
         timeout: remainingTimeoutMs(),
       });
       if (cloneRes.exitCode !== 0) {
         return {
           ok: false,
           exitCode: cloneRes.exitCode,
-          stdout: truncateOutput(cloneRes.stdout),
-          stderr: truncateOutput(cloneRes.stderr || "Failed to clone repository"),
+          stdout: truncateOutput(cloneRes.stdout, MAX_OUTPUT_CHARS, extraSecrets),
+          stderr: truncateOutput(
+            cloneRes.stderr || "Failed to clone repository",
+            MAX_OUTPUT_CHARS,
+            extraSecrets,
+          ),
           durationMs: Date.now() - startedAt,
           commandsRun: 0,
           error: "clone_failed",
@@ -598,8 +825,12 @@ export async function runSandboxVerification(
         return {
           ok: false,
           exitCode: applyRes.exitCode,
-          stdout: truncateOutput(applyRes.stdout),
-          stderr: truncateOutput(applyRes.stderr || "Failed to apply autofix patch"),
+          stdout: truncateOutput(applyRes.stdout, MAX_OUTPUT_CHARS, extraSecrets),
+          stderr: truncateOutput(
+            applyRes.stderr || "Failed to apply autofix patch",
+            MAX_OUTPUT_CHARS,
+            extraSecrets,
+          ),
           durationMs: Date.now() - startedAt,
           commandsRun: 0,
           error: "patch_apply_failed",
@@ -623,8 +854,12 @@ export async function runSandboxVerification(
       return {
         ok: false,
         exitCode: scrubRes.exitCode,
-        stdout: truncateOutput(scrubRes.stdout),
-        stderr: truncateOutput(scrubRes.stderr || "Failed to scrub sandbox git credentials"),
+        stdout: truncateOutput(scrubRes.stdout, MAX_OUTPUT_CHARS, extraSecrets),
+        stderr: truncateOutput(
+          scrubRes.stderr || "Failed to scrub sandbox git credentials",
+          MAX_OUTPUT_CHARS,
+          extraSecrets,
+        ),
         durationMs: Date.now() - startedAt,
         commandsRun: 0,
         error: "credential_scrub_failed",
@@ -637,9 +872,11 @@ export async function runSandboxVerification(
         return {
           ok: false,
           exitCode: 124,
-          stdout: truncateOutput(stdoutParts.join("\n")),
+          stdout: truncateOutput(stdoutParts.join("\n"), MAX_OUTPUT_CHARS, extraSecrets),
           stderr: truncateOutput(
             [...stderrParts, `Sandbox timeout (${req.timeoutSeconds}s) exceeded.`].join("\n"),
+            MAX_OUTPUT_CHARS,
+            extraSecrets,
           ),
           durationMs: Date.now() - startedAt,
           commandsRun,
@@ -660,8 +897,8 @@ export async function runSandboxVerification(
         return {
           ok: false,
           exitCode: res.exitCode,
-          stdout: truncateOutput(stdoutParts.join("\n")),
-          stderr: truncateOutput(stderrParts.join("\n")),
+          stdout: truncateOutput(stdoutParts.join("\n"), MAX_OUTPUT_CHARS, extraSecrets),
+          stderr: truncateOutput(stderrParts.join("\n"), MAX_OUTPUT_CHARS, extraSecrets),
           durationMs: Date.now() - startedAt,
           commandsRun,
         };
@@ -671,20 +908,21 @@ export async function runSandboxVerification(
     return {
       ok: true,
       exitCode: 0,
-      stdout: truncateOutput(stdoutParts.join("\n")),
-      stderr: truncateOutput(stderrParts.join("\n")),
+      stdout: truncateOutput(stdoutParts.join("\n"), MAX_OUTPUT_CHARS, extraSecrets),
+      stderr: truncateOutput(stderrParts.join("\n"), MAX_OUTPUT_CHARS, extraSecrets),
       durationMs: Date.now() - startedAt,
       commandsRun,
     };
   } catch (error) {
     const errMessage = redactCredentials(
       error instanceof Error ? error.message : String(error),
+      extraSecrets,
     );
     return {
       ok: false,
       exitCode: 1,
-      stdout: truncateOutput(stdoutParts.join("\n")),
-      stderr: truncateOutput([...stderrParts, errMessage].join("\n")),
+      stdout: truncateOutput(stdoutParts.join("\n"), MAX_OUTPUT_CHARS, extraSecrets),
+      stderr: truncateOutput([...stderrParts, errMessage].join("\n"), MAX_OUTPUT_CHARS, extraSecrets),
       durationMs: Date.now() - startedAt,
       commandsRun,
       error: errMessage,

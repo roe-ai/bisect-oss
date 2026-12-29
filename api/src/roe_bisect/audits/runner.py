@@ -11,11 +11,22 @@ from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from roe_bisect.audits import AUDIT_KIND_CI_TESTS, AUDIT_KIND_SECURITY, VALID_AUDIT_KINDS
+from roe_bisect.audits import (
+    APPSEC_CATEGORY_SET,
+    AUDIT_KIND_CI_TESTS,
+    AUDIT_KIND_SECURITY,
+    VALID_AUDIT_KINDS,
+)
 from roe_bisect.audits.ci_test_scanner import run_deterministic_ci_test_scan
+from roe_bisect.audits.kb_sync import sync_security_kb_artifacts
 from roe_bisect.audits.llm_auditor import audit_ci_and_tests, triage_security_findings
+from roe_bisect.audits.pentest_auditor import run_whitebox_pentest_audit
+from roe_bisect.audits.sandbox_verify import verify_candidates_in_sandbox
 from roe_bisect.audits.schemas import AuditCandidate
-from roe_bisect.audits.security_scanner import run_deterministic_security_scan
+from roe_bisect.audits.security_scanner import (
+    is_version_only_outdated_candidate,
+    run_deterministic_security_scan,
+)
 from roe_bisect.backend_settings import effective_settings
 from roe_bisect.config import Settings
 from roe_bisect.github_client import GitHubClient
@@ -31,10 +42,66 @@ logger = logging.getLogger(__name__)
 
 AUDIT_JOB_STALE_MINUTES = 30
 ACTIVE_FINDING_STATUSES = ("open", "claimed", "in_pr")
+WEEKLY_FULL_DEEP_INTERVAL = timedelta(days=6, hours=18)
 
 
 def _as_utc(dt: datetime) -> datetime:
     return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+
+
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        return _as_utc(datetime.fromisoformat(raw.strip().replace("Z", "+00:00")))
+    except ValueError:
+        return None
+
+
+def _last_full_deep_audit_at(
+    session: Session,
+    *,
+    repo_id: int,
+    exclude_run_id: int | None,
+    prior_metrics: dict[str, Any],
+) -> datetime | None:
+    """Return UTC timestamp of the most recent completed full white-box deep audit for `repo_id`."""
+    direct = _parse_iso_utc(prior_metrics.get("last_full_deep_at"))
+    if direct is not None:
+        return direct
+    stmt = (
+        select(RepoAuditRun.metrics_json, RepoAuditRun.completed_at)
+        .where(
+            RepoAuditRun.repo_id == repo_id,
+            RepoAuditRun.audit_kind == AUDIT_KIND_SECURITY,
+            RepoAuditRun.status == "completed",
+            RepoAuditRun.completed_at.is_not(None),
+        )
+        .order_by(RepoAuditRun.completed_at.desc(), RepoAuditRun.id.desc())
+        .limit(20)
+    )
+    if exclude_run_id is not None:
+        stmt = stmt.where(RepoAuditRun.id != exclude_run_id)
+    for row_metrics, completed_at in session.execute(stmt).all():
+        if not isinstance(row_metrics, dict):
+            continue
+        ts = _parse_iso_utc(row_metrics.get("last_full_deep_at"))
+        if ts is not None:
+            return ts
+        deep_info = row_metrics.get("deep_audit")
+        if isinstance(deep_info, dict) and (
+            deep_info.get("full_sweep") is True
+            or (
+                deep_info.get("full_sweep") is None
+                and deep_info.get("mode") in ("weekly_full", "deep")
+            )
+        ):
+            playbooks_run = deep_info.get("playbooks_run") or []
+            playbooks_failed = deep_info.get("playbooks_failed") or []
+            playbooks_budget_skipped = deep_info.get("playbooks_budget_skipped") or []
+            if (playbooks_run or (not playbooks_failed and not playbooks_budget_skipped)) and completed_at is not None:
+                return _as_utc(completed_at)
+    return None
 
 
 def deliver_oncall_slack_message(
@@ -118,6 +185,7 @@ def expire_claims_and_snoozes(
     session: Session,
     *,
     repo_id: int | None = None,
+    repo_ids: list[int] | set[int] | None = None,
     audit_kind: str | None = None,
     claim_ttl_hours: int = 72,
     now: datetime | None = None,
@@ -145,6 +213,35 @@ def expire_claims_and_snoozes(
         )
         .values(status="open", snooze_until=None)
     )
+    if repo_ids is not None and repo_id is None:
+        rid_list = sorted(set(repo_ids))
+        if not rid_list:
+            return {"expired_claims": 0, "woken_snoozes": 0}
+        if audit_kind is not None:
+            claim_upd = claim_upd.where(RepoAuditFinding.audit_kind == audit_kind)
+            snooze_upd = snooze_upd.where(RepoAuditFinding.audit_kind == audit_kind)
+        expired_claims = 0
+        woken_snoozes = 0
+        for i in range(0, len(rid_list), 80):
+            chunk = rid_list[i : i + 80]
+            expired_claims += int(
+                session.execute(
+                    claim_upd.where(RepoAuditFinding.repo_id.in_(chunk)).execution_options(
+                        synchronize_session=False
+                    )
+                ).rowcount
+                or 0
+            )
+            woken_snoozes += int(
+                session.execute(
+                    snooze_upd.where(RepoAuditFinding.repo_id.in_(chunk)).execution_options(
+                        synchronize_session=False
+                    )
+                ).rowcount
+                or 0
+            )
+        return {"expired_claims": expired_claims, "woken_snoozes": woken_snoozes}
+
     if repo_id is not None:
         claim_upd = claim_upd.where(RepoAuditFinding.repo_id == repo_id)
         snooze_upd = snooze_upd.where(RepoAuditFinding.repo_id == repo_id)
@@ -153,10 +250,10 @@ def expire_claims_and_snoozes(
         snooze_upd = snooze_upd.where(RepoAuditFinding.audit_kind == audit_kind)
 
     expired_claims = int(
-        session.execute(claim_upd.execution_options(synchronize_session="fetch")).rowcount or 0
+        session.execute(claim_upd.execution_options(synchronize_session=False)).rowcount or 0
     )
     woken_snoozes = int(
-        session.execute(snooze_upd.execution_options(synchronize_session="fetch")).rowcount or 0
+        session.execute(snooze_upd.execution_options(synchronize_session=False)).rowcount or 0
     )
 
     return {"expired_claims": expired_claims, "woken_snoozes": woken_snoozes}
@@ -198,6 +295,10 @@ def reconcile_audit_findings(
 
     for cand in candidates:
         seen_fps.add(cand.fingerprint)
+        version_only_outdated = is_version_only_outdated_candidate(cand)
+        effective_severity = (
+            "P2" if version_only_outdated and cand.severity in ("P0", "P1") else cand.severity
+        )
         existing = by_fp.get(cand.fingerprint)
         if existing is None:
             row = RepoAuditFinding(
@@ -206,9 +307,12 @@ def reconcile_audit_findings(
                 fingerprint=cand.fingerprint,
                 category=cand.category,
                 action_type=cand.action_type,
-                severity=cand.severity,
+                severity=effective_severity,
                 risk_level=cand.risk_level,
                 reachability=cand.reachability,
+                sensitivity=cand.sensitivity or "standard",
+                verification_status=cand.verification_status,
+                asvs_id=cand.asvs_id[:32] if cand.asvs_id else None,
                 source=cand.source,
                 title=cand.title[:512],
                 summary=cand.summary,
@@ -246,7 +350,7 @@ def reconcile_audit_findings(
             cand.evidence.get("llm_triaged")
         )
         if not preserve_prior_llm:
-            existing.severity = cand.severity
+            existing.severity = effective_severity
             existing.risk_level = cand.risk_level
             if cand.reachability is not None:
                 existing.reachability = cand.reachability
@@ -256,7 +360,25 @@ def reconcile_audit_findings(
             if cand.bundle_key:
                 existing.bundle_key = cand.bundle_key[:128]
         else:
+            if (
+                version_only_outdated
+                and not (existing.advisory_ids_json or [])
+                and existing.severity in ("P0", "P1")
+            ):
+                # Heal legacy P0/P1 version-only dep_outdated rows on subsequent scans.
+                existing.severity = "P2"
             existing.evidence_json = {**cand.evidence, **(existing.evidence_json or {})}
+        # Never downgrade `restricted` sensitivity or stronger behavioral verification status.
+        if cand.sensitivity == "restricted":
+            existing.sensitivity = "restricted"
+        if cand.verification_status:
+            ver_rank = {"static_only": 0, "code_verified": 1, "reproduced_in_test": 2, "refuted": -1}
+            cur_rank = ver_rank.get(existing.verification_status or "", -1)
+            new_rank = ver_rank.get(cand.verification_status, -1)
+            if new_rank >= cur_rank or existing.verification_status is None:
+                existing.verification_status = cand.verification_status
+        if cand.asvs_id:
+            existing.asvs_id = cand.asvs_id[:32]
         existing.path = cand.path[:512]
         existing.start_line = cand.start_line
         existing.end_line = cand.end_line
@@ -336,6 +458,7 @@ def run_repo_audit(
     enable_llm: bool = True,
     query_external_apis: bool = True,
     force_llm: bool = False,
+    scan_mode: str = "auto",
 ) -> RepoAuditRun:
     """Execute one Security or CI/CD Test audit on `repo`'s default branch and persist results."""
     if audit_kind not in VALID_AUDIT_KINDS:
@@ -360,9 +483,11 @@ def run_repo_audit(
         run.error_message = None
         session.flush()
 
+    run_id = int(run.id) if run.id is not None else None
+    repo_full_name = str(repo.full_name)
     run_settings = effective_settings(session, settings, org_id=repo.org_id)
     owner, repo_short = (
-        repo.full_name.split("/", 1) if "/" in repo.full_name else (settings.github_org, repo.name)
+        repo_full_name.split("/", 1) if "/" in repo_full_name else (settings.github_org, repo.name)
     )
 
     try:
@@ -389,11 +514,60 @@ def run_repo_audit(
         run.commit_sha = head_sha
         run.backend = run_settings.backend
 
+        # Snapshot repo & prior run fields before persisting intermediate progress commits
+        # so SQLAlchemy `expire_on_commit` never triggers N+1 lazy reloads on D1/Postgres.
+        repo_id = int(repo.id)
+        repo_org_id = repo.org_id
+        repo_deep_mode = str(getattr(repo, "security_deep_audit_mode", None) or "off").lower()
+        repo_sandbox_verify = bool(getattr(repo, "security_sandbox_verify", False))
+        eff_scan_mode = (scan_mode or "auto").strip().lower()
+        base_requested_mode = str(
+            (run.metrics_json or {}).get("requested_scan_mode") or eff_scan_mode
+        )
+        progress_state: dict[str, Any] = {"requested_scan_mode": base_requested_mode}
+
+        # Durably commit the initial running RepoAuditRun (status, commit_sha, backend)
+        # BEFORE best-effort `_persist_progress` checkpoints so a transient DB error +
+        # rollback inside `_persist_progress` can never undo row creation or strip metadata.
+        session.commit()
+
+        def _persist_progress(
+            stage: str,
+            detail: str,
+            *,
+            completed_steps: int | None = None,
+            total_steps: int | None = None,
+            extra: dict[str, Any] | None = None,
+        ) -> None:
+            prog: dict[str, Any] = {
+                "stage": stage,
+                "detail": detail[:240],
+                "updated_at": datetime.now(UTC).isoformat(),
+            }
+            if completed_steps is not None:
+                prog["completed_steps"] = int(completed_steps)
+            if total_steps is not None:
+                prog["total_steps"] = int(total_steps)
+            if extra:
+                for k, v in extra.items():
+                    if v is not None:
+                        prog[k] = v
+            progress_state["progress"] = prog
+            try:
+                run.metrics_json = dict(progress_state)
+                session.commit()
+            except Exception as exc:
+                logger.debug("Skipping audit progress checkpoint for %s: %s", repo_full_name, exc)
+                try:
+                    session.rollback()
+                except Exception:
+                    pass
+
         # Check prior completed run for smart SHA delta skipping on CI/Test audits
         prior_completed = session.scalar(
             select(RepoAuditRun)
             .where(
-                RepoAuditRun.repo_id == repo.id,
+                RepoAuditRun.repo_id == repo_id,
                 RepoAuditRun.audit_kind == audit_kind,
                 RepoAuditRun.status == "completed",
                 RepoAuditRun.id != run.id,
@@ -401,9 +575,13 @@ def run_repo_audit(
             .order_by(RepoAuditRun.completed_at.desc(), RepoAuditRun.id.desc())
             .limit(1)
         )
+        prior_completed_sha = prior_completed.commit_sha if prior_completed is not None else None
+        prior_completed_metrics = (
+            dict(prior_completed.metrics_json or {}) if prior_completed is not None else {}
+        )
         existing_findings = session.scalars(
             select(RepoAuditFinding).where(
-                RepoAuditFinding.repo_id == repo.id,
+                RepoAuditFinding.repo_id == repo_id,
                 RepoAuditFinding.audit_kind == audit_kind,
             )
         ).all()
@@ -413,11 +591,102 @@ def run_repo_audit(
             if (f.evidence_json or {}).get("llm_triaged") or f.status == "dismissed"
         }
         dismissed_titles = [f.title for f in existing_findings if f.status == "dismissed"]
+        existing_pentest_cands: list[AuditCandidate] = [
+            AuditCandidate(
+                audit_kind="security",
+                fingerprint=prev.fingerprint,
+                category=prev.category,
+                action_type=prev.action_type,
+                severity=prev.severity,  # type: ignore[arg-type]
+                risk_level=prev.risk_level,  # type: ignore[arg-type]
+                reachability=prev.reachability,  # type: ignore[arg-type]
+                sensitivity=prev.sensitivity or "restricted",  # type: ignore[arg-type]
+                verification_status=prev.verification_status,  # type: ignore[arg-type]
+                asvs_id=prev.asvs_id,
+                source=prev.source,
+                title=prev.title,
+                summary=prev.summary,
+                path=prev.path,
+                start_line=prev.start_line,
+                end_line=prev.end_line,
+                bundle_key=prev.bundle_key,
+                advisory_ids=list(prev.advisory_ids_json or []),
+                evidence=dict(prev.evidence_json or {}),
+                remediation=dict(prev.remediation_json or {}),
+            )
+            for prev in existing_findings
+            if prev.source == "pentest_agent" and prev.status in ACTIVE_FINDING_STATUSES
+        ]
+        existing_ci_llm_cands: list[AuditCandidate] = [
+            AuditCandidate(
+                audit_kind="ci_tests",
+                fingerprint=prev.fingerprint,
+                category=prev.category,
+                action_type=prev.action_type,
+                severity=prev.severity,  # type: ignore[arg-type]
+                risk_level=prev.risk_level,  # type: ignore[arg-type]
+                source=prev.source,
+                title=prev.title,
+                summary=prev.summary,
+                path=prev.path,
+                start_line=prev.start_line,
+                end_line=prev.end_line,
+                bundle_key=prev.bundle_key,
+                evidence=dict(prev.evidence_json or {}),
+                remediation=dict(prev.remediation_json or {}),
+            )
+            for prev in existing_findings
+            if prev.source == "llm_audit" and prev.status in ACTIVE_FINDING_STATUSES
+        ]
 
-        kb_reader = LocalKbReader(settings.kb_dir, repo.full_name) if settings.kb_dir.is_dir() else None
+        kb_reader = LocalKbReader(settings.kb_dir, repo_full_name) if settings.kb_dir.is_dir() else None
 
-        def _execute_in_root(worktree_root: Path) -> tuple[list[AuditCandidate], dict[str, Any], str, float, str | None, dict[str, int]]:
+        expected_deep_run = (
+            audit_kind == AUDIT_KIND_SECURITY
+            and enable_llm
+            and bool(getattr(run_settings, "security_deep_audit_enabled", True))
+            and (
+                eff_scan_mode == "deep"
+                or (eff_scan_mode == "auto" and repo_deep_mode in ("surface_delta", "weekly_full"))
+            )
+        )
+        prior_full_deep_at = (
+            _last_full_deep_audit_at(
+                session,
+                repo_id=repo_id,
+                exclude_run_id=run.id,
+                prior_metrics=prior_completed_metrics,
+            )
+            if (repo_deep_mode == "weekly_full" or expected_deep_run)
+            else _parse_iso_utc(prior_completed_metrics.get("last_full_deep_at"))
+        )
+
+        _persist_progress(
+            "cloning",
+            f"Checking out {head_sha[:7]} worktree",
+            completed_steps=0,
+            total_steps=9 if expected_deep_run else 3,
+        )
+
+        def _execute_in_root(
+            worktree_root: Path,
+        ) -> tuple[
+            list[AuditCandidate],
+            dict[str, Any],
+            str,
+            float,
+            str | None,
+            dict[str, int],
+            Any,
+            dict[str, Any] | None,
+        ]:
             if audit_kind == AUDIT_KIND_SECURITY:
+                _persist_progress(
+                    "deterministic_scan",
+                    "Mapping attack surface & running Opengrep, Gitleaks, Trivy & OSV",
+                    completed_steps=1,
+                    total_steps=9 if expected_deep_run else 3,
+                )
                 bundle = run_deterministic_security_scan(
                     worktree_root,
                     owner=owner,
@@ -425,18 +694,44 @@ def run_repo_audit(
                     gh=gh,
                     enable_semgrep=run_settings.enable_semgrep,
                     semgrep_bin=run_settings.semgrep_bin,
+                    opengrep_bin=run_settings.opengrep_bin,
+                    gitleaks_bin=run_settings.gitleaks_bin,
+                    trivy_bin=run_settings.trivy_bin,
                     semgrep_configs=tuple(run_settings.semgrep_config_list),
                     query_external_apis=query_external_apis,
                 )
+                surf_counts = (
+                    bundle.attack_surface.counts if bundle.attack_surface is not None else {}
+                )
+                files_mapped = (
+                    bundle.attack_surface.files_scanned if bundle.attack_surface is not None else 0
+                )
+                routes_mapped = int(surf_counts.get("routes") or 0)
                 untriaged = (
                     {c.fingerprint for c in bundle.candidates}
                     if force_llm
                     else {c.fingerprint for c in bundle.candidates if c.fingerprint not in existing_triaged_fps}
                 )
+                from roe_bisect.pricing import TokenUsage
+
+                total_usage = TokenUsage()
+                total_cost = 0.0
+                model_used = (
+                    run_settings.review_model
+                    if run_settings.backend == "agy"
+                    else run_settings.resolve_fast_model()
+                )
                 if enable_llm and untriaged:
+                    _persist_progress(
+                        "triage",
+                        f"Mapped {files_mapped:,} files · triaging {len(untriaged)} new deterministic finding(s)",
+                        completed_steps=2,
+                        total_steps=9 if expected_deep_run else 3,
+                        extra={"files_scanned": files_mapped, "routes": routes_mapped},
+                    )
                     candidates, summary_md, usage, cost_usd, model_used = triage_security_findings(
                         run_settings,
-                        repo_full_name=repo.full_name,
+                        repo_full_name=repo_full_name,
                         commit_sha=head_sha,
                         worktree_root=worktree_root,
                         bundle=bundle,
@@ -444,39 +739,247 @@ def run_repo_audit(
                         dismissed_titles=dismissed_titles,
                         kb_reader=kb_reader,
                     )
+                    total_usage.merge(usage)
+                    total_cost += float(cost_usd or 0.0)
                 else:
-                    candidates = bundle.candidates
+                    candidates = list(bundle.candidates)
                     summary_md = (
                         f"Security scan at `{head_sha[:7]}` inspected {bundle.dependencies_scanned} "
-                        f"dependencies ({len(candidates)} active items; LLM skipped — no new untriaged deltas)."
+                        f"dependencies ({len(candidates)} active items; LLM triage skipped — no new untriaged deltas)."
                     )
-                    usage_dict = {"prompt": 0, "cached": 0, "output": 0, "thinking": 0}
-                    skipped_model = (
-                        run_settings.review_model
-                        if run_settings.backend == "agy"
-                        else run_settings.resolve_fast_model()
+
+                # Layer 2: White-box neuro-symbolic self-pentesting playbooks (OWASP ASVS 5.0)
+                deep_mode = repo_deep_mode
+                should_run_deep = (
+                    enable_llm
+                    and bool(getattr(run_settings, "security_deep_audit_enabled", True))
+                    and bundle.attack_surface is not None
+                    and (eff_scan_mode == "deep" or (eff_scan_mode == "auto" and deep_mode in ("surface_delta", "weekly_full")))
+                )
+                prior_metrics = prior_completed_metrics
+                prior_surface = prior_metrics.get("attack_surface") if isinstance(prior_metrics, dict) else {}
+                prior_pb_hashes = (
+                    dict(prior_surface.get("playbook_hashes") or {})
+                    if isinstance(prior_surface, dict)
+                    else {}
+                )
+                prior_spec = (
+                    prior_metrics.get("repo_security_spec")
+                    if isinstance(prior_metrics, dict)
+                    else None
+                )
+                prior_surface_hash = (
+                    str(prior_surface.get("overall_hash") or "")
+                    if isinstance(prior_surface, dict)
+                    else None
+                )
+                security_spec_out: dict[str, Any] | None = (
+                    dict(prior_spec) if isinstance(prior_spec, dict) else None
+                )
+
+                if should_run_deep and bundle.attack_surface is not None:
+                    weekly_full_due = (
+                        deep_mode == "weekly_full"
+                        and (
+                            prior_full_deep_at is None
+                            or (datetime.now(UTC) - prior_full_deep_at) >= WEEKLY_FULL_DEEP_INTERVAL
+                        )
                     )
-                    return candidates, bundle.metrics, summary_md, 0.0, skipped_model, usage_dict
+                    force_full_deep = (
+                        eff_scan_mode == "deep"
+                        or force_llm
+                        or weekly_full_due
+                    )
+
+                    def _on_pentest_progress(evt: dict[str, Any]) -> None:
+                        pb_done = int(evt.get("playbooks_completed") or 0)
+                        pb_tot = max(1, int(evt.get("playbooks_total") or 6))
+                        stage_name = str(evt.get("stage") or "playbook_hunt")
+                        base_steps = 2 if stage_name == "iris_spec" else (3 + pb_done)
+                        _persist_progress(
+                            stage_name,
+                            str(evt.get("detail") or "Running deep AppSec playbooks"),
+                            completed_steps=base_steps,
+                            total_steps=pb_tot + 4,
+                            extra={
+                                "files_scanned": files_mapped,
+                                "routes": routes_mapped,
+                                "current_playbook": evt.get("current_playbook"),
+                                "playbooks_completed": pb_done,
+                                "playbooks_total": pb_tot,
+                                "findings_so_far": int(evt.get("findings_so_far") or 0),
+                            },
+                        )
+
+                    deep_cands, deep_meta, deep_usage, deep_cost, deep_model = (
+                        run_whitebox_pentest_audit(
+                            run_settings,
+                            repo_full_name=repo_full_name,
+                            commit_sha=head_sha,
+                            worktree_root=worktree_root,
+                            inventory=bundle.attack_surface,
+                            verify_commands=bundle.verify_commands,
+                            dismissed_titles=dismissed_titles,
+                            kb_reader=kb_reader,
+                            prior_playbook_hashes=prior_pb_hashes,
+                            prior_security_spec=security_spec_out,
+                            prior_surface_hash=prior_surface_hash,
+                            force_full=force_full_deep,
+                            on_progress=_on_pentest_progress,
+                        )
+                    )
+                    total_usage.merge(deep_usage)
+                    total_cost += float(deep_cost or 0.0)
+                    model_used = deep_model or model_used
+                    if isinstance(deep_meta.get("repo_security_spec"), dict) and deep_meta["repo_security_spec"]:
+                        security_spec_out = deep_meta["repo_security_spec"]
+                    deep_incomplete = list(deep_meta.get("incomplete_playbooks") or [])
+                    deep_ran = list(deep_meta.get("playbooks_run") or [])
+                    completed_full_sweep = bool(force_full_deep and not deep_incomplete)
+                    # Advance weekly full-sweep timestamp once a forced full run makes forward progress
+                    # (or has 0 incomplete playbooks); any partial failed/budget-skipped playbooks already
+                    # have their `playbook_hashes` rolled back so the next daily surface_delta pass retries them.
+                    advanced_full_timer = bool(force_full_deep and (deep_ran or not deep_incomplete))
+                    effective_deep_mode = (
+                        "deep"
+                        if eff_scan_mode == "deep"
+                        else ("weekly_full" if force_full_deep and deep_mode == "weekly_full" else "surface_delta")
+                    )
+                    bundle.metrics["deep_audit"] = {
+                        "mode": effective_deep_mode,
+                        "configured_mode": deep_mode,
+                        "full_sweep": completed_full_sweep,
+                        "playbooks_run": deep_ran,
+                        "playbooks_skipped_unchanged": deep_meta.get("playbooks_skipped_unchanged") or [],
+                        "playbooks_failed": deep_meta.get("playbooks_failed") or [],
+                        "playbooks_budget_skipped": deep_meta.get("playbooks_budget_skipped") or [],
+                        "injection_detected": bool(deep_meta.get("injection_detected")),
+                        "findings_discovered": len(deep_cands),
+                    }
+                    if advanced_full_timer:
+                        bundle.metrics["last_full_deep_at"] = datetime.now(UTC).isoformat()
+                    elif prior_full_deep_at is not None:
+                        bundle.metrics["last_full_deep_at"] = prior_full_deep_at.isoformat()
+                    if security_spec_out:
+                        bundle.metrics["repo_security_spec"] = security_spec_out
+
+                    # Preserve existing active `pentest_agent` findings for playbooks that were
+                    # skipped unchanged or incomplete so reconciliation never falsely auto-resolves them.
+                    preserve_playbooks = set(deep_meta.get("playbooks_skipped_unchanged") or []) | set(
+                        deep_meta.get("incomplete_playbooks") or []
+                    )
+                    if preserve_playbooks:
+                        for prev_cand in existing_pentest_cands:
+                            if prev_cand.category in preserve_playbooks:
+                                deep_cands.append(prev_cand)
+                    if deep_meta.get("incomplete_playbooks"):
+                        bundle.metrics.setdefault("incomplete_sources", [])
+                        if "pentest_agent" not in bundle.metrics["incomplete_sources"]:
+                            bundle.metrics["incomplete_sources"].append("pentest_agent")
+                        # Do not cache new playbook hashes for failed/budget-skipped playbooks so the next
+                        # surface_delta sweep retries them instead of skipping them permanently.
+                        surf_dict = bundle.metrics.get("attack_surface")
+                        if isinstance(surf_dict, dict) and isinstance(surf_dict.get("playbook_hashes"), dict):
+                            pb_hashes_mut = dict(surf_dict["playbook_hashes"])
+                            for inc_pb in deep_meta["incomplete_playbooks"]:
+                                if inc_pb in prior_pb_hashes:
+                                    pb_hashes_mut[inc_pb] = prior_pb_hashes[inc_pb]
+                                else:
+                                    pb_hashes_mut.pop(inc_pb, None)
+                            surf_dict["playbook_hashes"] = pb_hashes_mut
+
+                    # Layer 3: Isolated zero-secret sandbox behavioral verification (opt-in)
+                    if repo_sandbox_verify and deep_cands:
+                        _persist_progress(
+                            "sandbox_verify",
+                            f"Running offline regression tests for {len(deep_cands)} finding(s)",
+                            completed_steps=len(deep_ran) + 3,
+                            total_steps=len(deep_ran) + 4,
+                            extra={
+                                "files_scanned": files_mapped,
+                                "routes": routes_mapped,
+                                "findings_so_far": len(deep_cands),
+                            },
+                        )
+                        sb_stats = verify_candidates_in_sandbox(
+                            run_settings,
+                            worktree_root=worktree_root,
+                            commit_sha=head_sha,
+                            candidates=deep_cands,
+                            repo_full_name=repo_full_name,
+                            github_token=(gh.token if gh is not None else ""),
+                            org_id=repo_org_id,
+                            repo_id=repo_id,
+                        )
+                        bundle.metrics["sandbox_verify"] = sb_stats
+                        deep_cands = [
+                            c for c in deep_cands if c.verification_status != "refuted"
+                        ]
+
+                    # Merge deterministic + deep candidates by fingerprint (prefer verified deep findings)
+                    merged_sec: dict[str, AuditCandidate] = {c.fingerprint: c for c in candidates}
+                    for dc in deep_cands:
+                        merged_sec[dc.fingerprint] = dc
+                    candidates = list(merged_sec.values())
+                    if deep_meta.get("playbooks_run"):
+                        summary_md = (
+                            f"{summary_md}\n\nWhite-box AppSec audit ran "
+                            f"{len(deep_meta['playbooks_run'])} playbook(s) "
+                            f"({', '.join(deep_meta['playbooks_run'])})."
+                        ).strip()
+                else:
+                    # Standard scan did not run deep pentest playbooks -> never auto-resolve prior `pentest_agent` rows
+                    # and never advance `playbook_hashes` so future `surface_delta` sweeps audit changed playbooks.
+                    bundle.metrics.setdefault("incomplete_sources", [])
+                    if "pentest_agent" not in bundle.metrics["incomplete_sources"]:
+                        bundle.metrics["incomplete_sources"].append("pentest_agent")
+                    surf_dict = bundle.metrics.get("attack_surface")
+                    if isinstance(surf_dict, dict):
+                        surf_dict["playbook_hashes"] = dict(prior_pb_hashes)
+                    if prior_full_deep_at is not None:
+                        bundle.metrics["last_full_deep_at"] = prior_full_deep_at.isoformat()
+
                 usage_dict = {
-                    "prompt": usage.prompt_tokens,
-                    "cached": usage.cached_tokens,
-                    "output": usage.output_tokens,
-                    "thinking": usage.thinking_tokens,
+                    "prompt": total_usage.prompt_tokens,
+                    "cached": total_usage.cached_tokens,
+                    "output": total_usage.output_tokens,
+                    "thinking": total_usage.thinking_tokens,
                 }
-                return candidates, bundle.metrics, summary_md, cost_usd, model_used, usage_dict
+                return (
+                    candidates,
+                    bundle.metrics,
+                    summary_md,
+                    round(total_cost, 6),
+                    model_used,
+                    usage_dict,
+                    bundle.attack_surface,
+                    security_spec_out,
+                )
 
             # CI/CD & Tests audit
+            _persist_progress(
+                "deterministic_scan",
+                "Scanning test suites & GitHub Actions workflows",
+                completed_steps=1,
+                total_steps=3,
+            )
             ci_bundle = run_deterministic_ci_test_scan(
                 worktree_root,
                 owner=owner,
                 repo_name=repo_short,
                 gh=gh,
             )
-            same_sha = prior_completed is not None and prior_completed.commit_sha == head_sha
+            same_sha = prior_completed_sha == head_sha
             if enable_llm and (force_llm or not same_sha):
+                _persist_progress(
+                    "llm_audit",
+                    "Analyzing CI workflows & test health recommendations",
+                    completed_steps=2,
+                    total_steps=3,
+                )
                 candidates, summary_md, usage, cost_usd, model_used = audit_ci_and_tests(
                     run_settings,
-                    repo_full_name=repo.full_name,
+                    repo_full_name=repo_full_name,
                     commit_sha=head_sha,
                     worktree_root=worktree_root,
                     bundle=ci_bundle,
@@ -489,7 +992,7 @@ def run_repo_audit(
                     "output": usage.output_tokens,
                     "thinking": usage.thinking_tokens,
                 }
-                return candidates, ci_bundle.metrics, summary_md, cost_usd, model_used, usage_dict
+                return candidates, ci_bundle.metrics, summary_md, cost_usd, model_used, usage_dict, None, None
 
             # Same SHA as previous completed run — reuse deterministic metrics & skip LLM spend!
             summary_md = (
@@ -498,34 +1001,13 @@ def run_repo_audit(
             )
             if same_sha:
                 # Preserve still-active LLM recommendations from the identical commit SHA so we don't auto-resolve them.
-                preserved = list(ci_bundle.candidates)
-                for prev in existing_findings:
-                    if prev.source == "llm_audit" and prev.status in ACTIVE_FINDING_STATUSES:
-                        preserved.append(
-                            AuditCandidate(
-                                audit_kind="ci_tests",
-                                fingerprint=prev.fingerprint,
-                                category=prev.category,
-                                action_type=prev.action_type,
-                                severity=prev.severity,  # type: ignore[arg-type]
-                                risk_level=prev.risk_level,  # type: ignore[arg-type]
-                                source=prev.source,
-                                title=prev.title,
-                                summary=prev.summary,
-                                path=prev.path,
-                                start_line=prev.start_line,
-                                end_line=prev.end_line,
-                                bundle_key=prev.bundle_key,
-                                evidence=dict(prev.evidence_json or {}),
-                                remediation=dict(prev.remediation_json or {}),
-                            )
-                        )
+                preserved = [*ci_bundle.candidates, *existing_ci_llm_cands]
                 return preserved, ci_bundle.metrics, summary_md, 0.0, run_settings.review_model, {
                     "prompt": 0,
                     "cached": 0,
                     "output": 0,
                     "thinking": 0,
-                }
+                }, None, None
             if not enable_llm:
                 ci_bundle.metrics.setdefault("incomplete_sources", [])
                 if "llm_audit" not in ci_bundle.metrics["incomplete_sources"]:
@@ -535,12 +1017,19 @@ def run_repo_audit(
                 "cached": 0,
                 "output": 0,
                 "thinking": 0,
-            }
+            }, None, None
 
         if local_repo is not None and local_repo.is_dir():
-            candidates, scan_metrics, summary_md, cost_usd, model_used, usage_dict = _execute_in_root(
-                local_repo
-            )
+            (
+                candidates,
+                scan_metrics,
+                summary_md,
+                cost_usd,
+                model_used,
+                usage_dict,
+                attack_surface_inv,
+                security_spec_out,
+            ) = _execute_in_root(local_repo)
         else:
             mirrors = MirrorManager(
                 settings.mirrors_dir,
@@ -548,12 +1037,25 @@ def run_repo_audit(
                 github_token=gh.token if gh else None,
             )
             with mirrors.checkout_worktree(
-                repo.full_name, base_sha=head_sha, head_sha=head_sha
+                repo_full_name, base_sha=head_sha, head_sha=head_sha
             ) as sandbox:
-                candidates, scan_metrics, summary_md, cost_usd, model_used, usage_dict = _execute_in_root(
-                    sandbox.root
-                )
+                (
+                    candidates,
+                    scan_metrics,
+                    summary_md,
+                    cost_usd,
+                    model_used,
+                    usage_dict,
+                    attack_surface_inv,
+                    security_spec_out,
+                ) = _execute_in_root(sandbox.root)
 
+        _persist_progress(
+            "reconciling",
+            "Reconciling findings & updating security posture",
+            completed_steps=(progress_state.get("progress") or {}).get("total_steps"),
+            total_steps=(progress_state.get("progress") or {}).get("total_steps"),
+        )
         incomplete_sources = {
             str(s) for s in (scan_metrics.get("incomplete_sources") or []) if isinstance(s, str)
         }
@@ -567,9 +1069,23 @@ def run_repo_audit(
             claim_ttl_hours=settings.audit_claim_ttl_hours,
             incomplete_sources=incomplete_sources,
         )
+        if audit_kind == AUDIT_KIND_SECURITY and attack_surface_inv is not None:
+            try:
+                kb_upserted = sync_security_kb_artifacts(
+                    session,
+                    repo=repo,
+                    commit_sha=head_sha,
+                    inventory=attack_surface_inv,
+                    security_spec=security_spec_out,
+                )
+                if kb_upserted:
+                    scan_metrics["kb_security_docs_synced"] = kb_upserted
+            except Exception as exc:
+                logger.debug("Skipping security KB sync for %s: %s", repo_full_name, exc)
 
         merged_metrics = {
             **scan_metrics,
+            "requested_scan_mode": base_requested_mode,
             "open_findings": rec["open_total"],
             "open_p0": rec["open_p0"],
             "open_p1": rec["open_p1"],
@@ -581,6 +1097,8 @@ def run_repo_audit(
             "estimated_time_saved_seconds": rec["est_time_saved_seconds"],
         }
         run.status = "completed"
+        run.commit_sha = head_sha
+        run.backend = run_settings.backend
         run.summary_markdown = summary_md
         run.metrics_json = merged_metrics
         run.model = model_used
@@ -594,8 +1112,7 @@ def run_repo_audit(
         return run
 
     except Exception as exc:
-        logger.exception("Audit %s failed for %s", audit_kind, repo.full_name)
-        run_id = run.id
+        logger.exception("Audit %s failed for %s", audit_kind, repo_full_name)
         session.rollback()
         if run_id is not None:
             failed_row = session.get(RepoAuditRun, run_id)
@@ -647,6 +1164,7 @@ def enqueue_audit_run(
     audit_kind: str,
     requested_by: str,
     trigger_type: str = "manual",
+    scan_mode: str = "auto",
 ) -> tuple[RepoAuditRun, bool]:
     """Queue an on-demand audit run if one isn't already queued/running for `(repo, audit_kind)`."""
     if audit_kind not in VALID_AUDIT_KINDS:
@@ -663,12 +1181,16 @@ def enqueue_audit_run(
     )
     if active is not None:
         return active, False
+    norm_mode = (scan_mode or "auto").strip().lower()
+    if norm_mode not in ("auto", "standard", "deep"):
+        norm_mode = "auto"
     row = RepoAuditRun(
         repo_id=repo.id,
         audit_kind=audit_kind,
         trigger_type=trigger_type,
         requested_by=requested_by[:128],
         status="queued",
+        metrics_json={"requested_scan_mode": norm_mode} if norm_mode != "auto" else {},
     )
     session.add(row)
     session.flush()
@@ -710,6 +1232,7 @@ def process_next_audit_run(
         session.commit()
         return {"run_id": candidate_id, "status": "failed"}
 
+    req_mode = str((run_row.metrics_json or {}).get("requested_scan_mode") or "auto")
     completed = run_repo_audit(
         session,
         settings,
@@ -720,6 +1243,7 @@ def process_next_audit_run(
         requested_by=run_row.requested_by,
         existing_run=run_row,
         force_llm=(run_row.trigger_type == "manual"),
+        scan_mode=req_mode,
     )
     return {
         "run_id": completed.id,
@@ -734,7 +1258,11 @@ def format_security_oncall_alert(
     settings: Settings,
     new_items: list[tuple[str, RepoAuditFinding]],
 ) -> str:
-    """Build a concise Slack OnCall alert for newly discovered P0/P1 security findings."""
+    """Build a concise Slack OnCall alert for newly discovered P0/P1 security findings.
+
+    Strictly redacts titles, file paths, entry points, and exploit traces for `restricted`
+    AppSec findings so unpatched vulnerability details are never leaked into Slack channels.
+    """
     base_url = settings.public_url.rstrip("/")
     p0_count = sum(1 for _, f in new_items if f.severity == "P0")
     p1_count = sum(1 for _, f in new_items if f.severity == "P1")
@@ -743,6 +1271,21 @@ def format_security_oncall_alert(
         f"(`{p0_count}` P0, `{p1_count}` P1)",
     ]
     for repo_name, f in new_items[:10]:
+        is_restricted = (
+            getattr(f, "sensitivity", "standard") == "restricted"
+            or f.category in APPSEC_CATEGORY_SET
+        )
+        if is_restricted:
+            asvs_tag = f", ASVS `{f.asvs_id}`" if getattr(f, "asvs_id", None) else ""
+            ver_tag = (
+                f" · _{f.verification_status}_"
+                if getattr(f, "verification_status", None)
+                else ""
+            )
+            lines.append(
+                f"• *[{f.severity}]* `{repo_name}` — Restricted AppSec finding (`{f.category}`{asvs_tag}){ver_tag} · _details hidden in Slack; admin view in Bisect_"
+            )
+            continue
         pkg_part = (
             f" `{f.package_name}` ({f.current_version or '?'} → {f.target_version or 'latest'})"
             if f.package_name
@@ -758,28 +1301,40 @@ def format_security_oncall_alert(
     return "\n".join(lines)
 
 
-def format_weekly_oncall_digest(session: Session, settings: Settings) -> str | None:
+def format_weekly_oncall_digest(
+    session: Session,
+    settings: Settings,
+    *,
+    org_id: int | None = None,
+    org_login: str | None = None,
+) -> str | None:
     """Build a Monday weekly rollup of Security posture & CI/Test bloat for the OnCall channel."""
     base_url = settings.public_url.rstrip("/")
-    sec_rows = session.execute(
+    sec_stmt = (
         select(Repo.full_name, RepoAuditFinding.severity, func.count(RepoAuditFinding.id))
         .join(Repo, Repo.id == RepoAuditFinding.repo_id)
         .where(
             RepoAuditFinding.audit_kind == AUDIT_KIND_SECURITY,
             RepoAuditFinding.status.in_(ACTIVE_FINDING_STATUSES),
         )
-        .group_by(Repo.full_name, RepoAuditFinding.severity)
-    ).all()
-
-    test_rows = session.execute(
+    )
+    test_stmt = (
         select(Repo.full_name, RepoAuditFinding)
         .join(Repo, Repo.id == RepoAuditFinding.repo_id)
         .where(
             RepoAuditFinding.audit_kind == AUDIT_KIND_CI_TESTS,
             RepoAuditFinding.status.in_(ACTIVE_FINDING_STATUSES),
         )
-        .order_by(RepoAuditFinding.severity.asc(), RepoAuditFinding.id.desc())
-        .limit(50)
+    )
+    if org_id is not None:
+        sec_stmt = sec_stmt.where(Repo.org_id == org_id)
+        test_stmt = test_stmt.where(Repo.org_id == org_id)
+
+    sec_rows = session.execute(
+        sec_stmt.group_by(Repo.full_name, RepoAuditFinding.severity)
+    ).all()
+    test_rows = session.execute(
+        test_stmt.order_by(RepoAuditFinding.severity.asc(), RepoAuditFinding.id.desc()).limit(50)
     ).all()
 
     if not sec_rows and not test_rows:
@@ -797,8 +1352,20 @@ def format_weekly_oncall_digest(session: Session, settings: Settings) -> str | N
         float((f.remediation_json or {}).get("est_time_saved_seconds") or 0.0) for _, f in test_rows
     )
 
+    display_org = (org_login or "").strip()
+    if not display_org and org_id is not None:
+        from roe_bisect.models import Organization
+
+        org_row = session.get(Organization, org_id)
+        if org_row is not None:
+            display_org = org_row.github_login
+    header = (
+        f":bar_chart: *Bisect Weekly Repo Health Digest ({display_org})*"
+        if display_org
+        else ":bar_chart: *Bisect Weekly Repo Health Digest*"
+    )
     lines = [
-        ":bar_chart: *Bisect Weekly Repo Health Digest*",
+        header,
         f"• *Security:* `{p0}` P0 · `{p1}` P1 · `{p2}` P2 open across {len(sec_repos)} repo(s) — <{base_url}/security|View Security>",
         f"• *CI/CD & Tests:* `{len(test_rows)}` open optimization(s) (~`{prunable_tests}` prunable/consolidatable tests, ~`{round(time_saved_s / 60.0, 1)}m` est. CI saved) — <{base_url}/ci-tests|View CI & Tests>",
     ]
@@ -832,7 +1399,7 @@ def run_scheduled_audits(
     ).all()
 
     results: list[dict[str, Any]] = []
-    new_high_sec: list[tuple[str, RepoAuditFinding]] = []
+    new_high_sec_by_org: dict[int | None, list[tuple[str, RepoAuditFinding]]] = {}
     for repo in repos:
         # Skip if already queued/running
         active = session.scalar(
@@ -885,8 +1452,10 @@ def run_scheduled_audits(
                         RepoAuditFinding.severity.in_(("P0", "P1")),
                     )
                 ).all()
-                for f in newly_added:
-                    new_high_sec.append((repo.full_name, f))
+                if newly_added:
+                    bucket = new_high_sec_by_org.setdefault(repo.org_id, [])
+                    for f in newly_added:
+                        bucket.append((repo.full_name, f))
             # Opt-in scheduled Auto-PR creation when repo.<kind>_autofix_mode == "auto"
             from roe_bisect.audits.autofix import maybe_enqueue_scheduled_autofix
 
@@ -898,10 +1467,22 @@ def run_scheduled_audits(
             except Exception as exc:
                 logger.warning("Scheduled Auto-PR enqueue failed for %s: %s", repo.full_name, exc)
 
-    if send_alert and audit_kind == AUDIT_KIND_SECURITY and new_high_sec:
-        notif_settings = effective_notification_settings(session, settings)
-        send_oncall_slack_message(
-            notif_settings, format_security_oncall_alert(notif_settings, new_high_sec)
-        )
+    if send_alert and audit_kind == AUDIT_KIND_SECURITY and new_high_sec_by_org:
+        from roe_bisect.server.auth import is_multi_org_strict
+
+        strict = is_multi_org_strict(session, settings)
+        for oid, items in new_high_sec_by_org.items():
+            if strict and oid is None:
+                continue
+            notif_settings = effective_notification_settings(
+                session,
+                settings,
+                org_id=oid,
+                allow_app_fallback=(not strict),
+                allow_env_fallback=(not strict),
+            )
+            send_oncall_slack_message(
+                notif_settings, format_security_oncall_alert(notif_settings, items)
+            )
 
     return results

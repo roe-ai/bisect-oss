@@ -52,6 +52,7 @@ from roe_bisect.models import (
     BotFinding,
     BotReviewRun,
     CiFailureAnalysis,
+    CommitPushProvenance,
     FindingReply,
     GitHubTeam,
     GitHubUser,
@@ -77,6 +78,24 @@ from roe_bisect.repo_settings import (
     sanitize_routing_rules,
     sanitize_summary_settings,
 )
+
+try:
+    from roe_bisect.reviewer.agy_cli import (
+        AgyLocationUnsupportedError,
+        is_agy_location_unsupported_error,
+        record_agy_egress_recycle,
+    )
+except ImportError:
+
+    class AgyLocationUnsupportedError(RuntimeError):  # type: ignore[no-redef]
+        pass
+
+    def is_agy_location_unsupported_error(_detail: str | None) -> bool:  # type: ignore[misc]
+        return False
+
+    def record_agy_egress_recycle(_reason: str = "location_unsupported") -> None:  # type: ignore[misc]
+        return None
+
 
 try:
     from roe_bisect.reviewer.agy_quota import (
@@ -200,20 +219,31 @@ def reclaim_stale_job_ids(
     max_attempts: int | None = None,
     org_id: int | None = None,
     limit: int | None = None,
+    max_runtime_minutes: int | None = None,
 ) -> tuple[list[int], int]:
     """Reclaim stale-locked running ReviewJobs, returning `(requeued_job_ids, total_reclaimed)`.
 
     Jobs below `max_attempts` transition back to `queued` and their IDs are returned in
     `requeued_job_ids` so push-based dispatchers (e.g. SaaS Cloudflare Queues) can re-dispatch them.
     Jobs at or above `max_attempts` transition to `failed` and are counted in `total_reclaimed`
-    only (never returned in `requeued_job_ids`).
+    only (never returned in `requeued_job_ids`). When `max_runtime_minutes` is provided, jobs
+    running past that absolute ceiling from `locked_at` are also reclaimed even if heartbeats
+    kept firing (livelock defense).
     """
     effective_max_attempts = 3 if max_attempts is None else max(1, int(max_attempts))
-    cutoff = datetime.now(UTC) - timedelta(minutes=max(1, stale_lock_minutes))
+    now = datetime.now(UTC)
+    safe_stale_minutes = max(1, int(stale_lock_minutes))
+    cutoff = now - timedelta(minutes=safe_stale_minutes)
+    stale_clause: Any = func.coalesce(ReviewJob.heartbeat_at, ReviewJob.locked_at) < cutoff
+    max_runtime_cutoff: datetime | None = None
+    if max_runtime_minutes is not None:
+        effective_max_runtime = max(safe_stale_minutes, int(max_runtime_minutes))
+        max_runtime_cutoff = now - timedelta(minutes=effective_max_runtime)
+        stale_clause = or_(stale_clause, ReviewJob.locked_at < max_runtime_cutoff)
     stmt = select(ReviewJob).where(
         ReviewJob.status == "running",
         ReviewJob.locked_at.is_not(None),
-        func.coalesce(ReviewJob.heartbeat_at, ReviewJob.locked_at) < cutoff,
+        stale_clause,
     )
     if org_id is not None:
         org_repo_ids = select(Repo.id).where(Repo.org_id == org_id)
@@ -224,21 +254,38 @@ def reclaim_stale_job_ids(
     if session.bind is not None and session.bind.dialect.name == "postgresql":
         stmt = stmt.with_for_update(skip_locked=True)
     stale = session.scalars(stmt).all()
-    now = datetime.now(UTC)
     requeued_ids: list[int] = []
     for job in stale:
+        exceeded_max_runtime = False
+        if max_runtime_cutoff is not None and job.locked_at is not None:
+            locked_utc = (
+                job.locked_at
+                if job.locked_at.tzinfo is not None
+                else job.locked_at.replace(tzinfo=UTC)
+            )
+            hb_ts = job.heartbeat_at or job.locked_at
+            hb_utc = hb_ts if hb_ts.tzinfo is not None else hb_ts.replace(tzinfo=UTC)
+            exceeded_max_runtime = locked_utc < max_runtime_cutoff and hb_utc >= cutoff
         if (job.attempts or 0) >= effective_max_attempts:
             job.status = "failed"
             job.completed_at = now
             job.heartbeat_at = None
             job.next_attempt_at = None
-            job.error_message = "Worker lock expired after reaching max attempts."
+            job.error_message = (
+                "Worker job exceeded maximum runtime after reaching max attempts."
+                if exceeded_max_runtime
+                else "Worker lock expired after reaching max attempts."
+            )
         else:
             job.status = "queued"
             job.locked_at = None
             job.heartbeat_at = None
             job.next_attempt_at = None
-            job.error_message = "Re-queued after stale worker lock expired."
+            job.error_message = (
+                "Re-queued after exceeding maximum job runtime."
+                if exceeded_max_runtime
+                else "Re-queued after stale worker lock expired."
+            )
             requeued_ids.append(int(job.id))
     if stale:
         session.flush()
@@ -251,12 +298,14 @@ def reclaim_stale_jobs(
     stale_lock_minutes: int,
     max_attempts: int,
     org_id: int | None = None,
+    max_runtime_minutes: int | None = None,
 ) -> int:
     _, total_reclaimed = reclaim_stale_job_ids(
         session,
         stale_lock_minutes=stale_lock_minutes,
         max_attempts=max_attempts,
         org_id=org_id,
+        max_runtime_minutes=max_runtime_minutes,
     )
     return total_reclaimed
 
@@ -387,11 +436,13 @@ def _open_worker_github_client(
     *,
     org_id: int | None = None,
     installation_id: int | None = None,
+    repositories: Sequence[str] | None = None,
     gh_factory: GitHubFactory | None = None,
 ) -> GitHubClient:
-    """Create a GitHub client for a worker job using per-org `installation_id` and DB `platform_github_app`."""
+    """Create a GitHub client for a worker job using per-org `installation_id` and single-repo scope."""
     if gh_factory is not None:
         return gh_factory()
+    repo_kwargs: dict[str, Any] = {"repositories": list(repositories)} if repositories else {}
     with session_factory() as db:
         inst_id = (
             installation_id
@@ -403,8 +454,20 @@ def _open_worker_github_client(
             and not settings.github_token
             and has_configured_github_app(settings, db=db)
         ):
-            return create_github_client(settings, installation_id=inst_id, db=db)
-    return create_github_client(settings)
+            try:
+                return create_github_client(
+                    settings, installation_id=inst_id, db=db, **repo_kwargs
+                )
+            except TypeError:
+                if repo_kwargs:
+                    return create_github_client(settings, installation_id=inst_id, db=db)
+                raise
+    try:
+        return create_github_client(settings, **repo_kwargs)
+    except TypeError:
+        if repo_kwargs:
+            return create_github_client(settings)
+        raise
 
 
 def _sum_billed_api_review_spend(
@@ -417,7 +480,7 @@ def _sum_billed_api_review_spend(
         BotReviewRun.started_at >= since,
     )
     agy_stmt = select(
-        BotReviewRun.cost_usd, BotReviewRun.backend, BotReviewRun.trace_json
+        BotReviewRun.cost_usd, BotReviewRun.backend, BotReviewRun.billing_mode
     ).where(
         BotReviewRun.source == "bisect",
         BotReviewRun.backend == "agy",
@@ -434,8 +497,8 @@ def _sum_billed_api_review_spend(
     agy_rows = session.execute(agy_stmt).all()
     agy_billed = sum(
         float(cost or 0.0)
-        for cost, backend, trace_json in agy_rows
-        if not is_cli_plan_run(backend, trace_json)
+        for cost, backend, billing_mode in agy_rows
+        if not is_cli_plan_run(backend, billing_mode=billing_mode)
     )
     return non_agy + agy_billed
 
@@ -468,24 +531,26 @@ def check_org_spend_budget(
             if org.monthly_spend_cap_usd is not None:
                 monthly_cap = float(org.monthly_spend_cap_usd)
 
-    day_spend = max(
-        _sum_billed_api_review_spend(session, day_start, org_id=org_id),
-        _sum_ledger_api_spend(session, day_start, org_id=org_id),
-    )
-    if daily_cap > 0 and day_spend >= daily_cap:
-        return (
-            False,
-            f"Daily budget cap reached (${day_spend:.2f} / ${daily_cap:.2f}).",
+    if daily_cap > 0:
+        day_spend = max(
+            _sum_billed_api_review_spend(session, day_start, org_id=org_id),
+            _sum_ledger_api_spend(session, day_start, org_id=org_id),
         )
-    month_spend = max(
-        _sum_billed_api_review_spend(session, month_start, org_id=org_id),
-        _sum_ledger_api_spend(session, month_start, org_id=org_id),
-    )
-    if monthly_cap > 0 and month_spend >= monthly_cap:
-        return (
-            False,
-            f"Monthly budget cap reached (${month_spend:.2f} / ${monthly_cap:.2f}).",
+        if day_spend >= daily_cap:
+            return (
+                False,
+                f"Daily budget cap reached (${day_spend:.2f} / ${daily_cap:.2f}).",
+            )
+    if monthly_cap > 0:
+        month_spend = max(
+            _sum_billed_api_review_spend(session, month_start, org_id=org_id),
+            _sum_ledger_api_spend(session, month_start, org_id=org_id),
         )
+        if month_spend >= monthly_cap:
+            return (
+                False,
+                f"Monthly budget cap reached (${month_spend:.2f} / ${monthly_cap:.2f}).",
+            )
     return True, None
 
 
@@ -884,14 +949,15 @@ def _process_teach_rule_job(
             org_login=repo_org_login,
             account_type=repo_account_type,
         )
+    owner, name = repo_full_name.split("/", 1)
     make_gh = lambda: _open_worker_github_client(  # noqa: E731
         session_factory,
         settings,
         org_id=repo_org_id,
         installation_id=repo_inst_id,
+        repositories=[name],
         gh_factory=gh_factory,
     )
-    owner, name = repo_full_name.split("/", 1)
 
     try:
         parsed = json.loads(raw_hint) if raw_hint.startswith("{") else {"rule_body": raw_hint}
@@ -1146,6 +1212,7 @@ def _process_thread_reply_job(
         settings,
         org_id=repo_org_id,
         installation_id=repo_inst_id,
+        repositories=[name],
         gh_factory=gh_factory,
     )
     eyes_reaction: tuple[str, int] | None = None
@@ -1398,6 +1465,7 @@ def _process_ci_diagnosis_job(
         settings,
         org_id=repo_org_id,
         installation_id=repo_inst_id,
+        repositories=[name],
         gh_factory=gh_factory,
     )
     try:
@@ -1638,6 +1706,7 @@ def _process_pr_fix_job(
         settings,
         org_id=repo_org_id,
         installation_id=repo_inst_id,
+        repositories=[name],
         gh_factory=gh_factory,
     )
     eyes_reaction: tuple[str, int] | None = None
@@ -2336,6 +2405,178 @@ def _is_author_authorized(
     return _is_login_repo_org_member(gh, org, login, account_type=account_type)
 
 
+def _load_commit_push_provenance(
+    session_factory: sessionmaker[Session], repo_id: int, commit_shas: set[str]
+) -> dict[str, set[str]]:
+    """Load append-only webhook push provenance for `commit_shas` in D1-safe 80-item chunks."""
+    ordered = sorted({s.strip().lower() for s in commit_shas if s and s.strip()})
+    if not ordered:
+        return {}
+    result: dict[str, set[str]] = {}
+    with session_factory() as session:
+        for idx in range(0, len(ordered), 80):
+            chunk = ordered[idx : idx + 80]
+            rows = session.execute(
+                select(CommitPushProvenance.commit_sha, CommitPushProvenance.pushed_by).where(
+                    CommitPushProvenance.repo_id == repo_id,
+                    CommitPushProvenance.commit_sha.in_(chunk),
+                )
+            ).all()
+            for c_sha, actor in rows:
+                s_sha = str(c_sha or "").strip().lower()
+                s_actor = str(actor or "").strip()
+                if s_sha and s_actor:
+                    result.setdefault(s_sha, set()).add(s_actor)
+    return result
+
+
+def _is_author_repo_admin(
+    gh: GitHubClient,
+    owner: str,
+    name: str,
+    live_pr: dict[str, Any],
+    *,
+    is_fork: bool,
+    pr_number: int | None = None,
+    triggered_by: str | None = None,
+    expected_head_sha: str | None = None,
+    recorded_pushers: dict[str, set[str]] | None = None,
+    provenance_loader: Callable[[set[str]], dict[str, set[str]]] | None = None,
+) -> bool:
+    """Return True iff the PR creator, trigger actor, authenticated pushers, and every PR commit author/committer are verified non-bot repo admins (fail-closed)."""
+    if is_fork:
+        return False
+    if not hasattr(gh, "get_collaborator_permission") or not hasattr(gh, "list_pull_request_commits"):
+        return False
+
+    perm_cache: dict[str, bool] = {}
+
+    def _is_verified_admin(login_raw: object, user_type_raw: object = None) -> bool:
+        login = str(login_raw or "").strip()
+        user_type = str(user_type_raw).strip() if user_type_raw is not None else None
+        if not login or (user_type and user_type.lower() == "bot") or is_bot_login(login, user_type):
+            return False
+        cache_key = login.lower()
+        cached = perm_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        try:
+            perm = gh.get_collaborator_permission(owner, name, login)
+        except Exception as exc:
+            logger.warning(
+                "Could not verify repository admin permission for %s on %s/%s: %s",
+                login,
+                owner,
+                name,
+                exc,
+            )
+            perm_cache[cache_key] = False
+            return False
+        is_admin = str(perm or "").strip().lower() == "admin"
+        perm_cache[cache_key] = is_admin
+        return is_admin
+
+    user = live_pr.get("user")
+    if not isinstance(user, dict):
+        return False
+    if not _is_verified_admin(user.get("login"), user.get("type")):
+        return False
+
+    # Require the actor who triggered this review (pr_*, mention, manual, retrigger) to be a verified repo admin.
+    if not _is_verified_admin(triggered_by):
+        return False
+
+    resolved_pr_number = pr_number if pr_number is not None else live_pr.get("number")
+    if resolved_pr_number is None:
+        return False
+    try:
+        commits = gh.list_pull_request_commits(owner, name, int(resolved_pr_number))
+    except Exception as exc:
+        logger.warning(
+            "Could not list commits on %s/%s#%s to verify repo-admin authorship: %s",
+            owner,
+            name,
+            resolved_pr_number,
+            exc,
+        )
+        return False
+    if not isinstance(commits, list) or not commits:
+        return False
+
+    live_commit_count = live_pr.get("commits")
+    if isinstance(live_commit_count, int) and live_commit_count > len(commits):
+        return False
+
+    head_sha_check = (
+        expected_head_sha or str((live_pr.get("head") or {}).get("sha") or "")
+    ).strip().lower()
+    commit_shas: set[str] = set()
+    for commit_entry in commits:
+        if not isinstance(commit_entry, dict):
+            return False
+        c_sha = str(commit_entry.get("sha") or "").strip().lower()
+        if not c_sha:
+            return False
+        commit_shas.add(c_sha)
+
+    if head_sha_check and head_sha_check not in commit_shas:
+        return False
+
+    push_map: dict[str, set[str]] = {
+        k.strip().lower(): set(v) for k, v in (recorded_pushers or {}).items() if k and k.strip()
+    }
+    if provenance_loader is not None:
+        try:
+            loaded_map = provenance_loader(commit_shas)
+        except Exception as exc:
+            logger.warning(
+                "Could not load commit push provenance for %s/%s#%s: %s",
+                owner,
+                name,
+                resolved_pr_number,
+                exc,
+            )
+            return False
+        for sha_k, actors_v in loaded_map.items():
+            norm_k = sha_k.strip().lower()
+            if norm_k:
+                push_map.setdefault(norm_k, set()).update(actors_v)
+
+    for commit_entry in commits:
+        c_sha = str(commit_entry.get("sha") or "").strip().lower()
+        commit_meta = commit_entry.get("commit")
+        verification = commit_meta.get("verification") if isinstance(commit_meta, dict) else None
+        commit_verified = isinstance(verification, dict) and verification.get("verified") is True
+
+        author_obj = commit_entry.get("author")
+        if not isinstance(author_obj, dict) or not _is_verified_admin(
+            author_obj.get("login"), author_obj.get("type")
+        ):
+            return False
+
+        committer_obj = commit_entry.get("committer")
+        if not isinstance(committer_obj, dict):
+            return False
+        committer_login = str(committer_obj.get("login") or "").strip()
+        if committer_login.lower() == "web-flow":
+            if not commit_verified:
+                return False
+        elif not _is_verified_admin(committer_login, committer_obj.get("type")):
+            return False
+
+        # Every recorded webhook pusher for this commit must be a verified repo admin,
+        # and every unsigned commit must itself have authenticated admin push provenance.
+        actors_for_commit = push_map.get(c_sha)
+        if actors_for_commit:
+            for actor_login in actors_for_commit:
+                if not _is_verified_admin(actor_login):
+                    return False
+        elif not commit_verified:
+            return False
+
+    return True
+
+
 def _as_utc(dt: datetime) -> datetime:
     return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
 
@@ -2448,11 +2689,13 @@ def _process_preview_smoke_job(
         shadow_mode = job.shadow_mode
         allowed_hosts = list(getattr(repo, "preview_smoke_hosts", None) or [])
         raw_hint = job.trigger_hint or "{}"
+    owner, name = repo_full_name.split("/", 1)
     make_gh = lambda: _open_worker_github_client(  # noqa: E731
         session_factory,
         settings,
         org_id=repo_org_id,
         installation_id=repo_inst_id,
+        repositories=[name],
         gh_factory=gh_factory,
     )
 
@@ -2462,7 +2705,6 @@ def _process_preview_smoke_job(
         meta = {}
     preview_url = str(meta.get("url") or "").strip()
     env_name = str(meta.get("environment") or "preview").strip() or "preview"
-    owner, name = repo_full_name.split("/", 1)
 
     try:
         smoke_res = run_preview_smoke_check(preview_url, allowed_hosts)
@@ -2557,6 +2799,7 @@ def _process_reconcile_merged_pr_job(
         merge_sha = job.head_sha
         triggered_by = job.triggered_by
         job_attempt = int(job.attempts or 0)
+        job_was_claimed = job.status == "running" and job.locked_at is not None
         raw_hint = job.trigger_hint or "{}"
         if not run_settings.finding_reconcile_enabled:
             job.status = "completed"
@@ -2596,6 +2839,7 @@ def _process_reconcile_merged_pr_job(
         settings,
         org_id=repo_org_id,
         installation_id=repo_inst_id,
+        repositories=[repo_full_name.rsplit("/", 1)[-1]],
         gh_factory=gh_factory,
     )
     try:
@@ -2626,13 +2870,31 @@ def _process_reconcile_merged_pr_job(
             rec_summary.skipped,
             rec_summary.threads_resolved,
         )
+        def _reconcile_still_owned(cur_job: ReviewJob | None) -> bool:
+            if cur_job is None or int(cur_job.attempts or 0) != job_attempt:
+                return False
+            if job_was_claimed and (cur_job.status != "running" or cur_job.locked_at is None):
+                return False
+            return True
+
         with session_factory() as session:
             job = session.get(ReviewJob, job_id)
-            if job is not None:
+            if _reconcile_still_owned(job):
+                assert job is not None
                 job.status = "completed"
                 job.completed_at = datetime.now(UTC)
                 job.error_message = None
                 session.commit()
+                return "completed"
+            if job is not None:
+                logger.warning(
+                    "Ignoring stale completion for reconcile job %d (attempt %d, current status=%s attempt=%d).",
+                    job_id,
+                    job_attempt,
+                    job.status,
+                    int(job.attempts or 0),
+                )
+                return "stale_attempt"
         return "completed"
     except Exception as exc:
         logger.exception(
@@ -2641,7 +2903,13 @@ def _process_reconcile_merged_pr_job(
         final_status = "failed"
         with session_factory() as session:
             job = session.get(ReviewJob, job_id)
-            if job is not None:
+            still_owned = (
+                job is not None
+                and int(job.attempts or 0) == job_attempt
+                and (not job_was_claimed or (job.status == "running" and job.locked_at is not None))
+            )
+            if still_owned:
+                assert job is not None
                 job.error_message = str(exc)[:2000]
                 if job.attempts < settings.worker_max_attempts:
                     backoff_s = min(300, 15 * (2 ** max(0, (job.attempts or 1) - 1)))
@@ -2655,6 +2923,15 @@ def _process_reconcile_merged_pr_job(
                     job.completed_at = datetime.now(UTC)
                     job.next_attempt_at = None
                 session.commit()
+            elif job is not None:
+                logger.warning(
+                    "Ignoring stale failure for reconcile job %d (attempt %d, current status=%s attempt=%d).",
+                    job_id,
+                    job_attempt,
+                    job.status,
+                    int(job.attempts or 0),
+                )
+                final_status = "stale_attempt"
         return final_status
     finally:
         gh.close()
@@ -2894,6 +3171,7 @@ def _process_review_job_impl(
         repo_inst_id = resolve_org_installation_id(session, repo=repo, settings=settings)
         repo_full_name = repo.full_name
         pr_number = job.pr_number
+        job_triggered_by = job.triggered_by
         shadow_mode = job.shadow_mode
         initial_head_sha = job.head_sha
         initial_check_run_id = job.check_run_id
@@ -2909,6 +3187,7 @@ def _process_review_job_impl(
             run_settings = effective_settings(session, settings, org_id=repo_org_id)
             job_started_at = job.locked_at or datetime.now(UTC)
             job_attempt = int(job.attempts or 0)
+            job_was_claimed = job.status == "running" and job.locked_at is not None
 
             # Defense-in-depth hosted SaaS entitlement enforcement (trial/billing/daily cap/concurrency).
             if settings.deployment_mode == "saas":
@@ -2945,6 +3224,7 @@ def _process_review_job_impl(
         settings,
         org_id=repo_org_id,
         installation_id=repo_inst_id,
+        repositories=[name],
         gh_factory=gh_factory,
     )
 
@@ -3143,10 +3423,12 @@ def _process_review_job_impl(
                     )
                     repo_require_human_paths = list(repo.require_human_paths or [])
                     repo_auto_merge_enabled = bool(repo.auto_merge_enabled)
+                    repo_auto_approve_on_5 = bool(repo.auto_approve_on_5)
                     repo_strict_5_gated = is_repo_strict_5_gated(
                         reviews_enabled=repo.reviews_enabled,
                         trigger_mode=repo.trigger_mode,
                         auto_merge_enabled=repo_auto_merge_enabled,
+                        auto_approve_on_5=repo_auto_approve_on_5,
                     )
                     cluster_context_block, cluster_siblings = load_cluster_sibling_kb_context(
                         session, settings, repo.id
@@ -3414,6 +3696,8 @@ def _process_review_job_impl(
                 if use_per_job_heartbeat
                 else None
             )
+            if heartbeat is not None:
+                heartbeat("worktree_ready")
             review_kwargs: dict[str, Any] = {
                 "repo_full_name": repo_full_name,
                 "pr_number": pr_number,
@@ -3443,6 +3727,11 @@ def _process_review_job_impl(
                 reviewer = make_reviewer(run_settings)
                 result: ReviewResult = reviewer.review(sandbox, **review_kwargs)
             except Exception as agy_exc:
+                location_blocked = isinstance(
+                    agy_exc, AgyLocationUnsupportedError
+                ) or is_agy_location_unsupported_error(str(agy_exc))
+                if location_blocked:
+                    record_agy_egress_recycle("location_unsupported")
                 fallback_model: str | None = None
                 can_fallback = False
                 if run_settings.backend == "agy" and run_settings.agy_fallback_to_api:
@@ -3450,6 +3739,26 @@ def _process_review_job_impl(
                         run_settings.review_model
                     )
                     can_fallback = bool(run_settings.resolve_api_key_for_model(fallback_model))
+                fallback_provider = (
+                    infer_provider_for_model(fallback_model, default=run_settings.llm_provider)
+                    if fallback_model
+                    else None
+                )
+                can_recycle_host = bool(settings.cloudflare_coordinator_url.strip())
+                max_geo_attempts = max(1, int(settings.worker_max_attempts)) + 2
+                if location_blocked and can_fallback and (
+                    fallback_provider == "gemini"
+                    or (can_recycle_host and job_attempt < max_geo_attempts)
+                ):
+                    logger.warning(
+                        "Review backend (%s) hit host egress geo-block for %s#%d (%s); "
+                        "skipping same-host API fallback so the worker can recycle and retry on a healthy slot.",
+                        run_settings.backend,
+                        repo_full_name,
+                        pr_number,
+                        str(agy_exc)[:300],
+                    )
+                    raise
                 if not can_fallback or not fallback_model:
                     raise
                 with session_factory() as budget_session:
@@ -3486,16 +3795,38 @@ def _process_review_job_impl(
                     ) from api_exc
                 result.fallback_from_backend = "agy"
                 result.fallback_reason = str(agy_exc).strip()[:500]
+            if heartbeat is not None:
+                heartbeat("publishing")
+
+        def _attempt_still_owned(cur_job: ReviewJob | None) -> bool:
+            if cur_job is None or int(cur_job.attempts or 0) != job_attempt:
+                return False
+            if job_was_claimed and (cur_job.status != "running" or cur_job.locked_at is None):
+                return False
+            return True
 
         superseded_mid_run = False
+        reclaimed_mid_run = False
         with session_factory() as session:
             job_check = session.get(ReviewJob, job_id)
-            if job_check is not None and _has_newer_job(session, job_check):
+            if job_check is not None and not _attempt_still_owned(job_check):
+                logger.warning(
+                    "Skipping publish for reclaimed job %d (attempt %d, current status=%s attempt=%d).",
+                    job_id,
+                    job_attempt,
+                    job_check.status,
+                    int(job_check.attempts or 0),
+                )
+                reclaimed_mid_run = True
+            elif job_check is not None and _has_newer_job(session, job_check):
                 job_check.status = "superseded"
                 job_check.completed_at = datetime.now(UTC)
                 job_check.error_message = "Superseded while running by a newer review job."
                 session.commit()
                 superseded_mid_run = True
+        if reclaimed_mid_run:
+            should_clear_eyes = False
+            return "stale_attempt"
         if superseded_mid_run:
             _complete_check_run_safely(
                 gh,
@@ -3535,7 +3866,10 @@ def _process_review_job_impl(
         open_prior_count = 0
         post_reconcile_threads: list[dict[str, Any]] | None = None
         needs_post_reconcile = not shadow_mode and (
-            round_number > 1 or repo_auto_merge_enabled or repo_strict_5_gated
+            round_number > 1
+            or repo_auto_merge_enabled
+            or repo_auto_approve_on_5
+            or repo_strict_5_gated
         )
         if needs_post_reconcile:
             with session_factory() as session:
@@ -3726,6 +4060,14 @@ def _process_review_job_impl(
                 "linear_issues_loaded": linear_issue_ids,
                 "strictness_level": repo_strictness,
                 "swarm_mode": repo_swarm_mode,
+                **(
+                    {
+                        "specialist_status": result.specialist_status,
+                        "specialist_error": result.specialist_error,
+                    }
+                    if result.specialist_status is not None
+                    else {}
+                ),
                 "assessed_risks": [r.model_dump() for r in result.assessed_risks[:6]],
                 "code_tour": [s.model_dump() for s in result.code_tour[:8]],
                 "runtime_verify": runtime_verify_results,
@@ -3819,10 +4161,14 @@ def _process_review_job_impl(
             session.flush()
 
             auto_merge_enabled = bool(repo.auto_merge_enabled)
+            auto_approve_on_5 = bool(repo.auto_approve_on_5)
+            auto_approve_admins_only = bool(getattr(repo, "auto_approve_admins_only", False))
+            should_approve_on_5 = auto_approve_on_5 or auto_merge_enabled
             strict_5_gated = is_repo_strict_5_gated(
                 reviews_enabled=repo.reviews_enabled,
                 trigger_mode=repo.trigger_mode,
                 auto_merge_enabled=auto_merge_enabled,
+                auto_approve_on_5=auto_approve_on_5,
             )
             merge_method = repo.merge_method
             opt_out_labels = list(repo.opt_out_labels or [])
@@ -3861,7 +4207,7 @@ def _process_review_job_impl(
 
         live_pr: dict[str, Any] | None = None
         live_sha: str | None = head_sha
-        if not shadow_mode and auto_merge_enabled:
+        if not shadow_mode and should_approve_on_5:
             live_pr = gh.get_pull_request(owner, name, pr_number)
             live_sha = str((live_pr.get("head") or {}).get("sha") or "")
         elif not shadow_mode and (round_number > 1 or strict_5_gated):
@@ -3922,7 +4268,7 @@ def _process_review_job_impl(
 
         details_url = f"{settings.public_url.rstrip('/')}/pulls?run={run_id}"
         auto_merge_note = ""
-        if not shadow_mode and auto_merge_enabled:
+        if not shadow_mode and should_approve_on_5:
             assert live_pr is not None and live_sha is not None
             head_repo_full = ((live_pr.get("head") or {}).get("repo") or {}).get("full_name")
             is_fork = bool(head_repo_full and str(head_repo_full).lower() != repo_full_name.lower())
@@ -3951,10 +4297,27 @@ def _process_review_job_impl(
                 is_fork=is_fork,
                 account_type=repo_account_type,
             )
+            author_is_repo_admin = (
+                _is_author_repo_admin(
+                    gh,
+                    owner,
+                    name,
+                    live_pr,
+                    is_fork=is_fork,
+                    pr_number=pr_number,
+                    triggered_by=job_triggered_by,
+                    expected_head_sha=live_sha,
+                    provenance_loader=lambda shas: _load_commit_push_provenance(
+                        session_factory, repo_id, shas
+                    ),
+                )
+                if auto_approve_admins_only
+                else False
+            )
 
             bisect_bot_logins = get_bisect_bot_logins(settings)
             gate_input = AutoMergeInput(
-                repo_auto_merge_enabled=auto_merge_enabled,
+                repo_auto_merge_enabled=should_approve_on_5,
                 shadow_mode=shadow_mode,
                 run_status="completed",
                 verifier_completed=result.verifier_completed,
@@ -3969,6 +4332,8 @@ def _process_review_job_impl(
                 is_draft=bool(live_pr.get("draft", False)),
                 is_fork=is_fork,
                 author_authorized=author_ok,
+                require_admin_author=auto_approve_admins_only,
+                author_is_repo_admin=author_is_repo_admin,
                 pr_labels=labels,
                 opt_in_label=auto_merge_opt_in_label,
                 opt_out_labels=opt_out_labels,
@@ -3987,47 +4352,79 @@ def _process_review_job_impl(
             event_action = "blocked"
             event_reasons = decision.reasons
             if decision.eligible:
-                try:
-                    gh.create_pull_request_review(
-                        owner,
-                        name,
-                        pr_number,
-                        commit_id=head_sha,
-                        event="APPROVE",
-                        body=f"Approved automatically by `bisect` (Confidence Score: 5/5 on `{head_sha[:7]}`).",
-                    )
-                except Exception as exc:
-                    logger.warning("Auto-approve failed on %s#%d: %s", repo_full_name, pr_number, exc)
-                allowed_for_merge = allowed_merge_methods
-                if (merge_method or "").strip().upper() == "AUTO" and allowed_for_merge is None:
-                    allowed_for_merge = _fetch_allowed_merge_methods(gh, owner, name, live_pr)
-                effective_method, method_source = resolve_merge_method(
-                    merge_method,
-                    recommended=result.recommended_merge_method,
-                    allowed_methods=allowed_for_merge,
-                )
-                try:
-                    gh.enable_auto_merge(
-                        str(live_pr["node_id"]),
-                        merge_method=effective_method,
-                        expected_head_oid=head_sha,
-                    )
-                    event_action = "enabled"
-                    event_reasons = []
-                    if (merge_method or "").strip().upper() == "AUTO":
-                        reason_bits = (result.merge_method_reason or "").strip()[:200]
-                        suffix = (
-                            f", auto-selected: {reason_bits}"
-                            if method_source == "model_recommendation" and reason_bits
-                            else ", auto-selected"
+                if auto_merge_enabled:
+                    try:
+                        gh.create_pull_request_review(
+                            owner,
+                            name,
+                            pr_number,
+                            commit_id=head_sha,
+                            event="APPROVE",
+                            body=f"Approved automatically by `bisect` (Confidence Score: 5/5 on `{head_sha[:7]}`).",
                         )
-                        auto_merge_note = f"\n\nAuto-merge enabled (`{effective_method}`{suffix}) for `{head_sha[:7]}`."
-                    else:
-                        auto_merge_note = f"\n\nAuto-merge enabled (`{effective_method}`) for `{head_sha[:7]}`."
-                except Exception as exc:
-                    event_action = "error"
-                    event_reasons = [str(exc)[:300]]
-                    auto_merge_note = f"\n\nAuto-merge failed: `{str(exc)[:200]}`"
+                    except Exception as exc:
+                        logger.warning("Auto-approve failed on %s#%d: %s", repo_full_name, pr_number, exc)
+                    allowed_for_merge = allowed_merge_methods
+                    if (merge_method or "").strip().upper() == "AUTO" and allowed_for_merge is None:
+                        allowed_for_merge = _fetch_allowed_merge_methods(gh, owner, name, live_pr)
+                    effective_method, method_source = resolve_merge_method(
+                        merge_method,
+                        recommended=result.recommended_merge_method,
+                        allowed_methods=allowed_for_merge,
+                    )
+                    try:
+                        gh.enable_auto_merge(
+                            str(live_pr["node_id"]),
+                            merge_method=effective_method,
+                            expected_head_oid=head_sha,
+                        )
+                        event_action = "enabled"
+                        event_reasons = []
+                        if (merge_method or "").strip().upper() == "AUTO":
+                            reason_bits = (result.merge_method_reason or "").strip()[:200]
+                            suffix = (
+                                f", auto-selected: {reason_bits}"
+                                if method_source == "model_recommendation" and reason_bits
+                                else ", auto-selected"
+                            )
+                            auto_merge_note = f"\n\nAuto-merge enabled (`{effective_method}`{suffix}) for `{head_sha[:7]}`."
+                        else:
+                            auto_merge_note = f"\n\nAuto-merge enabled (`{effective_method}`) for `{head_sha[:7]}`."
+                    except Exception as exc:
+                        event_action = "error"
+                        event_reasons = [str(exc)[:300]]
+                        auto_merge_note = f"\n\nAuto-merge failed: `{str(exc)[:200]}`"
+                else:
+                    try:
+                        approve_scope = (
+                            "repo admin manual merge"
+                            if auto_approve_admins_only
+                            else "ready for manual merge"
+                        )
+                        gh.create_pull_request_review(
+                            owner,
+                            name,
+                            pr_number,
+                            commit_id=head_sha,
+                            event="APPROVE",
+                            body=(
+                                f"Approved automatically by `bisect` "
+                                f"(Confidence Score: 5/5 on `{head_sha[:7]}`; {approve_scope})."
+                            ),
+                        )
+                        event_action = "approved"
+                        event_reasons = []
+                        if auto_approve_admins_only:
+                            auto_merge_note = (
+                                f"\n\nAuto-approved for repo admin manual merge (`{head_sha[:7]}`)."
+                            )
+                        else:
+                            auto_merge_note = f"\n\nAuto-approved for manual merge (`{head_sha[:7]}`)."
+                    except Exception as exc:
+                        logger.warning("Auto-approve failed on %s#%d: %s", repo_full_name, pr_number, exc)
+                        event_action = "error"
+                        event_reasons = [str(exc)[:300]]
+                        auto_merge_note = f"\n\nAuto-approve failed: `{str(exc)[:200]}`"
             else:
                 dismiss_stale_bisect_approvals(
                     gh,
@@ -4042,8 +4439,9 @@ def _process_review_job_impl(
                     include_current_sha=True,
                     bot_logins=bisect_bot_logins,
                 )
+                hold_label = "Auto-merge" if auto_merge_enabled else "Auto-approve"
                 auto_merge_note = (
-                    f"\n\nAuto-merge held: `{', '.join(decision.reasons)}`."
+                    f"\n\n{hold_label} held: `{', '.join(decision.reasons)}`."
                 )
             with session_factory() as session:
                 job_ref = session.get(ReviewJob, job_id)
@@ -4118,13 +4516,27 @@ def _process_review_job_impl(
                 details_url=details_url,
             )
 
+        completed_owned = False
         with session_factory() as session:
             job = session.get(ReviewJob, job_id)
-            if job is not None:
+            if _attempt_still_owned(job):
+                assert job is not None
                 job.status = "completed"
                 job.completed_at = datetime.now(UTC)
                 job.error_message = None
                 session.commit()
+                completed_owned = True
+            elif job is not None:
+                logger.warning(
+                    "Ignoring stale completion for job %d (attempt %d, current status=%s attempt=%d).",
+                    job_id,
+                    job_attempt,
+                    job.status,
+                    int(job.attempts or 0),
+                )
+        if not completed_owned:
+            should_clear_eyes = False
+            return "stale_attempt"
         publish_coordinator_event(
             repo_org_id,
             "review_job.completed",
@@ -4142,17 +4554,39 @@ def _process_review_job_impl(
         return "completed"
     except Exception as exc:
         logger.exception("Review job %d failed for %s#%d", job_id, repo_full_name, pr_number)
+        location_blocked = isinstance(
+            exc, AgyLocationUnsupportedError
+        ) or is_agy_location_unsupported_error(str(exc))
+        if location_blocked:
+            record_agy_egress_recycle("location_unsupported")
+        can_recycle_host = bool(settings.cloudflare_coordinator_url.strip())
+        effective_max_attempts = (
+            max(1, int(settings.worker_max_attempts)) + 2
+            if (location_blocked and can_recycle_host)
+            else max(1, int(settings.worker_max_attempts))
+        )
         final_status = "failed"
+        attempt_still_owned = False
         with session_factory() as session:
             job = session.get(ReviewJob, job_id)
-            if job is not None:
+            still_owned = (
+                job is not None
+                and int(job.attempts or 0) == job_attempt
+                and (not job_was_claimed or (job.status == "running" and job.locked_at is not None))
+            )
+            if still_owned:
+                assert job is not None
+                attempt_still_owned = True
                 job.error_message = str(exc)[:2000]
-                if job.attempts < settings.worker_max_attempts:
-                    backoff_s = min(300, 15 * (2 ** max(0, (job.attempts or 1) - 1)))
+                if (job.attempts or 0) < effective_max_attempts:
+                    if location_blocked and can_recycle_host:
+                        job.next_attempt_at = None
+                    else:
+                        backoff_s = min(300, 15 * (2 ** max(0, (job.attempts or 1) - 1)))
+                        job.next_attempt_at = datetime.now(UTC) + timedelta(seconds=backoff_s)
                     job.status = "queued"
                     job.locked_at = None
                     job.heartbeat_at = None
-                    job.next_attempt_at = datetime.now(UTC) + timedelta(seconds=backoff_s)
                     final_status = "requeued"
                     should_clear_eyes = False
                 else:
@@ -4179,7 +4613,16 @@ def _process_review_job_impl(
                         )
                     )
                 session.commit()
-        if not shadow_mode and final_status == "failed":
+            elif job is not None:
+                logger.warning(
+                    "Ignoring stale failure for job %d (attempt %d != current attempt %d).",
+                    job_id,
+                    job_attempt,
+                    int(job.attempts or 0),
+                )
+                final_status = "stale_attempt"
+                should_clear_eyes = False
+        if not shadow_mode and attempt_still_owned and final_status == "failed":
             _complete_check_run_safely(
                 gh,
                 owner,
@@ -4189,18 +4632,19 @@ def _process_review_job_impl(
                 title="Bisect review failed",
                 summary=f"Review failed after exhausting retries: `{str(exc)[:300]}`",
             )
-        publish_coordinator_event(
-            repo_org_id,
-            "review_job.failed",
-            {
-                "job_id": job_id,
-                "repo": repo_full_name,
-                "pr_number": pr_number,
-                "status": final_status,
-                "error": str(exc)[:300],
-            },
-            settings,
-        )
+        if attempt_still_owned:
+            publish_coordinator_event(
+                repo_org_id,
+                "review_job.failed",
+                {
+                    "job_id": job_id,
+                    "repo": repo_full_name,
+                    "pr_number": pr_number,
+                    "status": final_status,
+                    "error": str(exc)[:300],
+                },
+                settings,
+            )
         return final_status
     finally:
         if kb_reader is not None and hasattr(kb_reader, "close"):
@@ -4296,6 +4740,7 @@ async def run_async_worker_loop(
                 session,
                 stale_lock_minutes=settings.worker_stale_lock_minutes,
                 max_attempts=settings.worker_max_attempts,
+                max_runtime_minutes=settings.worker_max_runtime_minutes,
             )
             session.commit()
             return count

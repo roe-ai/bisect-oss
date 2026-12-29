@@ -1,11 +1,15 @@
 import { ContainerProxy } from "@cloudflare/containers";
-import { Sandbox } from "@cloudflare/sandbox";
+import { Sandbox } from "./sandbox-runner";
 import {
   BisectApiContainer,
   BisectWebContainer,
   WEB_PRIMARY_SLOT,
 } from "./container";
-import { verifyGitHubWebhookSignature, verifyInternalSecret } from "./crypto";
+import {
+  verifyGitHubWebhookSignature,
+  verifyInternalSecret,
+  verifySignedSessionCookie,
+} from "./crypto";
 import { handleD1BridgeRequest } from "./d1-bridge";
 import {
   INTERNAL_ORG_ROUTE_RE,
@@ -209,6 +213,16 @@ async function handleGitHubWebhookEdge(
           body: rawBody,
         }),
       );
+      if (directRes.ok) {
+        const lowerEvent = event.toLowerCase();
+        if (
+          lowerEvent === "organization" ||
+          lowerEvent === "membership" ||
+          lowerEvent === "installation"
+        ) {
+          clearVerifiedStreamAuthCache();
+        }
+      }
       if (directRes.ok && env.JOB_QUEUE && typeof env.JOB_QUEUE.sendBatch === "function") {
         const parsed = await directRes.clone().json().catch(() => null);
         const { orgId, jobs } = extractWebhookDispatchPlan(parsed);
@@ -250,6 +264,14 @@ async function handleGitHubWebhookEdge(
   const valid = await verifyGitHubWebhookSignature(read.bytes, signature, webhookSecret);
   if (!valid) {
     return Response.json({ error: "Invalid webhook signature" }, { status: 401 });
+  }
+  const lowerEvent = event.toLowerCase();
+  if (
+    lowerEvent === "organization" ||
+    lowerEvent === "membership" ||
+    lowerEvent === "installation"
+  ) {
+    clearVerifiedStreamAuthCache();
   }
 
   const receivedAt = new Date().toISOString();
@@ -355,15 +377,246 @@ async function handleGitHubWebhookEdge(
   );
 }
 
+const EDGE_CACHEABLE_HTML_ROUTES = new Set([
+  "/analytics",
+  "/analytics/bugs",
+  "/analytics/users",
+  "/analytics/usage",
+  "/pulls",
+  "/security",
+  "/security/findings",
+  "/security/attack-surface",
+  "/security/auto-prs",
+  "/security/repos",
+  "/ci-tests",
+  "/kb",
+  "/rules",
+  "/settings",
+  "/evals",
+  "/mcp",
+  "/changelog",
+  "/login",
+  "/signup",
+  "/setup",
+  "/onboarding",
+  "/retrigger",
+]);
+
+const HTML_CLIENT_VARY =
+  "RSC, Next-Router-State-Tree, Next-Router-Prefetch, Next-Router-Segment-Prefetch, Accept-Encoding";
+
+function isEdgeCacheableHtmlRequest(
+  request: Request,
+  url: URL,
+  env: BisectCloudEnv,
+): { versionId: string } | null {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return null;
+  }
+  if (!EDGE_CACHEABLE_HTML_ROUTES.has(url.pathname)) {
+    return null;
+  }
+  // Worker-version-keyed HTML caching is only safe when the Next.js container
+  // deploys atomically with the Worker (BISECT_WEB_CONTAINER); an externally
+  // deployed WEB_ORIGIN can rotate /_next/static chunk hashes without changing
+  // CF_VERSION_METADATA.id.
+  if (env.WEB_ORIGIN?.trim() || !env.BISECT_WEB_CONTAINER) {
+    return null;
+  }
+  const versionId = env.CF_VERSION_METADATA?.id?.trim();
+  if (!versionId) {
+    return null;
+  }
+  if (
+    request.headers.has("RSC") ||
+    request.headers.has("Next-Router-State-Tree") ||
+    request.headers.has("Next-Router-Prefetch") ||
+    request.headers.has("Next-Router-Segment-Prefetch") ||
+    request.headers.has("Next-Action") ||
+    url.searchParams.has("_rsc")
+  ) {
+    return null;
+  }
+  const accept = (request.headers.get("Accept") ?? "").toLowerCase();
+  if (accept.includes("text/x-component") && !accept.includes("text/html")) {
+    return null;
+  }
+  return { versionId };
+}
+
+function isEdgeCacheableStaticPath(
+  pathname: string,
+): { cacheControl: string; immutable: boolean } | null {
+  if (pathname.startsWith("/_next/static/") && !pathname.includes("..")) {
+    return { cacheControl: "public, max-age=31536000, immutable", immutable: true };
+  }
+  if (
+    pathname === "/favicon.ico" ||
+    pathname === "/icon.svg" ||
+    pathname === "/robots.txt" ||
+    pathname === "/manifest.webmanifest"
+  ) {
+    return { cacheControl: "public, max-age=3600", immutable: false };
+  }
+  return null;
+}
+
+const STREAM_AUTH_LIVE_TTL_MS = 60_000;
+const STREAM_AUTH_CACHE_MAX_ENTRIES = 512;
+const verifiedStreamAuthCache = new Map<string, number>();
+
+export function clearVerifiedStreamAuthCache(): void {
+  verifiedStreamAuthCache.clear();
+}
+
+function recordVerifiedStreamAuth(login: string, orgId: number, nowMs: number = Date.now()): void {
+  const key = `${login.trim().toLowerCase()}:${orgId}`;
+  verifiedStreamAuthCache.delete(key);
+  verifiedStreamAuthCache.set(key, nowMs + STREAM_AUTH_LIVE_TTL_MS);
+  while (verifiedStreamAuthCache.size > STREAM_AUTH_CACHE_MAX_ENTRIES) {
+    const oldest = verifiedStreamAuthCache.keys().next().value;
+    if (oldest === undefined) break;
+    verifiedStreamAuthCache.delete(oldest);
+  }
+}
+
+function hasFreshVerifiedStreamAuth(login: string, orgId: number, nowMs: number = Date.now()): boolean {
+  const key = `${login.trim().toLowerCase()}:${orgId}`;
+  const exp = verifiedStreamAuthCache.get(key);
+  if (exp === undefined) return false;
+  if (exp <= nowMs) {
+    verifiedStreamAuthCache.delete(key);
+    return false;
+  }
+  return true;
+}
+
+function evictVerifiedStreamAuthForLogin(login: string): void {
+  const prefix = `${login.trim().toLowerCase()}:`;
+  for (const key of Array.from(verifiedStreamAuthCache.keys())) {
+    if (key.startsWith(prefix)) {
+      verifiedStreamAuthCache.delete(key);
+    }
+  }
+}
+
+function parsePositiveIntHeader(raw: string | null): number | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
 /**
- * Authenticates the caller via `bisect-api` `/api/auth/me` and resolves an authorized org ID
- * so cross-org WebSocket/SSE stream eavesdropping is impossible.
+ * Fast edge stream auth for browser cookie sessions: verifies the signed `bisect_session`
+ * cookie and active D1 `org_memberships` in 1 D1 query (<15ms), ONLY when live GitHub org
+ * membership was verified within the last 60s (matching `ORG_ROLE_CACHE_TTL_SECONDS` in
+ * `auth.py`). Requires `installation_status = 'active'` (and `u.is_org_member = 1` in
+ * `self_hosted` mode). Returns `null` on any miss/expiry/ambiguity so callers fall back
+ * transparently to `/api/auth/me` for live verification.
+ */
+async function tryResolveStreamOrgAtEdge(
+  request: Request,
+  url: URL,
+  env: BisectCloudEnv,
+): Promise<number | null> {
+  if (request.headers.get("Authorization")) {
+    return null;
+  }
+  if ((env.BISECT_AUTH_SCOPE ?? "").trim().toLowerCase() === "personal") {
+    return null;
+  }
+  if (!env.DB || !env.BISECT_SESSION_SECRET) {
+    return null;
+  }
+  const session = await verifySignedSessionCookie(
+    request.headers.get("Cookie"),
+    env.BISECT_SESSION_SECRET,
+  );
+  if (!session) {
+    return null;
+  }
+
+  const requestedOrgParam = (
+    url.searchParams.get("org_id") ??
+    request.headers.get("X-Bisect-Org") ??
+    ""
+  ).trim();
+  const isSelfHosted =
+    (env.BISECT_DEPLOYMENT_MODE ?? "").trim().toLowerCase() !== "saas";
+  const selfHostedMemberGuard = isSelfHosted ? " AND u.is_org_member = 1" : "";
+
+  try {
+    let row: { id?: number | null } | null = null;
+    const loginLower = session.login.toLowerCase();
+    if (requestedOrgParam) {
+      if (/^\d+$/.test(requestedOrgParam)) {
+        const parsedId = Number.parseInt(requestedOrgParam, 10);
+        if (!Number.isSafeInteger(parsedId) || parsedId < 1) {
+          return null;
+        }
+        if (!hasFreshVerifiedStreamAuth(loginLower, parsedId)) {
+          return null;
+        }
+        row = await env.DB.prepare(
+          `SELECT o.id FROM organizations o JOIN org_memberships m ON m.org_id = o.id JOIN github_users u ON u.id = m.user_id WHERE o.id = ? AND lower(u.login) = ? AND coalesce(lower(o.installation_status), 'active') = 'active'${selfHostedMemberGuard} LIMIT 1`,
+        )
+          .bind(parsedId, loginLower)
+          .first<{ id?: number | null }>();
+      } else {
+        row = await env.DB.prepare(
+          `SELECT o.id FROM organizations o JOIN org_memberships m ON m.org_id = o.id JOIN github_users u ON u.id = m.user_id WHERE lower(o.github_login) = ? AND lower(u.login) = ? AND coalesce(lower(o.installation_status), 'active') = 'active'${selfHostedMemberGuard} LIMIT 1`,
+        )
+          .bind(requestedOrgParam.toLowerCase(), loginLower)
+          .first<{ id?: number | null }>();
+      }
+    } else if (session.activeOrgId !== null) {
+      if (!hasFreshVerifiedStreamAuth(loginLower, session.activeOrgId)) {
+        return null;
+      }
+      row = await env.DB.prepare(
+        `SELECT o.id FROM organizations o JOIN org_memberships m ON m.org_id = o.id JOIN github_users u ON u.id = m.user_id WHERE o.id = ? AND lower(u.login) = ? AND coalesce(lower(o.installation_status), 'active') = 'active'${selfHostedMemberGuard} LIMIT 1`,
+      )
+        .bind(session.activeOrgId, loginLower)
+        .first<{ id?: number | null }>();
+    } else if (session.orgLogin) {
+      row = await env.DB.prepare(
+        `SELECT o.id FROM organizations o JOIN org_memberships m ON m.org_id = o.id JOIN github_users u ON u.id = m.user_id WHERE lower(o.github_login) = ? AND lower(u.login) = ? AND coalesce(lower(o.installation_status), 'active') = 'active'${selfHostedMemberGuard} LIMIT 1`,
+      )
+        .bind(session.orgLogin.toLowerCase(), loginLower)
+        .first<{ id?: number | null }>();
+    }
+    if (
+      row &&
+      typeof row.id === "number" &&
+      Number.isInteger(row.id) &&
+      row.id > 0 &&
+      hasFreshVerifiedStreamAuth(loginLower, row.id)
+    ) {
+      return row.id;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+/**
+ * Authenticates the caller via fast edge cookie+D1 check (with full fallback to `bisect-api`
+ * `/api/auth/me`) and resolves an authorized org ID so cross-org WebSocket/SSE stream
+ * eavesdropping is impossible.
  */
 async function resolveAuthorizedStreamOrgId(
   request: Request,
   url: URL,
   env: BisectCloudEnv,
 ): Promise<{ ok: true; orgId: number } | { ok: false; status: number; error: string }> {
+  const edgeOrgId = await tryResolveStreamOrgAtEdge(request, url, env);
+  if (edgeOrgId !== null) {
+    return { ok: true, orgId: edgeOrgId };
+  }
+
   const authHeaders = new Headers();
   const cookie = request.headers.get("Cookie");
   if (cookie) authHeaders.set("Cookie", cookie);
@@ -407,6 +660,20 @@ async function resolveAuthorizedStreamOrgId(
     ""
   ).trim();
 
+  const recordIfCookieVerified = async (resolvedOrgId: number): Promise<void> => {
+    if (
+      authData.authenticated === true &&
+      !authorization &&
+      cookie &&
+      env.BISECT_SESSION_SECRET
+    ) {
+      const verifiedCookie = await verifySignedSessionCookie(cookie, env.BISECT_SESSION_SECRET);
+      if (verifiedCookie) {
+        recordVerifiedStreamAuth(verifiedCookie.login, resolvedOrgId);
+      }
+    }
+  };
+
   if (requestedOrgParam) {
     const requestedNumeric = Number.parseInt(requestedOrgParam, 10);
     const match = authorizedOrgs.find((org) => {
@@ -418,6 +685,7 @@ async function resolveAuthorizedStreamOrgId(
     if (!match) {
       return { ok: false, status: 403, error: "Not authorized for requested organization" };
     }
+    await recordIfCookieVerified(match.id);
     return { ok: true, orgId: match.id };
   }
 
@@ -425,6 +693,7 @@ async function resolveAuthorizedStreamOrgId(
   if (typeof activeId !== "number" || !Number.isInteger(activeId) || activeId < 1) {
     return { ok: false, status: 403, error: "No authorized organization found" };
   }
+  await recordIfCookieVerified(activeId);
   return { ok: true, orgId: activeId };
 }
 
@@ -488,56 +757,271 @@ function buildForwardedRequest(
   return new Request(targetUrl, init);
 }
 
+function isUnsafeProxyPath(pathname: string): boolean {
+  return !pathname.startsWith("/") || pathname.startsWith("//") || pathname.startsWith("/\\");
+}
+
+function buildSafeUpstreamUrl(
+  baseOrigin: string,
+  pathname: string,
+  search: string,
+): URL | null {
+  if (isUnsafeProxyPath(pathname)) {
+    return null;
+  }
+  let base: URL;
+  try {
+    base = new URL(baseOrigin);
+  } catch {
+    return null;
+  }
+  const target = new URL(base.origin);
+  target.pathname = pathname;
+  target.search = search;
+  if (target.origin !== base.origin) {
+    return null;
+  }
+  return target;
+}
+
 async function proxyToApiContainer(
   request: Request,
   url: URL,
   env: BisectCloudEnv,
 ): Promise<Response> {
   const container = env.BISECT_API_CONTAINER.getByName(API_ROUTER_SLOT);
-  const targetUrl = new URL(`${url.pathname}${url.search}`, "http://bisect-api");
+  const targetUrl = buildSafeUpstreamUrl("http://bisect-api", url.pathname, url.search);
+  if (!targetUrl) {
+    return Response.json({ error: "Invalid request path" }, { status: 400 });
+  }
   const headers = sanitizeProxyHeaders(request.headers, url);
-  return container.fetch(buildForwardedRequest(targetUrl.toString(), request, headers));
+  const res = await container.fetch(buildForwardedRequest(targetUrl.toString(), request, headers));
+
+  if (env.BISECT_SESSION_SECRET && !request.headers.get("Authorization")) {
+    const cookieHeader = request.headers.get("Cookie");
+    if (cookieHeader) {
+      if (url.pathname === "/api/auth/logout" || res.status === 401 || res.status === 403) {
+        const verifiedCookie = await verifySignedSessionCookie(
+          cookieHeader,
+          env.BISECT_SESSION_SECRET,
+        );
+        if (verifiedCookie) {
+          evictVerifiedStreamAuthForLogin(verifiedCookie.login);
+        }
+      } else if (url.pathname === "/api/auth/me" && request.method === "GET" && res.status === 200) {
+        const resolvedOrgId = parsePositiveIntHeader(res.headers.get("X-Bisect-Resolved-Org"));
+        if (resolvedOrgId !== null) {
+          const verifiedCookie = await verifySignedSessionCookie(
+            cookieHeader,
+            env.BISECT_SESSION_SECRET,
+          );
+          if (verifiedCookie) {
+            recordVerifiedStreamAuth(verifiedCookie.login, resolvedOrgId);
+          }
+        }
+      }
+    }
+  }
+  return res;
 }
 
 async function proxyToWebOrigin(
   request: Request,
   url: URL,
   env: BisectCloudEnv,
+  ctx?: ExecutionContext,
 ): Promise<Response> {
-  const origin = env.WEB_ORIGIN?.trim();
-  if (origin) {
-    const upstreamUrl = new URL(`${url.pathname}${url.search}`, origin);
-    const headers = sanitizeProxyHeaders(request.headers, url);
-    headers.set("Host", upstreamUrl.host);
-    return fetch(buildForwardedRequest(upstreamUrl.toString(), request, headers));
+  if (isUnsafeProxyPath(url.pathname)) {
+    return Response.json({ error: "Invalid request path" }, { status: 400 });
+  }
+  const staticSpec =
+    request.method === "GET" || request.method === "HEAD"
+      ? isEdgeCacheableStaticPath(url.pathname)
+      : null;
+  const htmlSpec = staticSpec === null ? isEdgeCacheableHtmlRequest(request, url, env) : null;
+  const isCacheable = staticSpec !== null || htmlSpec !== null;
+  const edgeCache =
+    isCacheable && typeof caches !== "undefined"
+      ? (caches as unknown as { default?: Cache }).default
+      : undefined;
+  const cacheUrl =
+    edgeCache !== undefined
+      ? buildSafeUpstreamUrl(
+          url.origin,
+          url.pathname,
+          htmlSpec !== null ? `?__bisect_v=${encodeURIComponent(htmlSpec.versionId)}` : url.search,
+        )
+      : null;
+  const cacheKey = cacheUrl ? new Request(cacheUrl.toString(), { method: "GET" }) : null;
+
+  if (edgeCache && cacheKey) {
+    try {
+      const hit = await edgeCache.match(cacheKey);
+      if (hit) {
+        if (htmlSpec !== null) {
+          const hitHeaders = new Headers(hit.headers);
+          hitHeaders.set("Cache-Control", "public, max-age=0, must-revalidate");
+          hitHeaders.set("Vary", HTML_CLIENT_VARY);
+          hitHeaders.set("X-Bisect-Edge-Html-Cache", "HIT");
+          if (request.method === "HEAD") {
+            void hit.body?.cancel();
+            return new Response(null, {
+              status: hit.status,
+              statusText: hit.statusText,
+              headers: hitHeaders,
+            });
+          }
+          return new Response(hit.body, {
+            status: hit.status,
+            statusText: hit.statusText,
+            headers: hitHeaders,
+          });
+        }
+        if (request.method === "HEAD") {
+          void hit.body?.cancel();
+          return new Response(null, { status: hit.status, headers: hit.headers });
+        }
+        return hit;
+      }
+    } catch {
+      // Fall through to origin on cache API error.
+    }
   }
 
-  if (env.BISECT_WEB_CONTAINER) {
-    const container = env.BISECT_WEB_CONTAINER.getByName(WEB_PRIMARY_SLOT);
-    const targetUrl = new URL(`${url.pathname}${url.search}`, "http://bisect-web");
+  const fetchUpstream = async (): Promise<Response> => {
     const headers = sanitizeProxyHeaders(request.headers, url);
-    return container.fetch(buildForwardedRequest(targetUrl.toString(), request, headers));
+    if (isCacheable) {
+      // Never leak auth cookies/tokens into public immutable static assets or static HTML shells.
+      headers.delete("Cookie");
+      headers.delete("Authorization");
+    }
+    const upstreamSearch = htmlSpec !== null ? "" : url.search;
+    const origin = env.WEB_ORIGIN?.trim();
+    if (origin) {
+      const upstreamUrl = buildSafeUpstreamUrl(origin, url.pathname, upstreamSearch);
+      if (!upstreamUrl) {
+        return Response.json({ error: "Invalid request path" }, { status: 400 });
+      }
+      headers.set("Host", upstreamUrl.host);
+      return fetch(buildForwardedRequest(upstreamUrl.toString(), request, headers));
+    }
+
+    if (env.BISECT_WEB_CONTAINER) {
+      const container = env.BISECT_WEB_CONTAINER.getByName(WEB_PRIMARY_SLOT);
+      const targetUrl = buildSafeUpstreamUrl("http://bisect-web", url.pathname, upstreamSearch);
+      if (!targetUrl) {
+        return Response.json({ error: "Invalid request path" }, { status: 400 });
+      }
+      return container.fetch(buildForwardedRequest(targetUrl.toString(), request, headers));
+    }
+
+    return Response.json(
+      { error: "Neither WEB_ORIGIN nor BISECT_WEB_CONTAINER is configured" },
+      { status: 503 },
+    );
+  };
+
+  const upstream = await fetchUpstream();
+  if (
+    staticSpec !== null &&
+    edgeCache &&
+    cacheKey &&
+    request.method === "GET" &&
+    upstream.status === 200
+  ) {
+    const outHeaders = new Headers(upstream.headers);
+    outHeaders.delete("Set-Cookie");
+    const existingCc = (outHeaders.get("Cache-Control") ?? "").toLowerCase();
+    if (
+      staticSpec.immutable ||
+      !existingCc ||
+      existingCc.includes("no-store") ||
+      existingCc.includes("private") ||
+      existingCc.includes("max-age=0")
+    ) {
+      outHeaders.set("Cache-Control", staticSpec.cacheControl);
+    }
+    const existingVary = (outHeaders.get("Vary") ?? "").toLowerCase();
+    if (existingVary.includes("*") || existingVary.includes("cookie")) {
+      outHeaders.set("Vary", "Accept-Encoding");
+    }
+    const cacheableRes = new Response(upstream.body, {
+      status: upstream.status,
+      statusText: upstream.statusText,
+      headers: outHeaders,
+    });
+    const toStore = cacheableRes.clone();
+    const putPromise = edgeCache.put(cacheKey, toStore).catch(() => undefined);
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(putPromise);
+    } else {
+      await putPromise;
+    }
+    return cacheableRes;
   }
 
-  return Response.json(
-    { error: "Neither WEB_ORIGIN nor BISECT_WEB_CONTAINER is configured" },
-    { status: 503 },
-  );
+  if (
+    htmlSpec !== null &&
+    edgeCache &&
+    cacheKey &&
+    request.method === "GET" &&
+    upstream.status === 200 &&
+    (upstream.headers.get("Content-Type") ?? "").toLowerCase().includes("text/html")
+  ) {
+    const storeHeaders = new Headers(upstream.headers);
+    storeHeaders.delete("Set-Cookie");
+    storeHeaders.set(
+      "Cache-Control",
+      "public, max-age=0, s-maxage=3600, stale-while-revalidate=86400",
+    );
+    storeHeaders.set("Vary", "Accept-Encoding");
+    const toStore = new Response(upstream.body, {
+      status: upstream.status,
+      statusText: upstream.statusText,
+      headers: storeHeaders,
+    });
+    const clientResBody = toStore.clone().body;
+    const putPromise = edgeCache.put(cacheKey, toStore).catch(() => undefined);
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(putPromise);
+    } else {
+      await putPromise;
+    }
+    const clientHeaders = new Headers(storeHeaders);
+    clientHeaders.set("Cache-Control", "public, max-age=0, must-revalidate");
+    clientHeaders.set("Vary", HTML_CLIENT_VARY);
+    clientHeaders.set("X-Bisect-Edge-Html-Cache", "MISS");
+    return new Response(clientResBody, {
+      status: upstream.status,
+      statusText: upstream.statusText,
+      headers: clientHeaders,
+    });
+  }
+
+  return upstream;
 }
 
 export default {
   async fetch(
     request: Request,
     env: BisectCloudEnv,
-    _ctx: ExecutionContext,
+    ctx: ExecutionContext,
   ): Promise<Response> {
     const url = new URL(request.url);
     const { pathname } = url;
 
+    if (isUnsafeProxyPath(pathname)) {
+      return Response.json({ error: "Invalid request path" }, { status: 400 });
+    }
+
     try {
-      // 1. Edge liveness probe
-      if (request.method === "GET" && pathname === "/healthz") {
-        return await handleHealthz(url, env);
+      // 1. Edge liveness probe (supports both GET and HEAD)
+      if ((request.method === "GET" || request.method === "HEAD") && pathname === "/healthz") {
+        const res = await handleHealthz(url, env);
+        if (request.method === "HEAD") {
+          return new Response(null, { status: res.status, headers: res.headers });
+        }
+        return res;
       }
 
       // 2. GitHub webhook receiver: edge HMAC verification (<2ms) -> Queue -> 202 Accepted
@@ -582,7 +1066,7 @@ export default {
       }
 
       // 6. All other routes -> Next.js dashboard frontend (WEB_ORIGIN override or BisectWebContainer)
-      return await proxyToWebOrigin(request, url, env);
+      return await proxyToWebOrigin(request, url, env, ctx);
     } catch (error) {
       console.error(
         JSON.stringify({

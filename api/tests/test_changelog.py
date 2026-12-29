@@ -9,6 +9,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from roe_bisect.changelog import (
+    CHANGELOG_REPO_DEFAULT,
     CURATED_PR_NUMBERS,
     CURATED_RELEASES,
     CURRENT_VERSION,
@@ -92,18 +93,20 @@ def test_live_changelog_sync_caching_dedup_and_error_fallback() -> None:
     settings = Settings(_env_file=None, github_org="roe-ai")
     calls = {"count": 0}
 
+    expected_owner, expected_repo = CHANGELOG_REPO_DEFAULT.split("/", 1)
+
     class _FakeGH:
         def list_closed_pull_requests(self, owner: str, repo: str, *, per_page: int = 30) -> list[dict[str, Any]]:
             calls["count"] += 1
-            assert owner == "roe-ai"
-            assert repo == "bisect"
+            assert owner == expected_owner
+            assert repo == expected_repo
             return [
                 # Curated PR must be filtered out
                 {
                     "number": 53,
                     "title": "feat: old curated PR",
                     "merged_at": "2026-12-14T13:13:46Z",
-                    "html_url": "https://github.com/roe-ai/bisect/pull/53",
+                    "html_url": f"https://github.com/{CHANGELOG_REPO_DEFAULT}/pull/53",
                     "user": {"login": "example-dev"},
                 },
                 # Unmerged closed PR must be filtered out
@@ -111,7 +114,7 @@ def test_live_changelog_sync_caching_dedup_and_error_fallback() -> None:
                     "number": 54,
                     "title": "feat: abandoned draft",
                     "merged_at": None,
-                    "html_url": "https://github.com/roe-ai/bisect/pull/54",
+                    "html_url": f"https://github.com/{CHANGELOG_REPO_DEFAULT}/pull/54",
                     "user": {"login": "example-dev"},
                 },
                 # Newly merged PR beyond curated max must appear with sanitized URL
@@ -126,7 +129,7 @@ def test_live_changelog_sync_caching_dedup_and_error_fallback() -> None:
                     "number": 56,
                     "title": "fix(security): tighten webhook limits",
                     "merged_at": "2026-12-14T15:00:00Z",
-                    "html_url": "https://github.com/roe-ai/bisect/pull/56",
+                    "html_url": f"https://github.com/{CHANGELOG_REPO_DEFAULT}/pull/56",
                     "user": {"login": "alice"},
                 },
             ]
@@ -142,7 +145,7 @@ def test_live_changelog_sync_caching_dedup_and_error_fallback() -> None:
     assert [i["pr_number"] for i in live_items] == [56, 55]
     assert live_items[0]["category"] == "security"
     assert live_items[1]["category"] == "ui"
-    assert live_items[1]["url"] == "https://github.com/roe-ai/bisect/pull/55"
+    assert live_items[1]["url"] == f"https://github.com/{CHANGELOG_REPO_DEFAULT}/pull/55"
     assert payload["live_sync"]["enabled"] is True
     assert payload["live_sync"]["error"] is None
 
@@ -180,7 +183,7 @@ def test_changelog_endpoint_and_healthz_version() -> None:
     res = client.get("/api/changelog")
     assert res.status_code == 200
     body = res.json()
-    assert body["repo"] == "roe-ai/bisect"
+    assert body["repo"] == CHANGELOG_REPO_DEFAULT
     assert body["current_version"] == CURRENT_VERSION
     assert body["total_releases"] == len(CURATED_RELEASES)
     assert body["releases"][0]["version"] == CURRENT_VERSION

@@ -18,6 +18,12 @@
     }
   },
 
+  // Deploy version metadata used to version-key edge-cached static Next.js HTML shells
+  // so every deployment automatically busts cached HTML documents with zero stale chunks.
+  "version_metadata": {
+    "binding": "CF_VERSION_METADATA"
+  },
+
   // Cloudflare D1: primary 100% Cloudflare SQLite database.
   // Provision via `npx wrangler d1 create bisect-db`, paste the returned UUID into
   // `database_id`, and apply `migrations/` via `npx wrangler d1 migrations apply bisect-db --remote`.
@@ -40,7 +46,7 @@
   //    Scale `max_instances` upward as active orgs grow (e.g. 20 -> 100+).
   // 2. BisectWebContainer runs the standalone Next.js dashboard (`../web/Dockerfile`) on
   //    `basic` (1/4 vCPU / 1 GiB RAM), port 3000, sleeping after 5m idle with zero internet egress.
-  // 3. Sandbox runs ephemeral @cloudflare/sandbox (0.12.14) Linux containers for untrusted
+  // 3. Sandbox runs ephemeral @cloudflare/sandbox (1.0.3) Linux containers for untrusted
   //    autofix test verification with zero platform secrets.
   "containers": [
     {

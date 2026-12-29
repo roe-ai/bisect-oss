@@ -103,6 +103,7 @@ export async function handleInternalSandboxVerify(
   const sandboxReq: SandboxVerifyRequest = {
     jobId: (body.jobId ?? body.job_id ?? "") as string | number,
     cloneUrl: (body.cloneUrl ?? body.clone_url) as string | undefined,
+    cloneToken: (body.cloneToken ?? body.clone_token) as string | undefined,
     r2MirrorKey: (body.r2MirrorKey ?? body.r2_mirror_key) as string | undefined,
     baseRef: (body.baseRef ?? body.base_ref) as string | undefined,
     patchDiff: (body.patchDiff ?? body.patch_diff) as string | undefined,

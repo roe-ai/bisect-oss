@@ -1,4 +1,4 @@
-import type { Sandbox } from "@cloudflare/sandbox";
+import type { Sandbox } from "./sandbox-runner";
 import type { BisectApiContainer, BisectWebContainer } from "./container";
 import type { OrgCoordinator } from "./org-coordinator";
 
@@ -98,6 +98,7 @@ export interface ScheduleConfigResponse {
 export interface SandboxVerifyRequest {
   jobId: string | number;
   cloneUrl?: string;
+  cloneToken?: string;
   r2MirrorKey?: string;
   baseRef?: string;
   patchDiff?: string;
@@ -141,13 +142,14 @@ export interface BisectCloudEnv {
   ORG_COORDINATOR: DurableObjectNamespace<OrgCoordinator>;
   BISECT_API_CONTAINER: DurableObjectNamespace<BisectApiContainer>;
   BISECT_WEB_CONTAINER?: DurableObjectNamespace<BisectWebContainer>;
-  SANDBOX: DurableObjectNamespace<Sandbox<BisectCloudEnv>>;
+  SANDBOX: DurableObjectNamespace<Sandbox>;
 
   // Database, Queues & Storage
   DB?: D1Database;
   JOB_QUEUE: Queue<BisectQueueMessage>;
   MIRROR_R2?: R2Bucket;
   HYPERDRIVE?: Hyperdrive;
+  CF_VERSION_METADATA?: { id: string; tag?: string; timestamp?: string };
 
   // Non-secret vars (`wrangler.jsonc` -> `vars`)
   WEB_ORIGIN?: string;
@@ -167,6 +169,8 @@ export interface BisectCloudEnv {
   CORS_ORIGINS?: string;
   BISECT_BACKEND?: string;
   BISECT_AUTH_SCOPE?: string;
+  BISECT_SPECIALIST_GRACE_SECONDS?: string;
+  BISECT_WORKER_MAX_RUNTIME_MINUTES?: string;
   BISECT_REVIEW_MODEL?: string;
   BISECT_FAST_MODEL?: string;
   BISECT_JUDGE_MODEL?: string;
@@ -206,6 +210,9 @@ export interface BisectCloudEnv {
   OPENAI_API_KEY?: string;
   BISECT_SLACK_WEBHOOK_URL?: string;
   BISECT_ONCALL_SLACK_WEBHOOK_URL?: string;
+  BISECT_SLACK_ORG_ID?: string;
+  BISECT_TRUSTED_PROXY_CIDRS?: string;
+  BISECT_TRUSTED_PROXY_HOPS?: string;
   BISECT_R2_ENDPOINT_URL?: string;
   BISECT_R2_BUCKET?: string;
   BISECT_R2_ACCESS_KEY_ID?: string;

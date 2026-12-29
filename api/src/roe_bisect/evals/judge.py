@@ -10,6 +10,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from roe_bisect.backfill.vendors import strip_all_vendor_markers
 from roe_bisect.config import BackendKind, Settings
 from roe_bisect.llm.client import LlmClient
 from roe_bisect.llm.types import UsageContext
@@ -38,8 +39,9 @@ VENDOR_LINK_RE = re.compile(
 
 
 def strip_vendor_markers(text: str) -> str:
-    """Remove trailing Knowledge Base citation footers and vendor links from review markdown."""
-    cleaned = VENDOR_LINK_RE.sub("", text)
+    """Remove Knowledge Base citation footers, vendor links, HTML comments, and badges across all PR review vendors."""
+    cleaned = strip_all_vendor_markers(text)
+    cleaned = VENDOR_LINK_RE.sub("", cleaned)
     cleaned = KB_USED_SECTION_RE.sub("", cleaned)
     return cleaned.strip()
 

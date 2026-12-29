@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from datetime import datetime
 from typing import Any
 
@@ -15,6 +16,8 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    event,
+    false,
     func,
     text,
 )
@@ -193,6 +196,10 @@ class StripeWebhookEvent(Base):
 
 class Repo(Base):
     __tablename__ = "repos"
+    __table_args__ = (
+        Index("ix_repos_org_archived_full_name", "org_id", "is_archived", "full_name"),
+        Index("ix_repos_name", "name"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     org_id: Mapped[int | None] = mapped_column(
@@ -209,6 +216,12 @@ class Repo(Base):
     kb_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     kb_tier: Mapped[str] = mapped_column(String(24), nullable=False, default="standard")
     security_audit_cadence: Mapped[str] = mapped_column(String(16), nullable=False, default="off")
+    security_deep_audit_mode: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="off", server_default="off"
+    )
+    security_sandbox_verify: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
     test_audit_cadence: Mapped[str] = mapped_column(String(16), nullable=False, default="off")
     security_autofix_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="manual")
     test_autofix_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="manual")
@@ -218,6 +231,9 @@ class Repo(Base):
     thinking_level: Mapped[str] = mapped_column(String(16), nullable=False, default="auto")
     auto_merge_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     auto_approve_on_5: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    auto_approve_admins_only: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
     merge_method: Mapped[str] = mapped_column(String(16), nullable=False, default="AUTO")
     excluded_authors: Mapped[list[str]] = mapped_column(JsonType, nullable=False, default=list)
     opt_out_labels: Mapped[list[str]] = mapped_column(
@@ -309,6 +325,10 @@ class PullRequest(Base):
         Index("ix_pr_repo_merged", "repo_id", "merged_at"),
         Index("ix_pr_repo_created", "repo_id", "created_at_github"),
         Index("ix_pr_state_updated", "state", "updated_at_github"),
+        Index("ix_pr_repo_state_updated", "repo_id", "state", "updated_at_github"),
+        Index("ix_pr_repo_state_created", "repo_id", "state", "created_at_github"),
+        Index("ix_pr_repo_updated", "repo_id", "updated_at_github"),
+        Index("ix_pr_repo_author", "repo_id", "author_login"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -357,6 +377,24 @@ class PullRequest(Base):
     )
 
     repo: Mapped[Repo] = relationship()
+
+
+class CommitPushProvenance(Base):
+    __tablename__ = "commit_push_provenance"
+    __table_args__ = (
+        UniqueConstraint("repo_id", "commit_sha", "pushed_by", name="uq_commit_push_repo_sha_actor"),
+        Index("ix_commit_push_repo_sha", "repo_id", "commit_sha"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    repo_id: Mapped[int] = mapped_column(
+        ForeignKey("repos.id", ondelete="CASCADE"), nullable=False
+    )
+    commit_sha: Mapped[str] = mapped_column(String(64), nullable=False)
+    pushed_by: Mapped[str] = mapped_column(String(128), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
 
 
 class HumanReview(Base):
@@ -460,6 +498,11 @@ class BotReviewRun(Base):
         Index("ix_bot_runs_source_started", "source", "started_at"),
         Index("ix_bot_runs_cli_window", "source", "backend", "status", "completed_at"),
         Index("ix_bot_runs_repo_status_started", "repo_id", "status", "started_at"),
+        Index("ix_bot_runs_repo_pr_started", "repo_id", "pr_number", "started_at", "id"),
+        Index("ix_bot_runs_started_id", "started_at", "id"),
+        Index("ix_bot_runs_source_backend_completed", "source", "backend", "completed_at"),
+        Index("ix_bot_runs_repo_source_started", "repo_id", "source", "started_at", "id"),
+        Index("ix_bot_runs_repo_pr_author", "repo_id", "pr_author_login"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -504,6 +547,15 @@ class BotReviewRun(Base):
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     trace_json: Mapped[dict[str, Any] | None] = mapped_column(JsonType, nullable=True)
     trace_r2_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    billing_mode: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    cli_weekly_usage_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    cli_5h_usage_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    cli_usage_method: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    fallback_from_backend: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    fallback_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    effort_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    local_prereview_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    local_prereview_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
     started_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -512,6 +564,109 @@ class BotReviewRun(Base):
     findings: Mapped[list[BotFinding]] = relationship(
         back_populates="run", cascade="all, delete-orphan"
     )
+
+
+def _trace_str(trace: dict[str, Any], key: str, max_len: int) -> str | None:
+    raw = trace.get(key)
+    if raw is None or isinstance(raw, (bool, dict, list)):
+        return None
+    text_val = str(raw).strip()
+    return text_val[:max_len] if text_val else None
+
+
+def _trace_float(trace: dict[str, Any], key: str) -> float | None:
+    raw = trace.get(key)
+    if raw is None or isinstance(raw, (bool, dict, list)):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if math.isfinite(val) else None
+
+
+def _trace_int(trace: dict[str, Any], key: str) -> int | None:
+    raw = trace.get(key)
+    if raw is None or isinstance(raw, (bool, dict, list)):
+        return None
+    try:
+        if isinstance(raw, str):
+            raw = raw.strip()
+            if not raw:
+                return None
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def sync_bot_review_run_trace_columns(
+    target: BotReviewRun, *, clear_missing: bool = False
+) -> None:
+    """Keep promoted scalar metadata columns in sync with `BotReviewRun.trace_json`.
+
+    Hot list/analytics queries project these scalar columns directly so SQLite/D1
+    never has to read multi-KB `trace_json` overflow pages.
+    """
+    trace = target.trace_json
+    is_dict = isinstance(trace, dict)
+    if not is_dict and not clear_missing:
+        return
+    trace_map: dict[str, Any] = trace if is_dict else {}
+    state = None
+    if clear_missing:
+        try:
+            from sqlalchemy import inspect as sa_inspect
+
+            state = sa_inspect(target)
+        except Exception:
+            state = None
+
+    def _should_set(attr_name: str) -> bool:
+        if attr_name in trace_map:
+            return True
+        if not clear_missing:
+            return False
+        if state is not None:
+            attr = state.attrs.get(attr_name)
+            if attr is not None and attr.history.has_changes():
+                return False
+        return True
+
+    if _should_set("billing_mode"):
+        target.billing_mode = _trace_str(trace_map, "billing_mode", 32)
+    if _should_set("cli_weekly_usage_pct"):
+        target.cli_weekly_usage_pct = _trace_float(trace_map, "cli_weekly_usage_pct")
+    if _should_set("cli_5h_usage_pct"):
+        target.cli_5h_usage_pct = _trace_float(trace_map, "cli_5h_usage_pct")
+    if _should_set("cli_usage_method"):
+        target.cli_usage_method = _trace_str(trace_map, "cli_usage_method", 32)
+    if _should_set("fallback_from_backend"):
+        target.fallback_from_backend = _trace_str(trace_map, "fallback_from_backend", 32)
+    if _should_set("fallback_reason"):
+        target.fallback_reason = _trace_str(trace_map, "fallback_reason", 255)
+    if _should_set("effort_reason"):
+        target.effort_reason = _trace_str(trace_map, "effort_reason", 255)
+    if _should_set("local_prereview_id"):
+        target.local_prereview_id = _trace_int(trace_map, "local_prereview_id")
+    if _should_set("local_prereview_by"):
+        target.local_prereview_by = _trace_str(trace_map, "local_prereview_by", 128)
+
+
+@event.listens_for(BotReviewRun, "before_insert")
+def _bot_review_run_before_insert(_mapper: Any, _connection: Any, target: BotReviewRun) -> None:
+    sync_bot_review_run_trace_columns(target, clear_missing=False)
+
+
+@event.listens_for(BotReviewRun, "before_update")
+def _bot_review_run_before_update(_mapper: Any, _connection: Any, target: BotReviewRun) -> None:
+    trace_changed = False
+    try:
+        from sqlalchemy import inspect as sa_inspect
+
+        trace_changed = bool(sa_inspect(target).attrs.trace_json.history.has_changes())
+    except Exception:
+        trace_changed = False
+    sync_bot_review_run_trace_columns(target, clear_missing=trace_changed)
 
 
 class LocalPrereview(Base):
@@ -559,7 +714,10 @@ class McpToken(Base):
     """SHA-256-hashed personal MCP Bearer token with live connection telemetry and revocation."""
 
     __tablename__ = "mcp_tokens"
-    __table_args__ = (Index("ix_mcp_tokens_user_revoked", "user_login", "revoked_at"),)
+    __table_args__ = (
+        Index("ix_mcp_tokens_user_revoked", "user_login", "revoked_at"),
+        Index("ix_mcp_tokens_org_revoked_expires", "org_id", "revoked_at", "expires_at"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     org_id: Mapped[int | None] = mapped_column(
@@ -638,6 +796,10 @@ class BotFinding(Base):
         Index("ix_bot_findings_repo_created", "repo_id", "created_at_github"),
         Index("ix_bot_findings_severity_status", "severity", "status"),
         Index("ix_bot_findings_repo_source_status", "repo_id", "source", "status"),
+        Index("ix_bot_findings_reconciled_at", "reconciled_at"),
+        Index("ix_bot_findings_repo_pr_status", "repo_id", "pr_number", "status"),
+        Index("ix_bot_findings_rule_status", "rule_id", "status"),
+        Index("ix_bot_findings_repo_source_created", "repo_id", "source", "created_at_github"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -714,6 +876,10 @@ class FindingReply(Base):
 
 class AutoMergeEvent(Base):
     __tablename__ = "auto_merge_events"
+    __table_args__ = (
+        Index("ix_auto_merge_events_run_id", "run_id"),
+        Index("ix_auto_merge_events_repo_created", "repo_id", "created_at"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     repo_id: Mapped[int] = mapped_column(
@@ -737,6 +903,8 @@ class KbSnapshot(Base):
         UniqueConstraint("repo_id", "version_id", name="uq_kb_repo_version"),
         Index("ix_kb_snapshots_repo_created", "repo_id", "created_at"),
         Index("ix_kb_snapshots_created", "created_at"),
+        Index("ix_kb_snapshots_repo_current", "repo_id", "is_current"),
+        Index("ix_kb_snapshots_is_current", "is_current"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -759,7 +927,10 @@ class KbSnapshot(Base):
 
 class KbDoc(Base):
     __tablename__ = "kb_docs"
-    __table_args__ = (UniqueConstraint("snapshot_id", "path", name="uq_kb_snapshot_path"),)
+    __table_args__ = (
+        UniqueConstraint("snapshot_id", "path", name="uq_kb_snapshot_path"),
+        Index("ix_kb_docs_snapshot_section", "snapshot_id", "section"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     snapshot_id: Mapped[int] = mapped_column(
@@ -785,6 +956,7 @@ class EvalCase(Base):
         UniqueConstraint(
             "dataset_name", "repo_full_name", "pr_number", "head_sha", name="uq_eval_case"
         ),
+        Index("ix_eval_cases_repo_full_name", "repo_full_name"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -815,6 +987,7 @@ class EvalCase(Base):
 
 class EvalRun(Base):
     __tablename__ = "eval_runs"
+    __table_args__ = (Index("ix_eval_runs_created_at", "created_at"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     experiment_name: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
@@ -883,7 +1056,10 @@ class AdminAuditLog(Base):
     """Immutable record of admin-initiated settings, rule, KB refresh, and org sync actions."""
 
     __tablename__ = "admin_audit_logs"
-    __table_args__ = (Index("ix_admin_audit_logs_resource_created", "resource_type", "created_at"),)
+    __table_args__ = (
+        Index("ix_admin_audit_logs_resource_created", "resource_type", "created_at"),
+        Index("ix_admin_audit_logs_org_created", "org_id", "created_at"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     org_id: Mapped[int | None] = mapped_column(
@@ -942,6 +1118,8 @@ class RepoAuditRun(Base):
     __table_args__ = (
         Index("ix_repo_audit_runs_status_created", "status", "created_at"),
         Index("ix_repo_audit_runs_repo_kind_created", "repo_id", "audit_kind", "created_at"),
+        Index("ix_repo_audit_runs_kind_created", "audit_kind", "created_at"),
+        Index("ix_repo_audit_runs_repo_created", "repo_id", "created_at"),
         Index(
             "uq_repo_audit_runs_active",
             "repo_id",
@@ -986,6 +1164,12 @@ class RepoAuditFinding(Base):
         UniqueConstraint("repo_id", "audit_kind", "fingerprint", name="uq_repo_audit_finding_fp"),
         Index("ix_repo_audit_findings_kind_status", "audit_kind", "status", "severity"),
         Index("ix_repo_audit_findings_repo_kind_status", "repo_id", "audit_kind", "status"),
+        Index(
+            "ix_repo_audit_findings_kind_status_resolved",
+            "audit_kind",
+            "status",
+            "resolved_at",
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -999,6 +1183,13 @@ class RepoAuditFinding(Base):
     severity: Mapped[str] = mapped_column(String(8), nullable=False, default="P2", index=True)
     risk_level: Mapped[str] = mapped_column(String(16), nullable=False, default="medium")
     reachability: Mapped[str | None] = mapped_column(String(24), nullable=True, index=True)
+    sensitivity: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="standard", server_default="standard", index=True
+    )
+    verification_status: Mapped[str | None] = mapped_column(
+        String(24), nullable=True, index=True
+    )
+    asvs_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     source: Mapped[str] = mapped_column(String(32), nullable=False, default="static")
     title: Mapped[str] = mapped_column(String(512), nullable=False)
     summary: Mapped[str] = mapped_column(Text, nullable=False, default="")
@@ -1044,6 +1235,7 @@ class AuditAutofixJob(Base):
         Index("ix_audit_autofix_jobs_status_poll", "status", "next_poll_at"),
         Index("ix_audit_autofix_jobs_repo_pr", "repo_id", "pr_number"),
         Index("ix_audit_autofix_jobs_kind_created", "audit_kind", "created_at"),
+        Index("ix_audit_autofix_jobs_repo_created", "repo_id", "created_at"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -1192,6 +1384,7 @@ class IncidentEvent(Base):
     __table_args__ = (
         UniqueConstraint("provider", "external_event_id", name="uq_incident_provider_ext"),
         Index("ix_incident_events_repo_created", "repo_id", "created_at"),
+        Index("ix_incident_events_org_created", "org_id", "created_at"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -1224,6 +1417,7 @@ class LlmUsageEvent(Base):
         Index("ix_llm_usage_events_feature_created", "feature_kind", "created_at"),
         Index("ix_llm_usage_events_provider_created", "provider", "created_at"),
         Index("ix_llm_usage_events_repo_created", "repo_id", "created_at"),
+        Index("ix_llm_usage_events_org_created", "org_id", "created_at"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)

@@ -1,4 +1,4 @@
-"""Build a leakage-free stratified replay dataset (Buckets A–E) from imported Greptile runs."""
+"""Build a leakage-free stratified replay dataset (Buckets A–E) from historical incumbent PR reviews."""
 from __future__ import annotations
 
 import json
@@ -9,9 +9,16 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from roe_bisect.backfill.vendors import (
+    VENDOR_SPECS,
+    VendorSpec,
+    detect_imported_vendors,
+    get_vendor_spec,
+    normalize_vendor_id,
+)
 from roe_bisect.models import BotFinding, BotReviewRun, EvalCase, FindingReply, PullRequest, Repo
 
 PR_REF_RE = re.compile(r"#(\d{2,6})")
@@ -19,11 +26,32 @@ PR_REF_RE = re.compile(r"#(\d{2,6})")
 
 @dataclass(frozen=True, slots=True)
 class BucketTargets:
-    confirmed_catches: int = 20  # Bucket A: addressed Greptile P0/P1 findings
+    confirmed_catches: int = 20  # Bucket A: addressed incumbent P0/P1 findings
     escaped_incidents: int = 15  # Bucket B: PRs referenced by later revert/hotfix PRs
-    dismissed_noise: int = 10  # Bucket C: Greptile findings with author pushback
-    clean_and_large: int = 10  # Bucket D: clean first-pass 5/5 merges + p90 large diffs
+    dismissed_noise: int = 10  # Bucket C: incumbent findings with author pushback
+    clean_and_large: int = 10  # Bucket D: clean first-pass merges + p90 large diffs
     rereview_rounds: int = 5  # Bucket E: round-2 snapshots with prior threads & human replies
+
+
+def resolve_harvest_vendor(
+    session: Session,
+    *,
+    vendor: str = "auto",
+    bot_login: str | None = None,
+    repo_ids: list[int] | None = None,
+) -> tuple[VendorSpec, str | None]:
+    """Resolve the target incumbent vendor spec (supporting auto-detect and custom bot login)."""
+    cleaned_login = bot_login.strip().lower() if bot_login and bot_login.strip() else None
+    vid = normalize_vendor_id(vendor)
+    if cleaned_login and vid == "auto":
+        return VENDOR_SPECS["custom"], cleaned_login
+    if vid == "auto":
+        detected = detect_imported_vendors(session, repo_ids=repo_ids)
+        if detected:
+            top = str(detected[0]["vendor"])
+            return VENDOR_SPECS.get(top, VENDOR_SPECS["custom"]), cleaned_login
+        return VENDOR_SPECS["greptile"], cleaned_login
+    return get_vendor_spec(vid), cleaned_login
 
 
 def _serialize_finding(f: BotFinding, replies: list[FindingReply]) -> dict[str, Any]:
@@ -75,11 +103,14 @@ def harvest_eval_dataset(
     *,
     dataset_name: str = "v1-60pr",
     repos: list[str] | None = None,
+    vendor: str = "auto",
+    bot_login: str | None = None,
+    incumbent_cost_usd: float | None = None,
     targets: BucketTargets = BucketTargets(),
     include_p2: bool = False,
     export_json_path: Path | None = None,
 ) -> dict[str, int]:
-    """Select stratified PR snapshots pinned strictly to Greptile's reviewed commit SHA."""
+    """Select stratified PR snapshots pinned strictly to an incumbent vendor's reviewed commit SHA."""
     repo_rows = session.scalars(select(Repo).where(Repo.is_archived.is_(False))).all()
     if repos:
         allow = {r.split("/")[-1].lower() for r in repos}
@@ -88,48 +119,84 @@ def harvest_eval_dataset(
     if not repo_by_id:
         return {}
 
-    prs = session.scalars(
-        select(PullRequest)
-        .where(
-            PullRequest.repo_id.in_(repo_by_id.keys()),
-            PullRequest.author_is_bot.is_(False),
-            PullRequest.base_sha.is_not(None),
+    vendor_spec, normalized_login = resolve_harvest_vendor(
+        session,
+        vendor=vendor,
+        bot_login=bot_login,
+        repo_ids=list(repo_by_id.keys()),
+    )
+
+    repo_id_list = list(repo_by_id.keys())
+    chunk_size = 80
+
+    prs: list[PullRequest] = []
+    for i in range(0, len(repo_id_list), chunk_size):
+        chunk = repo_id_list[i : i + chunk_size]
+        prs.extend(
+            session.scalars(
+                select(PullRequest).where(
+                    PullRequest.repo_id.in_(chunk),
+                    PullRequest.author_is_bot.is_(False),
+                    PullRequest.base_sha.is_not(None),
+                )
+            ).all()
         )
-        .order_by(PullRequest.updated_at_github.desc())
-    ).all()
+    prs.sort(key=lambda p: p.updated_at_github, reverse=True)
     pr_by_repo_num = {(p.repo_id, p.number): p for p in prs}
 
-    runs = session.scalars(
-        select(BotReviewRun)
-        .where(
-            BotReviewRun.source == "greptile",
-            BotReviewRun.repo_id.in_(repo_by_id.keys()),
+    login_candidates: tuple[str, ...] = ()
+    if normalized_login:
+        base_login = normalized_login.removesuffix("[bot]")
+        login_candidates = tuple(
+            dict.fromkeys((normalized_login, base_login, f"{base_login}[bot]"))
+        )
+
+    runs: list[BotReviewRun] = []
+    for i in range(0, len(repo_id_list), chunk_size):
+        chunk = repo_id_list[i : i + chunk_size]
+        run_stmt = select(BotReviewRun).where(
+            BotReviewRun.source == vendor_spec.id,
+            BotReviewRun.repo_id.in_(chunk),
             BotReviewRun.head_sha.is_not(None),
         )
-        .order_by(BotReviewRun.repo_id, BotReviewRun.pr_number, BotReviewRun.round_number)
-    ).all()
+        if login_candidates:
+            run_stmt = run_stmt.where(func.lower(BotReviewRun.model).in_(login_candidates))
+        runs.extend(session.scalars(run_stmt).all())
+    runs.sort(key=lambda r: (r.repo_id, r.pr_number, r.round_number))
+
     runs_by_pr: dict[tuple[int, int], list[BotReviewRun]] = defaultdict(list)
+    run_ids: list[int] = []
     for r in runs:
         runs_by_pr[(r.repo_id, r.pr_number)].append(r)
+        run_ids.append(r.id)
 
-    findings = session.scalars(
-        select(BotFinding).where(
-            BotFinding.source == "greptile", BotFinding.repo_id.in_(repo_by_id.keys())
+    findings: list[BotFinding] = []
+    for i in range(0, len(run_ids), chunk_size):
+        chunk = run_ids[i : i + chunk_size]
+        findings.extend(
+            session.scalars(
+                select(BotFinding).where(
+                    BotFinding.source == vendor_spec.id,
+                    BotFinding.run_id.in_(chunk),
+                )
+            ).all()
         )
-    ).all()
     findings_by_run: dict[int, list[BotFinding]] = defaultdict(list)
     finding_ids = [f.id for f in findings]
     for f in findings:
         findings_by_run[f.run_id].append(f)
 
     replies_by_finding: dict[int, list[FindingReply]] = defaultdict(list)
-    if finding_ids:
+    for i in range(0, len(finding_ids), chunk_size):
+        chunk = finding_ids[i : i + chunk_size]
         for rep in session.scalars(
             select(FindingReply)
-            .where(FindingReply.finding_id.in_(finding_ids))
+            .where(FindingReply.finding_id.in_(chunk))
             .order_by(FindingReply.created_at_github)
         ).all():
             replies_by_finding[rep.finding_id].append(rep)
+    for rep_list in replies_by_finding.values():
+        rep_list.sort(key=lambda rep: rep.created_at_github)
 
     picked_keys: set[tuple[str, int, str]] = set()
     counts: dict[str, int] = defaultdict(int)
@@ -151,6 +218,25 @@ def harvest_eval_dataset(
         run_findings = [
             _serialize_finding(f, replies_by_finding[f.id]) for f in findings_by_run[run.id]
         ]
+        if incumbent_cost_usd is not None:
+            effective_cost = float(incumbent_cost_usd)
+        elif run.cost_usd is not None and float(run.cost_usd) > 0.0:
+            effective_cost = float(run.cost_usd)
+        else:
+            effective_cost = float(vendor_spec.default_cost_per_review_usd)
+        vendor_label = (
+            (
+                (run.model if run.model and run.model != "custom" else None)
+                or normalized_login
+                or vendor_spec.display_name
+            )
+            if vendor_spec.id == "custom"
+            else vendor_spec.display_name
+        )
+        resolved_bot_login = (
+            (run.model if run.model and run.model != vendor_spec.id else None)
+            or normalized_login
+        )
         payload = {
             "dataset_name": dataset_name,
             "bucket": bucket,
@@ -164,10 +250,17 @@ def harvest_eval_dataset(
             "trigger_hint": run.trigger_hint,
             "prior_threads_json": prior_threads or [],
             "greptile_baseline_json": {
+                "vendor": vendor_spec.id,
+                "vendor_label": vendor_label,
+                "bot_login": resolved_bot_login if (vendor_spec.id == "custom" or normalized_login) else None,
+                "pricing_model": vendor_spec.pricing_model,
+                "default_seat_usd_monthly": vendor_spec.default_seat_usd_monthly,
                 "round_number": run.round_number,
                 "total_rounds": len(runs_by_pr.get((repo.id, pr.number), [])) or 1,
-                "model": run.model or "greptile-base",
-                "cost_usd": float(run.cost_usd) if run.cost_usd is not None else 1.0,
+                "model": run.model or (
+                    "greptile-base" if vendor_spec.id == "greptile" else vendor_spec.id
+                ),
+                "cost_usd": effective_cost,
                 "confidence_score": run.confidence_score,
                 "summary_markdown": run.summary_markdown,
                 "latency_ms": run.latency_ms,
@@ -289,7 +382,7 @@ def harvest_eval_dataset(
         elif (
             clean_added < clean_quota
             and len(pr_runs) == 1
-            and r1.confidence_score == 5
+            and (r1.confidence_score is None or r1.confidence_score == 5)
             and not findings_by_run[r1.id]
             and pr.merged_at is not None
             and (pr.merged_at - pr.created_at_github) >= timedelta(minutes=1)

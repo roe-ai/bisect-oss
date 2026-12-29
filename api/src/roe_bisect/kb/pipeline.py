@@ -57,8 +57,23 @@ from roe_bisect.models import KbDoc, KbSnapshot, PullRequest, Repo
 from roe_bisect.pricing import TokenUsage, estimate_cost_usd
 
 try:
-    from roe_bisect.reviewer.agy_cli import format_agy_model_slug, run_agy_structured
+    from roe_bisect.reviewer.agy_cli import (
+        AgyLocationUnsupportedError,
+        format_agy_model_slug,
+        is_agy_location_unsupported_error,
+        record_agy_egress_recycle,
+        run_agy_structured,
+    )
 except ImportError:
+
+    class AgyLocationUnsupportedError(RuntimeError):  # type: ignore[no-redef]
+        pass
+
+    def is_agy_location_unsupported_error(_detail: str | None) -> bool:  # type: ignore[misc]
+        return False
+
+    def record_agy_egress_recycle(_reason: str = "location_unsupported") -> None:  # type: ignore[misc]
+        return None
 
     def format_agy_model_slug(model: str, *_args: Any, **_kwargs: Any) -> str:  # type: ignore[misc]
         return str(model)
@@ -306,11 +321,24 @@ def _run_structured_llm(
                 used_backend_out.append("agy")
             return parsed
         except Exception as agy_exc:
+            location_blocked = isinstance(
+                agy_exc, AgyLocationUnsupportedError
+            ) or is_agy_location_unsupported_error(str(agy_exc))
+            if location_blocked:
+                record_agy_egress_recycle("location_unsupported")
             if not settings.agy_fallback_to_api:
                 raise
             llm = LlmClient(settings)
             api_model = llm.resolve_preferred_model(target_model, fallback=settings.review_model)
             if not llm.has_api_key_for_model(api_model):
+                raise
+            if location_blocked and llm.resolve_provider(api_model) == "gemini":
+                logger.warning(
+                    "Antigravity CLI structured call (%s) hit host egress geo-block (%s); "
+                    "skipping same-host Gemini API fallback.",
+                    schema_model.__name__,
+                    str(agy_exc)[:300],
+                )
                 raise
             target_model = api_model
             logger.warning(

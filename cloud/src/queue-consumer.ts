@@ -1,4 +1,7 @@
-import { selectWorkerSlot } from "./container";
+import {
+  WEB_PRIMARY_SLOT,
+  selectWorkerSlot,
+} from "./container";
 import {
   parsePositiveInt,
   type BisectCloudEnv,
@@ -71,6 +74,8 @@ export interface ParsedJobRunOutcome {
   ok: boolean;
   status?: string;
   error?: string;
+  recycleContainer?: boolean;
+  recycleReason?: string;
 }
 
 /**
@@ -81,21 +86,40 @@ export interface ParsedJobRunOutcome {
 export async function parseJobRunResponse(res: Response): Promise<ParsedJobRunOutcome> {
   const contentType = (res.headers.get("Content-Type") ?? "").toLowerCase();
   if (!contentType.includes("application/x-ndjson")) {
-    const data = (await res.json().catch(() => null)) as { status?: unknown } | null;
-    return {
+    const data = (await res.json().catch(() => null)) as {
+      status?: unknown;
+      recycle_container?: unknown;
+      recycle_reason?: unknown;
+    } | null;
+    const outcome: ParsedJobRunOutcome = {
       ok: true,
       status: typeof data?.status === "string" ? data.status : undefined,
     };
+    if (data?.recycle_container === true) {
+      outcome.recycleContainer = true;
+      if (typeof data.recycle_reason === "string" && data.recycle_reason) {
+        outcome.recycleReason = data.recycle_reason;
+      }
+    }
+    return outcome;
   }
 
   const text = await res.text();
-  let lastResult: { status?: unknown } | null = null;
+  let lastResult: Record<string, unknown> | null = null;
   let lastError: string | null = null;
+  let recycleContainer = false;
+  let recycleReason: string | undefined;
   for (const rawLine of text.split("\n")) {
     const line = rawLine.trim();
     if (!line) continue;
     try {
       const frame = JSON.parse(line) as Record<string, unknown>;
+      if (frame.recycle_container === true) {
+        recycleContainer = true;
+        if (typeof frame.recycle_reason === "string" && frame.recycle_reason) {
+          recycleReason = frame.recycle_reason;
+        }
+      }
       if (frame.type === "result") {
         lastResult = frame;
       } else if (frame.type === "error") {
@@ -109,16 +133,58 @@ export async function parseJobRunResponse(res: Response): Promise<ParsedJobRunOu
     }
   }
 
+  const recycleFields = recycleContainer
+    ? { recycleContainer: true, ...(recycleReason ? { recycleReason } : {}) }
+    : {};
   if (lastError) {
-    return { ok: false, error: lastError };
+    return { ok: false, error: lastError, ...recycleFields };
   }
   if (!lastResult) {
-    return { ok: false, error: "NDJSON job stream closed before emitting final result" };
+    return {
+      ok: false,
+      error: "NDJSON job stream closed before emitting final result",
+      ...recycleFields,
+    };
   }
   return {
     ok: true,
     status: typeof lastResult.status === "string" ? lastResult.status : undefined,
+    ...recycleFields,
   };
+}
+
+async function recycleContainerBestEffort(
+  container: { destroy?: () => Promise<void> },
+  meta: { slot: string; jobType: BisectJobType; jobId: number; reason?: string },
+): Promise<boolean> {
+  if (typeof container.destroy !== "function") {
+    return false;
+  }
+  try {
+    await container.destroy();
+    console.warn(
+      JSON.stringify({
+        message: "run_job_container_recycled",
+        slot: meta.slot,
+        jobType: meta.jobType,
+        jobId: meta.jobId,
+        reason: meta.reason ?? "location_unsupported",
+      }),
+    );
+    return true;
+  } catch (err) {
+    console.error(
+      JSON.stringify({
+        message: "run_job_container_recycle_failed",
+        slot: meta.slot,
+        jobType: meta.jobType,
+        jobId: meta.jobId,
+        reason: meta.reason ?? "location_unsupported",
+        error: err instanceof Error ? err.message : String(err),
+      }),
+    );
+    return false;
+  }
 }
 
 /**
@@ -503,6 +569,33 @@ async function handleRunJobMessage(
 
       if (res.ok) {
         const outcome = await parseJobRunResponse(res);
+        if (outcome.recycleContainer) {
+          await recycleContainerBestEffort(container, {
+            slot,
+            jobType: payload.jobType,
+            jobId: payload.jobId,
+            reason: outcome.recycleReason,
+          });
+          if (outcome.status === "requeued" && i === 0 && candidateSlots.length > 1) {
+            console.warn(
+              JSON.stringify({
+                message: "run_job_geo_block_spillover",
+                fromSlot: slot,
+                toSlot: candidateSlots[1],
+                jobType: payload.jobType,
+                jobId: payload.jobId,
+                reason: outcome.recycleReason ?? "location_unsupported",
+              }),
+            );
+            continue;
+          }
+          if (!outcome.ok || outcome.status === "requeued") {
+            message.retry({ delaySeconds: 2 });
+            return;
+          }
+          message.ack();
+          return;
+        }
         if (!outcome.ok) {
           console.error(
             JSON.stringify({
@@ -749,6 +842,19 @@ export async function handleScheduledCronTick(env: BisectCloudEnv): Promise<{
   }
 
   const container = env.BISECT_API_CONTAINER.getByName(API_ROUTER_SLOT);
+
+  // Best-effort keep-warm pings for primary interactive containers so the 15-minute cron
+  // keeps `web-primary` and `agy-router` warm alongside `api-router` (sleepAfter = 30m).
+  const keepWarmTasks: Promise<unknown>[] = [];
+  if (env.BISECT_WEB_CONTAINER) {
+    keepWarmTasks.push(
+      env.BISECT_WEB_CONTAINER.getByName(WEB_PRIMARY_SLOT)
+        .fetch(new Request("http://bisect-web/login", { method: "HEAD" }))
+        .then((r) => r.body?.cancel?.())
+        .catch(() => undefined),
+    );
+  }
+
   const res = await container.fetch(
     new Request("http://bisect-api/internal/jobs/cron-tick", {
       method: "POST",
@@ -760,6 +866,9 @@ export async function handleScheduledCronTick(env: BisectCloudEnv): Promise<{
       body: "{}",
     }),
   );
+  if (keepWarmTasks.length > 0) {
+    await Promise.allSettled(keepWarmTasks);
+  }
 
   if (!res.ok) {
     console.error(

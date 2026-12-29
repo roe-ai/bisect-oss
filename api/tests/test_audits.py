@@ -806,3 +806,204 @@ def test_audit_overview_compacts_repo_runs_and_expires_claims_in_sql() -> None:
         assert repo_row["latest_run"]["summary_markdown"] is None
         assert "workflows" not in repo_row["latest_run"]["metrics"]
         assert ov["recent_runs"][0]["summary_markdown"] is None
+
+
+def test_major_outdated_dependencies_never_emit_p0_or_p1_without_cve(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """Version-only major lag or upstream deprecation without a CVE must stay P2 across scan, LLM triage, and reconciliation."""
+    from roe_bisect.audits import llm_auditor
+    from roe_bisect.audits.schemas import (
+        DependencyRecord,
+        SecurityScanBundle,
+        SecurityTriageItem,
+        SecurityTriagePayload,
+    )
+
+    deps = [
+        DependencyRecord(
+            ecosystem="PyPI",
+            name="pydantic",
+            version="1.10.15",
+            manifest_path="api/uv.lock",
+            is_direct=True,
+        ),
+        DependencyRecord(
+            ecosystem="npm",
+            name="eslint",
+            version="6.8.0",
+            manifest_path="web/package.json",
+            is_direct=True,
+        ),
+        DependencyRecord(
+            ecosystem="npm",
+            name="legacy-pkg",
+            version="1.0.0",
+            manifest_path="web/package.json",
+            is_direct=True,
+        ),
+    ]
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "/pypi/pydantic/json" in url:
+            # 3 major versions behind (1.x -> 4.x) — still no CVE!
+            return httpx.Response(200, json={"info": {"version": "4.2.0", "yanked": False}})
+        if "/eslint/latest" in url:
+            # 4 major versions behind (6.x -> 10.x) — still no CVE!
+            return httpx.Response(200, json={"version": "10.0.0", "deprecated": False})
+        if "/legacy-pkg/latest" in url:
+            # Deprecated upstream without a CVE
+            return httpx.Response(200, json={"version": "1.0.0", "deprecated": "Use new-pkg instead"})
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(_handler)) as mock_http:
+        outdated, complete = check_major_outdated_dependencies(deps, http_client=mock_http)
+
+    assert complete is True
+    assert len(outdated) == 3
+    for cand in outdated:
+        assert cand.category == "dep_outdated"
+        assert cand.source == "registry"
+        assert cand.severity == "P2"
+        assert cand.risk_level in ("low", "medium")
+
+    # Even if LLM triage attempts to escalate version-only dep_outdated to P0/P1, deterministic cap enforces P2,
+    # while real CVE (`dep_vuln`) severity adjustments remain unrestricted.
+    cve_cand = AuditCandidate(
+        audit_kind="security",
+        fingerprint=make_audit_fingerprint("dep_vuln", "PyPI", "urllib3", "CVE-2026-9999"),
+        category="dep_vuln",
+        action_type="upgrade",
+        severity="P1",
+        risk_level="high",
+        reachability="needs_review",
+        source="osv",
+        title="urllib3 (2.0.1): Redirect leak",
+        summary="Known CVE",
+        package_name="urllib3",
+        ecosystem="PyPI",
+        current_version="2.0.1",
+        target_version="2.2.3",
+        advisory_ids=["CVE-2026-9999"],
+    )
+    outdated_cand = outdated[0]
+
+    def _fake_llm(*_args: Any, **_kwargs: Any) -> SecurityTriagePayload:
+        return SecurityTriagePayload(
+            executive_summary="Triaged",
+            decisions=[
+                SecurityTriageItem(
+                    fingerprint=outdated_cand.fingerprint,
+                    keep=True,
+                    severity="P1",
+                    risk_level="high",
+                    reachability="reachable",
+                    summary_note="Major version lag",
+                ),
+                SecurityTriageItem(
+                    fingerprint=cve_cand.fingerprint,
+                    keep=True,
+                    severity="P0",
+                    risk_level="high",
+                    reachability="reachable",
+                    summary_note="Reachable critical CVE",
+                ),
+            ],
+        )
+
+    monkeypatch.setattr(llm_auditor, "_run_structured_llm", _fake_llm)
+    bundle = SecurityScanBundle(
+        candidates=[outdated_cand, cve_cand],
+        metrics={},
+        verify_commands=["pytest"],
+        dependencies_scanned=4,
+    )
+    enriched, _, _, _, _ = llm_auditor.triage_security_findings(
+        Settings(_env_file=None, backend="gemini-api"),
+        repo_full_name="roe-ai/demo",
+        commit_sha="abcdef1234567890",
+        worktree_root=tmp_path,
+        bundle=bundle,
+        untriaged_fingerprints={outdated_cand.fingerprint, cve_cand.fingerprint},
+        dismissed_titles=[],
+    )
+    by_fp = {c.fingerprint: c for c in enriched}
+    assert by_fp[outdated_cand.fingerprint].severity == "P2"
+    assert by_fp[outdated_cand.fingerprint].risk_level == "medium"
+    assert by_fp[cve_cand.fingerprint].severity == "P0"
+
+    # Reconciliation must never alert as P0/P1 for version-only dep_outdated AND must heal legacy P1 rows.
+    _, db = _make_session()
+    repo = Repo(full_name="roe-ai/demo", name="demo", default_branch="main")
+    db.add(repo)
+    db.flush()
+    run1 = RepoAuditRun(repo_id=repo.id, audit_kind="security", status="running")
+    db.add(run1)
+    db.flush()
+
+    # Seed a legacy P1 llm_triaged row for outdated_cand to confirm automatic healing on next scan.
+    legacy_row = RepoAuditFinding(
+        repo_id=repo.id,
+        audit_kind="security",
+        fingerprint=outdated_cand.fingerprint,
+        category="dep_outdated",
+        action_type="upgrade",
+        severity="P1",
+        risk_level="high",
+        reachability="needs_review",
+        source="registry",
+        title=outdated_cand.title,
+        summary=outdated_cand.summary,
+        advisory_ids_json=[],
+        evidence_json={"llm_triaged": True, "major_lag": 3},
+        status="open",
+    )
+    db.add(legacy_row)
+    db.flush()
+
+    # Fresh scan (without llm_triaged on candidate) heals legacy_row -> P2, and a brand-new P1
+    # version-only candidate is also clamped to P2 (not included in new_p0_p1!).
+    bad_p1_version_only = AuditCandidate(
+        audit_kind="security",
+        fingerprint=outdated[1].fingerprint,
+        category="dep_outdated",
+        action_type="upgrade",
+        severity="P1",
+        risk_level="low",
+        reachability="needs_review",
+        source="registry",
+        title=outdated[1].title,
+        summary=outdated[1].summary,
+    )
+    outdated_cand_rescan = AuditCandidate(
+        audit_kind="security",
+        fingerprint=outdated_cand.fingerprint,
+        category="dep_outdated",
+        action_type="upgrade",
+        severity="P2",
+        risk_level="low",
+        reachability="needs_review",
+        source="registry",
+        title=outdated_cand.title,
+        summary=outdated_cand.summary,
+    )
+    rec = reconcile_audit_findings(
+        db,
+        repo=repo,
+        audit_kind="security",
+        run=run1,
+        candidates=[outdated_cand_rescan, bad_p1_version_only, cve_cand],
+        commit_sha="1234567",
+    )
+    db.refresh(legacy_row)
+    new_outdated_row = db.query(RepoAuditFinding).filter_by(fingerprint=outdated[1].fingerprint).one()
+    cve_row = db.query(RepoAuditFinding).filter_by(fingerprint=cve_cand.fingerprint).one()
+
+    assert legacy_row.severity == "P2"
+    assert new_outdated_row.severity == "P2"
+    assert cve_row.severity == "P0"
+    assert [r.fingerprint for r in rec["new_p0_p1"]] == [cve_cand.fingerprint]
+    assert rec["open_p0"] == 1
+    assert rec["open_p1"] == 0
+    assert rec["open_p2"] == 2

@@ -14,6 +14,7 @@ disabling interactive SQL transaction control statements that Cloudflare D1 forb
 from __future__ import annotations
 
 import base64
+import itertools
 import json
 import math
 import os
@@ -21,7 +22,9 @@ import re
 import sys
 import threading
 import time
+from collections import deque
 from collections.abc import Iterable, Sequence
+from contextvars import ContextVar, Token
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
@@ -50,6 +53,23 @@ D1_SAFE_MAX_BOUND_PARAMS = 90  # Cloudflare D1 hard cap is 100 bound params per 
 D1_SAFE_MAX_SQL_BYTES = 90_000  # Cloudflare D1 hard cap is 100,000 bytes per statement
 _RETRYABLE_STATUS_CODES = frozenset({502, 503, 504})
 _RETRY_BACKOFF_SECONDS = (0.05, 0.15, 0.35)
+
+# Per-request D1 telemetry accumulator: [rtts, bridge_ms, d1_ms, response_bytes]
+_D1_REQUEST_TIMING: ContextVar[list[float] | None] = ContextVar(
+    "d1_request_timing", default=None
+)
+
+
+def start_d1_request_timing() -> tuple[Token[list[float] | None], list[float]]:
+    """Begin accumulating D1 RTT count, latency, and response bytes for the active request."""
+    stats = [0.0, 0.0, 0.0, 0.0]
+    token = _D1_REQUEST_TIMING.set(stats)
+    return token, stats
+
+
+def reset_d1_request_timing(token: Token[list[float] | None]) -> None:
+    """Restore the previous D1 request telemetry context."""
+    _D1_REQUEST_TIMING.reset(token)
 
 
 class Warning(Exception):  # noqa: A001 — PEP 249 standard name
@@ -567,6 +587,28 @@ class D1Cursor:
         bound_params = _normalize_params(parameters)
         exec_sql, bound_params = _compact_params_for_d1(operation, bound_params)
         is_read = _is_idempotent_read_sql(exec_sql)
+
+        capture = self._connection._capture_batch
+        if capture is not None:
+            if not is_read:
+                raise ProgrammingError(
+                    "execute_read_batch only accepts read-only SELECT/WITH statements."
+                )
+            capture.append((exec_sql, bound_params))
+            self._rows = []
+            self._row_idx = 0
+            self.description = ()
+            self.rowcount = -1
+            return self
+
+        prefetched = self._connection._prefetched_batch
+        if prefetched:
+            cached_sql, cached_params, cached_payload = prefetched[0]
+            if cached_sql == exec_sql and cached_params == bound_params:
+                prefetched.popleft()
+                self._apply_query_result(cached_payload, is_pure_read=is_read)
+                return self
+
         payload = self._connection._post_json(
             self._connection._endpoint,
             {"sql": exec_sql, "params": bound_params},
@@ -708,6 +750,37 @@ class D1Connection:
             transport=transport,
         )
         self._closed = False
+        self._capture_batch: list[tuple[str, list[Any]]] | None = None
+        self._prefetched_batch: deque[tuple[str, list[Any], dict[str, Any]]] | None = None
+
+    def _execute_read_batch_raw(
+        self, statements: Sequence[tuple[str, list[Any]]]
+    ) -> list[dict[str, Any]]:
+        """Execute multiple pure-read SQL statements via ``POST /batch`` in chunked round-trips."""
+        if not statements:
+            return []
+        all_results: list[dict[str, Any]] = []
+        chunk_size = self._batch_chunk_size
+        for start in range(0, len(statements), chunk_size):
+            chunk = statements[start : start + chunk_size]
+            body = {
+                "statements": [{"sql": sql, "params": params} for sql, params in chunk]
+            }
+            payload = self._post_json(
+                self._batch_endpoint,
+                body,
+                idempotent_read=True,
+            )
+            results = payload.get("results")
+            if not isinstance(results, list) or len(results) != len(chunk):
+                raise OperationalError("D1 batch bridge returned malformed results array.")
+            for item in results:
+                if not isinstance(item, dict):
+                    raise OperationalError(
+                        "D1 batch bridge returned non-object statement result."
+                    )
+                all_results.append(item)
+        return all_results
 
     def _headers(self) -> dict[str, str]:
         headers = {
@@ -730,6 +803,7 @@ class D1Connection:
 
         for attempt in range(attempts):
             has_retry = attempt < attempts - 1
+            t0 = time.perf_counter()
             try:
                 response = self._client.post(url, json=body, headers=headers)
             except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
@@ -749,6 +823,18 @@ class D1Connection:
             except httpx.HTTPError as exc:
                 safe_detail = _scrub_secret(str(exc), self._secret)
                 raise OperationalError(f"D1 bridge HTTP error: {safe_detail}") from exc
+
+            stats = _D1_REQUEST_TIMING.get()
+            if stats is not None:
+                stats[0] += 1.0
+                stats[1] += (time.perf_counter() - t0) * 1000.0
+                raw_d1_ms = response.headers.get("X-D1-Duration-Ms")
+                if raw_d1_ms:
+                    try:
+                        stats[2] += float(raw_d1_ms)
+                    except ValueError:
+                        pass
+                stats[3] += float(len(response.content))
 
             if response.status_code in _RETRYABLE_STATUS_CODES and has_retry and idempotent_read:
                 time.sleep(_RETRY_BACKOFF_SECONDS[min(attempt, len(_RETRY_BACKOFF_SECONDS) - 1)])
@@ -1021,3 +1107,102 @@ def register_d1_dialects() -> None:
 
 
 register_d1_dialects()
+
+
+# ---------------------------------------------------------------------------
+# Engine cache scoping & multi-statement D1 read batching
+# ---------------------------------------------------------------------------
+
+_engine_scope_lock = threading.Lock()
+_engine_scope_seq = itertools.count(1)
+
+
+def db_cache_scope_for_engine(engine: Any) -> int:
+    """Return a globally unique integer scope ID attached to a SQLAlchemy Engine.
+
+    Prevents process-local caches from ever colliding across distinct test engines
+    even if Python reuses memory addresses after garbage collection.
+    """
+    info = getattr(engine, "info", None)
+    if isinstance(info, dict):
+        scope = info.get("_bisect_cache_scope")
+        if scope is not None:
+            return int(scope)
+        with _engine_scope_lock:
+            scope = info.get("_bisect_cache_scope")
+            if scope is None:
+                scope = next(_engine_scope_seq)
+                info["_bisect_cache_scope"] = scope
+            return int(scope)
+    return id(engine)
+
+
+def db_cache_scope(session: Any) -> int:
+    """Return the unique cache scope ID for a SQLAlchemy Session or Connection."""
+    bind = session.get_bind() if hasattr(session, "get_bind") else session
+    engine = getattr(bind, "engine", bind)
+    return db_cache_scope_for_engine(engine)
+
+
+def is_d1_session(session: Any) -> bool:
+    """Return True when *session* is bound to a Cloudflare D1 HTTP/HTTPS engine."""
+    bind = session.get_bind() if hasattr(session, "get_bind") else session
+    driver = getattr(getattr(bind, "dialect", None), "driver", "")
+    return driver in ("d1_http", "d1_https")
+
+
+def execute_read_batch(session: Any, statements: Sequence[Any]) -> list[Any]:
+    """Execute multiple independent read-only SQLAlchemy statements in ONE D1 ``/batch`` RTT.
+
+    On Cloudflare D1 (`d1+http://` / `d1+https://`), compiles all statements via SQLAlchemy's
+    native compiler (preserving ORM loaders, ``IN (...)`` postcompile expansion, ``DateTime`` /
+    ``JSON`` / ``Boolean`` bind/result processors, and parameter compaction), dispatches them in
+    one ``POST /batch`` HTTP call, and replays the results through ``session.execute(...)`` so
+    every returned SQLAlchemy ``Result`` behaves identically to calling ``session.execute``
+    individually. On local SQLite and PostgreSQL, falls back cleanly to sequential execution.
+    """
+    if not statements:
+        return []
+    if len(statements) == 1 or not is_d1_session(session):
+        return [session.execute(stmt) for stmt in statements]
+
+    # Flush any pending ORM mutations before capturing read-only SQL so capture mode never
+    # intercepts an autoflush INSERT/UPDATE.
+    if getattr(session, "autoflush", False) and (
+        getattr(session, "new", None)
+        or getattr(session, "dirty", None)
+        or getattr(session, "deleted", None)
+    ):
+        session.flush()
+
+    raw_conn = session.connection().connection.dbapi_connection
+    if not isinstance(raw_conn, D1Connection):
+        return [session.execute(stmt) for stmt in statements]
+
+    # Avoid re-entrant batching if already inside a capture/replay scope.
+    if raw_conn._capture_batch is not None or raw_conn._prefetched_batch is not None:
+        return [session.execute(stmt) for stmt in statements]
+
+    captured: list[tuple[str, list[Any]]] = []
+    raw_conn._capture_batch = captured
+    try:
+        with session.no_autoflush:
+            for stmt in statements:
+                res = session.execute(stmt)
+                res.close()
+    finally:
+        raw_conn._capture_batch = None
+
+    if not captured:
+        return [session.execute(stmt) for stmt in statements]
+
+    raw_results = raw_conn._execute_read_batch_raw(captured)
+    prefetched: deque[tuple[str, list[Any], dict[str, Any]]] = deque(
+        (sql, params, payload)
+        for (sql, params), payload in zip(captured, raw_results, strict=True)
+    )
+    raw_conn._prefetched_batch = prefetched
+    try:
+        return [session.execute(stmt) for stmt in statements]
+    finally:
+        raw_conn._prefetched_batch = None

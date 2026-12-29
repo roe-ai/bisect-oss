@@ -3,6 +3,9 @@
 import {
   AlertCircle,
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
   Check,
   ChevronDown,
   ChevronLeft,
@@ -75,6 +78,70 @@ export const tableHeaderRowCompactCls =
   "border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[11px] font-semibold uppercase tracking-[0.02em] text-[var(--ink-muted)]";
 
 export const tableRowHoverCls = "transition-colors hover:bg-[var(--bg-canvas)]/70";
+
+export type SortDirection = "asc" | "desc";
+
+export function ariaSortValue(
+  active: boolean,
+  direction: SortDirection
+): "ascending" | "descending" | "none" {
+  if (!active) return "none";
+  return direction === "asc" ? "ascending" : "descending";
+}
+
+export interface SortHeaderButtonProps {
+  label: ReactNode;
+  active: boolean;
+  direction: SortDirection;
+  onClick: () => void;
+  title?: string;
+  className?: string;
+}
+
+export function SortHeaderButton({
+  label,
+  active,
+  direction,
+  onClick,
+  title,
+  className = "",
+}: SortHeaderButtonProps) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      title={title}
+      className={[
+        "group inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-sm uppercase tracking-[0.02em] transition-colors hover:text-[var(--ink-primary)]",
+        "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]",
+        active ? "text-[var(--ink-primary)]" : "",
+        className,
+      ]
+        .filter(Boolean)
+        .join(" ")}
+    >
+      <span>{label}</span>
+      {active ? (
+        direction === "asc" ? (
+          <ArrowUp
+            aria-hidden="true"
+            className="h-3 w-3 shrink-0 text-[var(--accent)]"
+          />
+        ) : (
+          <ArrowDown
+            aria-hidden="true"
+            className="h-3 w-3 shrink-0 text-[var(--accent)]"
+          />
+        )
+      ) : (
+        <ArrowUpDown
+          aria-hidden="true"
+          className="h-3 w-3 shrink-0 opacity-45 transition-opacity group-hover:opacity-85"
+        />
+      )}
+    </button>
+  );
+}
 
 export interface SelectOption<T extends string = string> {
   value: T;

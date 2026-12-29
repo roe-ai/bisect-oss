@@ -9,8 +9,10 @@ import {
   Copy,
   ExternalLink,
   GitPullRequest,
+  Lock,
   Package,
   Play,
+  Radar,
   RefreshCw,
   RotateCcw,
   ShieldCheck,
@@ -26,9 +28,11 @@ import {
   ActionBadge,
   ConfidencePill,
   ReachabilityBadge,
+  RestrictedBadge,
   RiskBadge,
   SeverityBadge,
   StatusBadge,
+  VerificationBadge,
 } from "@/components/severity-badge";
 import {
   buttonPrimaryCls,
@@ -37,11 +41,13 @@ import {
   buttonSecondarySmCls,
   EmptyState,
   inputLgCls,
+  kpiStripCellCls,
   Pagination,
   ReadOnlyPill,
   SearchInput,
   SegmentedControl,
   Select,
+  Switch,
   TableSectionHeader,
   tableHeaderRowCls,
   tableRowHoverCls,
@@ -51,21 +57,31 @@ import {
   formatLocalDateTime,
   formatLocalDateTimeFull,
   formatRelativeTime,
+  parseTimestamp,
 } from "@/lib/time";
 import type {
+  AttackSurfaceOverviewResponse,
   AuditAutofixJobItem,
   AuditBundleItem,
   AuditCadence,
   AuditFindingItem,
   AuditKind,
   AuditRepoPosture,
+  AuditRunItem,
   AutofixMode,
+  DeepAuditMode,
 } from "@/lib/types";
 
 export const AUDIT_CADENCE_OPTIONS: Array<{ value: AuditCadence; label: string }> = [
   { value: "off", label: "Off" },
   { value: "daily", label: "Daily" },
   { value: "weekly", label: "Weekly" },
+];
+
+export const DEEP_AUDIT_MODE_OPTIONS: Array<{ value: DeepAuditMode; label: string }> = [
+  { value: "off", label: "Off" },
+  { value: "surface_delta", label: "Surface delta" },
+  { value: "weekly_full", label: "Weekly full" },
 ];
 
 export const AUTOFIX_MODE_OPTIONS: Array<{ value: AutofixMode; label: string }> = [
@@ -164,6 +180,245 @@ function CopySnippetBlock({
         {content}
       </pre>
     </div>
+  );
+}
+
+export interface ParsedAuditRunProgress {
+  scanMode: string;
+  isDeep: boolean;
+  stage: string | null;
+  detail: string;
+  completedSteps: number | null;
+  totalSteps: number | null;
+  playbooksCompleted: number | null;
+  playbooksTotal: number | null;
+  findingsSoFar: number | null;
+  filesScanned: number | null;
+  pct: number | null;
+}
+
+export function extractAuditRunProgress(
+  run: AuditRunItem,
+  kind: AuditKind = "security"
+): ParsedAuditRunProgress {
+  const m = (run.metrics || {}) as Record<string, unknown>;
+  const reqMode = typeof m.requested_scan_mode === "string" ? m.requested_scan_mode : "auto";
+  const isDeep = kind === "security" && reqMode === "deep";
+  const prog =
+    m.progress && typeof m.progress === "object"
+      ? (m.progress as Record<string, unknown>)
+      : null;
+  const stage = typeof prog?.stage === "string" ? prog.stage : null;
+  const completedSteps =
+    typeof prog?.completed_steps === "number" ? prog.completed_steps : null;
+  const totalSteps =
+    typeof prog?.total_steps === "number" && prog.total_steps > 0 ? prog.total_steps : null;
+  const playbooksCompleted =
+    typeof prog?.playbooks_completed === "number" ? prog.playbooks_completed : null;
+  const playbooksTotal =
+    typeof prog?.playbooks_total === "number" && prog.playbooks_total > 0
+      ? prog.playbooks_total
+      : null;
+  const findingsSoFar =
+    typeof prog?.findings_so_far === "number" ? prog.findings_so_far : null;
+  const filesScanned = typeof prog?.files_scanned === "number" ? prog.files_scanned : null;
+
+  let detail = typeof prog?.detail === "string" ? prog.detail.trim() : "";
+  if (!detail) {
+    if (run.status === "queued") {
+      detail = isDeep
+        ? "Queued for worker — waiting to start deep attack-surface scan…"
+        : "Queued for worker pickup…";
+    } else if (isDeep) {
+      detail = "Mapping attack surface & running white-box OWASP ASVS 5.0 playbooks…";
+    } else if (kind === "security") {
+      detail = "Running dependency, SAST, secret & IaC scanners…";
+    } else {
+      detail = "Scanning test suites & GitHub Actions workflows…";
+    }
+  }
+
+  let pct: number | null = null;
+  if (completedSteps !== null && totalSteps !== null) {
+    pct = Math.max(6, Math.min(95, Math.round((completedSteps / totalSteps) * 100)));
+  }
+
+  return {
+    scanMode: reqMode,
+    isDeep,
+    stage,
+    detail,
+    completedSteps,
+    totalSteps,
+    playbooksCompleted,
+    playbooksTotal,
+    findingsSoFar,
+    filesScanned,
+    pct,
+  };
+}
+
+export function ActiveAuditRunsBanner({
+  kind,
+  runs,
+  refreshing = false,
+  onRefresh,
+  onSelectRepo,
+}: {
+  kind: AuditKind;
+  runs: AuditRunItem[];
+  refreshing?: boolean;
+  onRefresh?: () => Promise<void>;
+  onSelectRepo?: (repoFullName: string) => void;
+}) {
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    if (runs.length === 0) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 1_000);
+    return () => window.clearInterval(id);
+  }, [runs.length]);
+
+  if (runs.length === 0) return null;
+
+  const runningCount = runs.filter((r) => r.status === "running").length;
+  const queuedCount = runs.filter((r) => r.status === "queued").length;
+  const titleLabel =
+    kind === "security"
+      ? `${runs.length} security ${runs.length === 1 ? "scan" : "scans"} in progress`
+      : `${runs.length} CI/Test ${runs.length === 1 ? "scan" : "scans"} in progress`;
+
+  return (
+    <section
+      aria-label="Active scans"
+      className="border-b border-[var(--accent)]/25 bg-[var(--accent-soft)]/35 px-6 py-3"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2 text-[12.5px]">
+          <span className="relative flex h-2 w-2">
+            <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[var(--accent)] opacity-60" />
+            <span className="relative inline-flex h-2 w-2 rounded-full bg-[var(--accent)]" />
+          </span>
+          <span className="font-semibold text-[var(--ink-primary)]">{titleLabel}</span>
+          <span className="tabular text-[11.5px] text-[var(--ink-secondary)]">
+            {runningCount > 0 ? `${runningCount} running` : ""}
+            {runningCount > 0 && queuedCount > 0 ? " · " : ""}
+            {queuedCount > 0 ? `${queuedCount} queued` : ""}
+          </span>
+          <span className="text-[11.5px] text-[var(--ink-muted)]">· Auto-refreshing every 5s</span>
+        </div>
+        {onRefresh && (
+          <button
+            type="button"
+            disabled={refreshing}
+            onClick={() => void onRefresh()}
+            className={buttonSecondarySmCls}
+          >
+            <RefreshCw className={`h-3 w-3 ${refreshing ? "animate-spin" : ""}`} />
+            Refresh
+          </button>
+        )}
+      </div>
+
+      <div className="mt-2.5 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+        {runs.map((run) => {
+          const prog = extractAuditRunProgress(run, kind);
+          const anchorTs = parseTimestamp(run.started_at || run.created_at);
+          const elapsedSec = anchorTs ? Math.max(0, Math.floor((nowMs - anchorTs.getTime()) / 1000)) : null;
+
+          return (
+            <div
+              key={run.id}
+              className="flex flex-col justify-between gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3.5 py-2.5 shadow-[var(--shadow-control)]"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {onSelectRepo && run.repository ? (
+                      <button
+                        type="button"
+                        onClick={() => onSelectRepo(run.repository)}
+                        className="cursor-pointer truncate font-mono text-[12.5px] font-semibold text-[var(--ink-primary)] hover:text-[var(--accent-ink)] hover:underline"
+                      >
+                        {shortRepo(run.repository)}
+                      </button>
+                    ) : (
+                      <span className="truncate font-mono text-[12.5px] font-semibold text-[var(--ink-primary)]">
+                        {shortRepo(run.repository || `repo-${run.repo_id}`)}
+                      </span>
+                    )}
+                    {prog.isDeep && (
+                      <span className="inline-flex items-center gap-1 rounded border border-[var(--accent)]/30 bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-[0.03em] text-[var(--accent-ink)]">
+                        <Radar className="h-2.5 w-2.5" />
+                        Attack surface
+                      </span>
+                    )}
+                    {run.commit_sha && run.repository && (
+                      <a
+                        href={githubCommitUrl(run.repository, run.commit_sha)}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="font-mono text-[10.5px] text-[var(--ink-muted)] hover:text-[var(--accent-ink)] hover:underline"
+                      >
+                        {run.commit_sha.slice(0, 7)}
+                      </a>
+                    )}
+                  </div>
+                  <div className="mt-1 truncate text-[11.5px] text-[var(--ink-secondary)]" title={prog.detail}>
+                    {prog.detail}
+                  </div>
+                </div>
+                <div className="flex shrink-0 flex-col items-end gap-1">
+                  <StatusBadge status={run.status} />
+                  {elapsedSec !== null && (
+                    <span className="tabular inline-flex items-center gap-1 text-[10.5px] text-[var(--ink-muted)]">
+                      <Clock className="h-2.5 w-2.5" />
+                      {formatDurationSeconds(elapsedSec)}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-subtle)]">
+                  {prog.pct !== null ? (
+                    <div
+                      className="h-full rounded-full bg-[var(--accent)] transition-all duration-500"
+                      style={{ width: `${prog.pct}%` }}
+                    />
+                  ) : (
+                    <div
+                      className={`h-full rounded-full bg-[var(--accent)]/75 ${
+                        run.status === "running" ? "w-2/5 animate-pulse" : "w-1/6 animate-pulse"
+                      }`}
+                    />
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[10.5px] text-[var(--ink-muted)]">
+                  <span className="tabular">
+                    Run #{run.id}
+                    {prog.playbooksTotal !== null && prog.playbooksCompleted !== null
+                      ? ` · Playbooks ${prog.playbooksCompleted}/${prog.playbooksTotal}`
+                      : prog.completedSteps !== null && prog.totalSteps !== null
+                        ? ` · Step ${prog.completedSteps}/${prog.totalSteps}`
+                        : ""}
+                    {prog.filesScanned !== null && prog.filesScanned > 0
+                      ? ` · ${prog.filesScanned.toLocaleString()} files`
+                      : ""}
+                  </span>
+                  {prog.findingsSoFar !== null && prog.findingsSoFar > 0 && (
+                    <span className="tabular font-medium text-[var(--p1)]">
+                      {prog.findingsSoFar} verified so far
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </section>
   );
 }
 
@@ -406,6 +661,19 @@ export function AuditFindingDrawer({
   const breakingNotes =
     typeof remediation.breaking_change_notes === "string" ? remediation.breaking_change_notes : "";
   const patchSketch = typeof remediation.patch_sketch === "string" ? remediation.patch_sketch : "";
+  const regressionTestCode =
+    typeof remediation.regression_test_code === "string" ? remediation.regression_test_code : "";
+  const regressionTestPath =
+    typeof remediation.regression_test_path === "string" ? remediation.regression_test_path : "";
+  const callChain = Array.isArray(evidence.call_chain) ? (evidence.call_chain as string[]) : [];
+  const entryPoint = typeof evidence.entry_point === "string" ? evidence.entry_point : "";
+  const prereqPrivilege =
+    typeof evidence.prerequisite_privilege === "string" ? evidence.prerequisite_privilege : "";
+  const sandboxVerify =
+    evidence.sandbox_verify && typeof evidence.sandbox_verify === "object"
+      ? (evidence.sandbox_verify as Record<string, unknown>)
+      : null;
+  const isRedacted = Boolean(finding.redacted);
   const revertSafetyNote =
     typeof evidence.revert_safety_note === "string" ? evidence.revert_safety_note : "";
   const dependabotUrl = safeGithubUrl(
@@ -466,6 +734,13 @@ export function AuditFindingDrawer({
               ) : (
                 <RiskBadge risk={finding.risk_level} />
               )}
+              <VerificationBadge status={finding.verification_status} />
+              {finding.sensitivity === "restricted" && <RestrictedBadge />}
+              {finding.asvs_id && (
+                <span className="rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-[var(--ink-secondary)]">
+                  ASVS {finding.asvs_id}
+                </span>
+              )}
               <StatusBadge status={finding.status} />
             </div>
             <h2 className="text-[15px] font-semibold leading-snug text-[var(--ink-primary)]">
@@ -495,6 +770,18 @@ export function AuditFindingDrawer({
         </div>
 
         <div className="flex-1 space-y-6 overflow-y-auto p-6 text-[13px]">
+          {isRedacted ? (
+            <div className="flex items-start gap-3 rounded-lg border border-[#fecdca] bg-[var(--p0-soft)] p-4 text-[12.5px] text-[var(--p0)]">
+              <Lock className="mt-0.5 h-4 w-4 shrink-0" />
+              <div>
+                <div className="font-semibold">Restricted security finding (Admin access required)</div>
+                <p className="mt-1 leading-relaxed text-[var(--ink-secondary)]">
+                  {finding.summary}
+                </p>
+              </div>
+            </div>
+          ) : (
+            <>
           {/* Section 1: Unified "How to fix this" panel */}
           <section className="space-y-3">
             <div className="flex items-center justify-between gap-2">
@@ -763,6 +1050,54 @@ export function AuditFindingDrawer({
               </div>
             )}
 
+            {/* AppSec Trust-Boundary Trace & Sandbox Oracle */}
+            {(entryPoint || prereqPrivilege || callChain.length > 0 || sandboxVerify) && (
+              <div className="space-y-2.5 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3.5 text-[12px]">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-medium text-[var(--ink-primary)]">
+                    Trust-boundary trace
+                  </span>
+                  {prereqPrivilege && (
+                    <span className="rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)]">
+                      Privilege: {prereqPrivilege}
+                    </span>
+                  )}
+                </div>
+                {entryPoint && (
+                  <div>
+                    <span className="text-[var(--ink-muted)]">Entry point: </span>
+                    <code className="font-mono text-[11.5px] text-[var(--ink-primary)]">
+                      {entryPoint}
+                    </code>
+                  </div>
+                )}
+                {callChain.length > 0 && (
+                  <ol className="space-y-1 pl-4 text-[11.5px] text-[var(--ink-secondary)] list-decimal">
+                    {callChain.map((hop, idx) => (
+                      <li key={`${hop}-${idx}`} className="font-mono text-[11px] text-[var(--ink-primary)]">
+                        {hop}
+                      </li>
+                    ))}
+                  </ol>
+                )}
+                {sandboxVerify && (
+                  <div className="rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-2 text-[11.5px]">
+                    <span className="font-medium text-[var(--ink-primary)]">
+                      Sandbox oracle:{" "}
+                    </span>
+                    <span className="font-mono text-[var(--ink-secondary)]">
+                      {String(sandboxVerify.outcome || "unknown")}
+                    </span>
+                    {sandboxVerify.command ? (
+                      <span className="ml-2 font-mono text-[11px] text-[var(--ink-muted)]">
+                        ({String(sandboxVerify.command)})
+                      </span>
+                    ) : null}
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Reachability call sites */}
             {callSites.length > 0 && (
               <div>
@@ -876,8 +1211,8 @@ export function AuditFindingDrawer({
             )}
           </section>
 
-          {/* Section 3: Breaking changes & suggested patch */}
-          {(breakingNotes || patchSketch) && (
+          {/* Section 3: Breaking changes, suggested patch & defensive regression test */}
+          {(breakingNotes || patchSketch || regressionTestCode) && (
             <section className="space-y-3 border-t border-[var(--border-hairline)] pt-5">
               <h3 className="text-[13px] font-semibold text-[var(--ink-primary)]">
                 Implementation notes
@@ -893,6 +1228,16 @@ export function AuditFindingDrawer({
               )}
               {patchSketch && (
                 <CopySnippetBlock label="Suggested patch sketch" content={patchSketch} />
+              )}
+              {regressionTestCode && (
+                <CopySnippetBlock
+                  label={
+                    regressionTestPath
+                      ? `Defensive regression test (${regressionTestPath})`
+                      : "Defensive regression test"
+                  }
+                  content={regressionTestCode}
+                />
               )}
             </section>
           )}
@@ -914,8 +1259,11 @@ export function AuditFindingDrawer({
               className={`w-full ${inputLgCls}`}
             />
           </section>
+            </>
+          )}
         </div>
 
+        {!isRedacted && (
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-6 py-3.5">
           <div className="flex flex-wrap items-center gap-2">
             {isActive ? (
@@ -970,6 +1318,7 @@ export function AuditFindingDrawer({
             </button>
           )}
         </div>
+        )}
       </aside>
     </div>
   );
@@ -985,7 +1334,10 @@ const AuditRepoRow = memo(function AuditRepoRow({
   isSaving,
   isScanning,
   onScan,
+  onDeepScan,
   onCadenceChange,
+  onDeepAuditModeChange,
+  onSandboxVerifyChange,
   onAutofixModeChange,
   onSelectRepoFindings,
 }: {
@@ -996,7 +1348,10 @@ const AuditRepoRow = memo(function AuditRepoRow({
   isSaving: boolean;
   isScanning: boolean;
   onScan: (repoId: number, fullName: string) => Promise<void>;
+  onDeepScan?: (repoId: number, fullName: string) => Promise<void>;
   onCadenceChange: (repoId: number, cadence: AuditCadence) => Promise<void>;
+  onDeepAuditModeChange?: (repoId: number, mode: DeepAuditMode) => Promise<void>;
+  onSandboxVerifyChange?: (repoId: number, enabled: boolean) => Promise<void>;
   onAutofixModeChange: (repoId: number, mode: AutofixMode) => Promise<void>;
   onSelectRepoFindings?: (repoFullName: string) => void;
 }) {
@@ -1022,6 +1377,32 @@ const AuditRepoRow = memo(function AuditRepoRow({
           onChange={(e) => void onCadenceChange(r.id, e.target.value as AuditCadence)}
         />
       </td>
+      {kind === "security" && onDeepAuditModeChange && (
+        <td className="whitespace-nowrap px-3 py-2.5">
+          <div className="flex items-center gap-2">
+            <Select
+              size="sm"
+              aria-label={`Attack Surface scan mode for ${r.full_name}`}
+              value={r.deep_audit_mode || "off"}
+              options={DEEP_AUDIT_MODE_OPTIONS}
+              muted={(r.deep_audit_mode || "off") === "off"}
+              disabled={controlsDisabled}
+              wrapperClassName="w-[122px]"
+              onChange={(e) =>
+                void onDeepAuditModeChange(r.id, e.target.value as DeepAuditMode)
+              }
+            />
+            {onSandboxVerifyChange && (
+              <Switch
+                checked={Boolean(r.sandbox_verify)}
+                disabled={controlsDisabled || (r.deep_audit_mode || "off") === "off"}
+                ariaLabel={`Sandbox behavioral verification for ${r.full_name}`}
+                onChange={(checked) => void onSandboxVerifyChange(r.id, checked)}
+              />
+            )}
+          </div>
+        </td>
+      )}
       <td className="whitespace-nowrap px-3 py-2.5">
         <Select
           size="sm"
@@ -1123,6 +1504,14 @@ const AuditRepoRow = memo(function AuditRepoRow({
                 </a>
               )}
             </div>
+            {activeRun && (
+              <div
+                className="mt-1 truncate text-[11px] text-[var(--accent-ink)]"
+                title={extractAuditRunProgress(run, kind).detail}
+              >
+                {extractAuditRunProgress(run, kind).detail}
+              </div>
+            )}
             {run.status === "failed" && run.error_message && (
               <div
                 className="mt-1 truncate text-[11px] text-[var(--p0)]"
@@ -1138,19 +1527,33 @@ const AuditRepoRow = memo(function AuditRepoRow({
       </td>
       <td className="whitespace-nowrap py-2.5 pl-3 pr-6 text-right">
         {canEdit ? (
-          <button
-            type="button"
-            disabled={activeRun || isScanning}
-            onClick={() => void onScan(r.id, r.full_name)}
-            className={buttonSecondarySmCls}
-          >
-            {activeRun || isScanning ? (
-              <RefreshCw className="h-3 w-3 animate-spin" />
-            ) : (
-              <Play className="h-3 w-3" />
+          <div className="inline-flex items-center justify-end gap-1.5">
+            <button
+              type="button"
+              disabled={activeRun || isScanning}
+              onClick={() => void onScan(r.id, r.full_name)}
+              className={buttonSecondarySmCls}
+            >
+              {activeRun || isScanning ? (
+                <RefreshCw className="h-3 w-3 animate-spin" />
+              ) : (
+                <Play className="h-3 w-3" />
+              )}
+              {activeRun ? (run.status === "running" ? "Running…" : "Queued…") : "Scan now"}
+            </button>
+            {kind === "security" && onDeepScan && (
+              <button
+                type="button"
+                disabled={activeRun || isScanning}
+                onClick={() => void onDeepScan(r.id, r.full_name)}
+                title="Run white-box OWASP ASVS 5.0 self-pentest audit across all playbooks"
+                className={buttonPrimarySmCls}
+              >
+                <Radar className="h-3 w-3" />
+                Deep audit
+              </button>
             )}
-            {activeRun ? (run.status === "running" ? "Running…" : "Queued…") : "Scan now"}
-          </button>
+          </div>
         ) : (
           <span className="text-[11.5px] text-[var(--ink-muted)]">Admins only</span>
         )}
@@ -1167,7 +1570,10 @@ export function AuditReposTab({
   scanningRepoId,
   savingRepoIds,
   onScan,
+  onDeepScan,
   onCadenceChange,
+  onDeepAuditModeChange,
+  onSandboxVerifyChange,
   onAutofixModeChange,
   onSelectRepoFindings,
 }: {
@@ -1178,7 +1584,10 @@ export function AuditReposTab({
   scanningRepoId: number | null;
   savingRepoIds?: ReadonlySet<number>;
   onScan: (repoId: number, fullName: string) => Promise<void>;
+  onDeepScan?: (repoId: number, fullName: string) => Promise<void>;
   onCadenceChange: (repoId: number, cadence: AuditCadence) => Promise<void>;
+  onDeepAuditModeChange?: (repoId: number, mode: DeepAuditMode) => Promise<void>;
+  onSandboxVerifyChange?: (repoId: number, enabled: boolean) => Promise<void>;
   onAutofixModeChange: (repoId: number, mode: AutofixMode) => Promise<void>;
   onSelectRepoFindings?: (repoFullName: string) => void;
 }) {
@@ -1252,6 +1661,9 @@ export function AuditReposTab({
               <tr className={tableHeaderRowCls}>
                 <th className="py-2.5 pl-6 pr-3">Repository</th>
                 <th className="px-3 py-2.5">Scan schedule</th>
+                {kind === "security" && onDeepAuditModeChange && (
+                  <th className="px-3 py-2.5">Attack Surface / Sandbox</th>
+                )}
                 <th className="px-3 py-2.5">Auto-PR mode</th>
                 <th className="px-3 py-2.5 text-right">Open</th>
                 {kind === "security" ? (
@@ -1280,14 +1692,17 @@ export function AuditReposTab({
                   isSaving={Boolean(savingRepoIds?.has(r.id))}
                   isScanning={scanningRepoId === r.id}
                   onScan={onScan}
+                  onDeepScan={onDeepScan}
                   onCadenceChange={onCadenceChange}
+                  onDeepAuditModeChange={onDeepAuditModeChange}
+                  onSandboxVerifyChange={onSandboxVerifyChange}
                   onAutofixModeChange={onAutofixModeChange}
                   onSelectRepoFindings={onSelectRepoFindings}
                 />
               ))}
               {filtered.length === 0 && (
                 <tr>
-                  <td colSpan={8} className="p-0">
+                  <td colSpan={kind === "security" && onDeepAuditModeChange ? 9 : 8} className="p-0">
                     <EmptyState
                       title={
                         repos.length === 0
@@ -1344,6 +1759,8 @@ export function AutofixJobsTab({
   loading?: boolean;
 }) {
   const [statusFilter, setStatusFilter] = useState<AutofixStatusFilter>("all");
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(15);
 
   const counts = useMemo(() => {
     let ready = 0;
@@ -1370,6 +1787,17 @@ export function AutofixJobsTab({
       return true;
     });
   }, [jobs, statusFilter]);
+
+  useEffect(() => {
+    setPage(1);
+  }, [statusFilter, pageSize]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredJobs.length / pageSize));
+  const safePage = Math.min(page, totalPages);
+  const pagedJobs = useMemo(
+    () => filteredJobs.slice((safePage - 1) * pageSize, safePage * pageSize),
+    [filteredJobs, safePage, pageSize]
+  );
 
   return (
     <div className="bg-[var(--bg-surface)]">
@@ -1432,14 +1860,18 @@ export function AutofixJobsTab({
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border-hairline)]">
-              {filteredJobs.map((job) => {
-                const safePrUrl = safeGithubUrl(job.pr_url);
+              {pagedJobs.map((job) => {
+                const isRedacted = Boolean(job.redacted);
+                const safePrUrl = isRedacted ? null : safeGithubUrl(job.pr_url);
                 const canRetry =
-                  (job.status === "needs_human" || job.status === "failed") && job.iteration < 6;
+                  !isRedacted &&
+                  (job.status === "needs_human" || job.status === "failed") &&
+                  job.iteration < 6;
                 const canCancel =
-                  job.status === "queued" ||
-                  job.status === "awaiting_gates" ||
-                  job.status === "needs_human";
+                  !isRedacted &&
+                  (job.status === "queued" ||
+                    job.status === "awaiting_gates" ||
+                    job.status === "needs_human");
                 const ciPassedCount = job.ci_checks.filter(
                   (c) =>
                     c.status === "completed" &&
@@ -1660,8 +2092,598 @@ export function AutofixJobsTab({
               )}
             </tbody>
           </table>
+          {filteredJobs.length > pageSize && (
+            <Pagination
+              page={safePage}
+              pageSize={pageSize}
+              total={filteredJobs.length}
+              pageSizeOptions={[15, 25, 50]}
+              itemLabel="Auto-PRs"
+              onPageChange={setPage}
+              onPageSizeChange={(next) => {
+                setPageSize(next);
+                setPage(1);
+              }}
+            />
+          )}
         </div>
       )}
     </div>
+  );
+}
+
+const PLAYBOOK_LABELS: Record<string, string> = {
+  authz_idor: "AuthZ & Tenant Isolation",
+  auth_sso: "AuthN, SSO & Sessions",
+  ssrf_proxy: "SSRF & Reverse Proxies",
+  query_sandbox: "Query Engines & Sandboxes",
+  data_exposure: "Secret & Credential Exposure",
+  iac_misconfig: "IaC, Cloud & Auth Config",
+};
+
+export function AttackSurfaceTab({
+  data,
+  loading = false,
+  canEdit,
+  scanningRepoId,
+  activeRunsByRepoId,
+  onDeepScan,
+  onRefresh,
+  onSelectRepoFindings,
+  onViewAllSurfaceFindings,
+}: {
+  data: AttackSurfaceOverviewResponse | null;
+  loading?: boolean;
+  canEdit: boolean;
+  scanningRepoId: number | null;
+  activeRunsByRepoId?: ReadonlyMap<number, AuditRunItem>;
+  onDeepScan: (repoId: number, fullName: string) => Promise<void>;
+  onRefresh: () => Promise<void>;
+  onSelectRepoFindings?: (repoFullName: string) => void;
+  onViewAllSurfaceFindings?: () => void;
+}) {
+  const [query, setQuery] = useState("");
+  const [expandedRepoId, setExpandedRepoId] = useState<number | null>(null);
+  const deferredQuery = useDeferredValue(query);
+
+  const repos = data?.repositories || [];
+  const filtered = useMemo(() => {
+    const q = deferredQuery.trim().toLowerCase();
+    if (!q) return repos;
+    return repos.filter((r) => r.repository.toLowerCase().includes(q));
+  }, [repos, deferredQuery]);
+
+  const totals = data?.totals;
+  const totalSurfaceFindings = Number(totals?.appsec_open || 0);
+
+  return (
+    <div className="bg-[var(--bg-surface)]">
+      <TableSectionHeader
+        title="Attack Surface"
+        count={query.trim() ? `${filtered.length} of ${repos.length}` : repos.length}
+        description="Deterministic route, auth, tenant-sink, SSRF, secret, and IaC cartography powering white-box attack-surface audits. Click any repo's findings badge to inspect its Attack Surface findings."
+        actions={
+          <>
+            {onViewAllSurfaceFindings && totalSurfaceFindings > 0 && (
+              <button
+                type="button"
+                onClick={onViewAllSurfaceFindings}
+                className={buttonSecondaryCls}
+              >
+                View {totalSurfaceFindings} {totalSurfaceFindings === 1 ? "finding" : "findings"}
+                <ArrowRight className="h-3.5 w-3.5" />
+              </button>
+            )}
+            {repos.length > 6 && (
+              <SearchInput
+                size="md"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="Filter repositories…"
+                wrapperClassName="w-52"
+              />
+            )}
+            <button
+              type="button"
+              disabled={loading}
+              onClick={() => void onRefresh()}
+              className={buttonSecondaryCls}
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+              Refresh
+            </button>
+          </>
+        }
+      />
+
+      {totals && (
+        <div className="grid grid-cols-2 divide-x divide-y divide-[var(--border-hairline)] border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)]/40 sm:grid-cols-6 sm:divide-y-0">
+          {onViewAllSurfaceFindings ? (
+            <button
+              type="button"
+              onClick={onViewAllSurfaceFindings}
+              className={`group ${kpiStripCellCls} cursor-pointer text-left transition-colors hover:bg-[var(--bg-hover)]`}
+              title="Open Findings tab filtered to Attack surface findings"
+            >
+              <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-[var(--ink-muted)]">
+                <span>Attack surface findings</span>
+                <span className="text-[10.5px] text-[var(--accent-ink)] opacity-80 group-hover:opacity-100">
+                  View →
+                </span>
+              </div>
+              <div
+                className={`tabular mt-0.5 text-[20px] font-semibold tracking-[-0.02em] ${
+                  totalSurfaceFindings > 0 ? "text-[var(--p0)]" : "text-[var(--ink-primary)]"
+                }`}
+              >
+                {totalSurfaceFindings.toLocaleString()}
+              </div>
+            </button>
+          ) : (
+            <div className={kpiStripCellCls}>
+              <div className="text-[11px] font-medium text-[var(--ink-muted)]">Attack surface findings</div>
+              <div
+                className={`tabular mt-0.5 text-[20px] font-semibold tracking-[-0.02em] ${
+                  totalSurfaceFindings > 0 ? "text-[var(--p0)]" : "text-[var(--ink-primary)]"
+                }`}
+              >
+                {totalSurfaceFindings.toLocaleString()}
+              </div>
+            </div>
+          )}
+          {[
+            { label: "Routes mapped", value: totals.routes },
+            {
+              label: "Unauth / public routes",
+              value: totals.unauthenticated_routes,
+              warn: totals.unauthenticated_routes > 0,
+            },
+            { label: "Tenant & query sinks", value: totals.tenant_sinks },
+            { label: "SSRF / proxy sinks", value: totals.ssrf_sinks },
+            {
+              label: "Auth, IaC & exposure",
+              value: totals.auth_flows + totals.iac_risks + totals.data_exposure_sinks,
+            },
+          ].map((stat) => (
+            <div key={stat.label} className={kpiStripCellCls}>
+              <div className="text-[11px] font-medium text-[var(--ink-muted)]">{stat.label}</div>
+              <div
+                className={`tabular mt-0.5 text-[20px] font-semibold tracking-[-0.02em] ${
+                  stat.warn ? "text-[var(--p1)]" : "text-[var(--ink-primary)]"
+                }`}
+              >
+                {stat.value.toLocaleString()}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {loading && !data ? (
+        <DashboardSkeleton variant="table" label="Loading attack surface inventory" />
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full border-collapse text-left text-[13px]">
+            <thead>
+              <tr className={tableHeaderRowCls}>
+                <th className="py-2.5 pl-6 pr-3">Repository</th>
+                <th className="px-3 py-2.5">Findings</th>
+                <th className="px-3 py-2.5">Scanners</th>
+                <th className="px-3 py-2.5 text-right">Routes</th>
+                <th className="px-3 py-2.5 text-right">Unauth</th>
+                <th className="px-3 py-2.5 text-right">SSRF / Proxy</th>
+                <th className="px-3 py-2.5 text-right">Tenant / Query</th>
+                <th className="px-3 py-2.5 text-right">Auth / IaC</th>
+                <th className="px-3 py-2.5">Deep Scan</th>
+                <th className="py-2.5 pl-3 pr-6 text-right">Action</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[var(--border-hairline)]">
+              {filtered.map((repo) => {
+                const counts = repo.counts || {};
+                const unauth = Number(counts.unauthenticated_routes || 0);
+                const ssrf = Number(counts.ssrf_sinks || 0);
+                const tenant = Number(counts.tenant_sinks || 0);
+                const authIac =
+                  Number(counts.auth_flows || 0) +
+                  Number(counts.iac_risks || 0) +
+                  Number(counts.data_exposure_sinks || 0);
+                const isExpanded = expandedRepoId === repo.repo_id;
+                const isScanning = scanningRepoId === repo.repo_id;
+                const activeRun = activeRunsByRepoId?.get(repo.repo_id) || null;
+                const canExpand =
+                  Boolean(data?.admin_view) &&
+                  (Object.keys(repo.samples_by_playbook || {}).length > 0 ||
+                    Boolean(repo.repo_security_spec));
+
+                return (
+                  <FragmentRow
+                    key={repo.repo_id}
+                    repo={repo}
+                    counts={counts}
+                    unauth={unauth}
+                    ssrf={ssrf}
+                    tenant={tenant}
+                    authIac={authIac}
+                    isExpanded={isExpanded}
+                    isScanning={isScanning}
+                    activeRun={activeRun}
+                    canEdit={canEdit}
+                    canExpand={canExpand}
+                    onToggleExpand={() =>
+                      setExpandedRepoId((prev) => (prev === repo.repo_id ? null : repo.repo_id))
+                    }
+                    onDeepScan={onDeepScan}
+                    onSelectRepoFindings={onSelectRepoFindings}
+                  />
+                );
+              })}
+              {filtered.length === 0 && (
+                <tr>
+                  <td colSpan={10} className="p-0">
+                    <EmptyState
+                      title={
+                        repos.length === 0
+                          ? "No repositories mapped yet"
+                          : "No matching repositories"
+                      }
+                      description="Run a security scan on any repository to map its Attack Surface and run deep attack-surface playbooks."
+                    />
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function FragmentRow({
+  repo,
+  counts,
+  unauth,
+  ssrf,
+  tenant,
+  authIac,
+  isExpanded,
+  isScanning,
+  activeRun,
+  canEdit,
+  canExpand,
+  onToggleExpand,
+  onDeepScan,
+  onSelectRepoFindings,
+}: {
+  repo: AttackSurfaceOverviewResponse["repositories"][number];
+  counts: Record<string, number>;
+  unauth: number;
+  ssrf: number;
+  tenant: number;
+  authIac: number;
+  isExpanded: boolean;
+  isScanning: boolean;
+  activeRun: AuditRunItem | null;
+  canEdit: boolean;
+  canExpand: boolean;
+  onToggleExpand: () => void;
+  onDeepScan: (repoId: number, fullName: string) => Promise<void>;
+  onSelectRepoFindings?: (repoFullName: string) => void;
+}) {
+  const activeProg = activeRun ? extractAuditRunProgress(activeRun, "security") : null;
+  const deepRunPlaybooks = Array.isArray(repo.deep_audit?.playbooks_run)
+    ? (repo.deep_audit?.playbooks_run as string[])
+    : [];
+  const deepSkippedPlaybooks = Array.isArray(repo.deep_audit?.playbooks_skipped_unchanged)
+    ? (repo.deep_audit?.playbooks_skipped_unchanged as string[])
+    : [];
+  const deepFindingsCount =
+    typeof repo.deep_audit?.findings_discovered === "number"
+      ? repo.deep_audit.findings_discovered
+      : null;
+  const openSurfaceFindings = Number(repo.appsec_open || 0);
+  const openP0 = Number(repo.appsec_p0 || 0);
+  const openP1 = Number(repo.appsec_p1 || 0);
+
+  return (
+    <>
+      <tr className={tableRowHoverCls}>
+        <td className="py-3 pl-6 pr-3">
+          <div className="flex items-center gap-2">
+            {canExpand && (
+              <button
+                type="button"
+                onClick={onToggleExpand}
+                aria-label={isExpanded ? "Collapse surface samples" : "Expand surface samples"}
+                className="cursor-pointer rounded p-0.5 text-[var(--ink-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+              >
+                <ChevronDown
+                  className={`h-3.5 w-3.5 transition-transform ${isExpanded ? "" : "-rotate-90"}`}
+                />
+              </button>
+            )}
+            <div>
+              {onSelectRepoFindings ? (
+                <button
+                  type="button"
+                  onClick={() => onSelectRepoFindings(repo.repository)}
+                  className="cursor-pointer text-left font-mono text-[12.5px] font-medium text-[var(--ink-primary)] hover:text-[var(--accent-ink)] hover:underline"
+                  title="View Attack Surface findings for this repository"
+                >
+                  {shortRepo(repo.repository)}
+                </button>
+              ) : (
+                <span className="font-mono text-[12.5px] font-medium text-[var(--ink-primary)]">
+                  {shortRepo(repo.repository)}
+                </span>
+              )}
+              <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--ink-muted)]">
+                <span>{repo.files_scanned.toLocaleString()} files</span>
+                {repo.commit_sha && (
+                  <a
+                    href={githubCommitUrl(repo.repository, repo.commit_sha)}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="font-mono hover:text-[var(--accent-ink)] hover:underline"
+                  >
+                    {repo.commit_sha.slice(0, 7)}
+                  </a>
+                )}
+                {repo.scanned_at && (
+                  <span title={formatLocalDateTimeFull(repo.scanned_at)}>
+                    · {formatRelativeTime(repo.scanned_at)}
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+        </td>
+        <td className="whitespace-nowrap px-3 py-3">
+          {openSurfaceFindings > 0 ? (
+            onSelectRepoFindings ? (
+              <button
+                type="button"
+                onClick={() => onSelectRepoFindings(repo.repository)}
+                className={`tabular inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2 py-1 text-[11.5px] font-medium transition-colors ${
+                  openP0 > 0
+                    ? "border-[#fecdca] bg-[var(--p0-soft)] text-[var(--p0)] hover:border-[var(--p0)]"
+                    : openP1 > 0
+                      ? "border-[#fedf89] bg-[var(--p1-soft)] text-[var(--p1)] hover:border-[var(--p1)]"
+                      : "border-[var(--border-strong)] bg-[var(--bg-subtle)] text-[var(--ink-primary)] hover:border-[var(--accent)]"
+                }`}
+                title={`View ${openSurfaceFindings} Attack Surface finding(s) for ${shortRepo(repo.repository)}`}
+              >
+                <span>
+                  {openSurfaceFindings} open
+                  {openP0 > 0 ? ` · ${openP0} P0` : openP1 > 0 ? ` · ${openP1} P1` : ""}
+                </span>
+                <ArrowRight className="h-3 w-3" />
+              </button>
+            ) : (
+              <span className="tabular font-medium text-[var(--p1)]">
+                {openSurfaceFindings} open
+              </span>
+            )
+          ) : (
+            <span className="tabular text-[12px] text-[var(--ink-muted)]">0</span>
+          )}
+        </td>
+        <td className="whitespace-nowrap px-3 py-3 text-[11px]">
+          <div className="flex flex-wrap items-center gap-1">
+            {repo.sast_engine && (
+              <span className="rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--ink-secondary)]">
+                {repo.sast_engine}
+              </span>
+            )}
+            {repo.gitleaks_status === "ok" && (
+              <span className="rounded border border-[#abefc6] bg-[#ecfdf3] px-1.5 py-0.5 text-[10.5px] text-[#067647]">
+                gitleaks
+              </span>
+            )}
+            {repo.trivy_status === "ok" && (
+              <span className="rounded border border-[#abefc6] bg-[#ecfdf3] px-1.5 py-0.5 text-[10.5px] text-[#067647]">
+                trivy
+              </span>
+            )}
+            {!repo.sast_engine && repo.files_scanned === 0 && (
+              <span className="text-[var(--ink-muted)]">Not scanned</span>
+            )}
+          </div>
+        </td>
+        <td className="tabular whitespace-nowrap px-3 py-3 text-right text-[var(--ink-secondary)]">
+          {Number(counts.routes || 0)}
+        </td>
+        <td className="tabular whitespace-nowrap px-3 py-3 text-right">
+          <span className={unauth > 0 ? "font-semibold text-[var(--p1)]" : "text-[var(--ink-muted)]"}>
+            {unauth}
+          </span>
+        </td>
+        <td className="tabular whitespace-nowrap px-3 py-3 text-right text-[var(--ink-secondary)]">
+          {ssrf}
+        </td>
+        <td className="tabular whitespace-nowrap px-3 py-3 text-right text-[var(--ink-secondary)]">
+          {tenant}
+        </td>
+        <td className="tabular whitespace-nowrap px-3 py-3 text-right text-[var(--ink-secondary)]">
+          {authIac}
+        </td>
+        <td className="max-w-[240px] px-3 py-3 text-[11.5px]">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--ink-secondary)]">
+              {repo.deep_audit_mode}
+            </span>
+            {repo.sandbox_verify && (
+              <span className="rounded border border-[#c7d7fe] bg-[#eef4ff] px-1.5 py-0.5 text-[10.5px] font-medium text-[#3538cd]">
+                sandbox
+              </span>
+            )}
+            {activeRun && <StatusBadge status={activeRun.status} />}
+          </div>
+          {activeProg ? (
+            <div
+              className="mt-1 truncate text-[11px] text-[var(--accent-ink)]"
+              title={activeProg.detail}
+            >
+              {activeProg.detail}
+            </div>
+          ) : (
+            (deepRunPlaybooks.length > 0 || deepSkippedPlaybooks.length > 0) && (
+              <div className="mt-0.5 text-[11px] text-[var(--ink-muted)]">
+                {deepRunPlaybooks.length} run · {deepSkippedPlaybooks.length} cached
+                {deepFindingsCount !== null && deepFindingsCount > 0 && (
+                  onSelectRepoFindings ? (
+                    <>
+                      {" · "}
+                      <button
+                        type="button"
+                        onClick={() => onSelectRepoFindings(repo.repository)}
+                        className="cursor-pointer font-medium text-[var(--accent-ink)] hover:underline"
+                      >
+                        {deepFindingsCount} found →
+                      </button>
+                    </>
+                  ) : (
+                    ` · ${deepFindingsCount} found`
+                  )
+                )}
+              </div>
+            )
+          )}
+        </td>
+        <td className="whitespace-nowrap py-2.5 pl-3 pr-6 text-right">
+          {canEdit ? (
+            <button
+              type="button"
+              disabled={isScanning || Boolean(activeRun)}
+              onClick={() => void onDeepScan(repo.repo_id, repo.repository)}
+              className={buttonPrimarySmCls}
+            >
+              {isScanning || activeRun ? (
+                <RefreshCw className="h-3 w-3 animate-spin" />
+              ) : (
+                <Radar className="h-3 w-3" />
+              )}
+              {isScanning
+                ? "Queueing…"
+                : activeRun
+                  ? activeRun.status === "running"
+                    ? "Running…"
+                    : "Queued…"
+                  : "Deep audit"}
+            </button>
+          ) : (
+            <span className="text-[11.5px] text-[var(--ink-muted)]">Admins only</span>
+          )}
+        </td>
+      </tr>
+      {isExpanded && canExpand && (
+        <tr className="bg-[var(--bg-subtle)]/35">
+          <td colSpan={10} className="px-6 py-4">
+            {openSurfaceFindings > 0 && onSelectRepoFindings && (
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-[12px]">
+                <span className="text-[var(--ink-secondary)]">
+                  <strong className="font-semibold text-[var(--ink-primary)]">
+                    {openSurfaceFindings} open Attack Surface {openSurfaceFindings === 1 ? "finding" : "findings"}
+                  </strong>{" "}
+                  in <code className="font-mono text-[11.5px]">{shortRepo(repo.repository)}</code>
+                  {openP0 > 0 || openP1 > 0
+                    ? ` (${[openP0 > 0 ? `${openP0} P0` : "", openP1 > 0 ? `${openP1} P1` : ""].filter(Boolean).join(", ")})`
+                    : ""}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onSelectRepoFindings(repo.repository)}
+                  className={buttonSecondarySmCls}
+                >
+                  Inspect findings
+                  <ArrowRight className="h-3 w-3" />
+                </button>
+              </div>
+            )}
+            <div className="grid gap-4 lg:grid-cols-2">
+              {repo.repo_security_spec && (
+                <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5">
+                  <div className="text-[11px] font-semibold uppercase tracking-[0.04em] text-[var(--ink-muted)]">
+                    Inferred Security Spec (IRIS)
+                  </div>
+                  <div className="mt-2 space-y-1.5 text-[12px] text-[var(--ink-secondary)]">
+                    {typeof repo.repo_security_spec.framework_summary === "string" &&
+                      repo.repo_security_spec.framework_summary.trim() !== "" && (
+                        <div>
+                          <span className="font-medium text-[var(--ink-primary)]">Stack: </span>
+                          {repo.repo_security_spec.framework_summary}
+                        </div>
+                      )}
+                    {Array.isArray(repo.repo_security_spec.tenant_scope_helpers) &&
+                      repo.repo_security_spec.tenant_scope_helpers.length > 0 && (
+                        <div>
+                          <span className="font-medium text-[var(--ink-primary)]">Tenant scoping: </span>
+                          {(repo.repo_security_spec.tenant_scope_helpers as string[]).join(", ")}
+                        </div>
+                      )}
+                    {Array.isArray(repo.repo_security_spec.auth_decorators) &&
+                      repo.repo_security_spec.auth_decorators.length > 0 && (
+                        <div>
+                          <span className="font-medium text-[var(--ink-primary)]">Auth guards: </span>
+                          {(repo.repo_security_spec.auth_decorators as string[]).slice(0, 8).join(", ")}
+                        </div>
+                      )}
+                    {Array.isArray(repo.repo_security_spec.ssrf_guards) &&
+                      repo.repo_security_spec.ssrf_guards.length > 0 && (
+                        <div>
+                          <span className="font-medium text-[var(--ink-primary)]">SSRF guards: </span>
+                          {(repo.repo_security_spec.ssrf_guards as string[]).join(", ")}
+                        </div>
+                      )}
+                    {Array.isArray(repo.repo_security_spec.query_sanitizers) &&
+                      repo.repo_security_spec.query_sanitizers.length > 0 && (
+                        <div>
+                          <span className="font-medium text-[var(--ink-primary)]">Query sanitizers: </span>
+                          {(repo.repo_security_spec.query_sanitizers as string[]).join(", ")}
+                        </div>
+                      )}
+                  </div>
+                </div>
+              )}
+
+              <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5">
+                <div className="text-[11px] font-semibold uppercase tracking-[0.04em] text-[var(--ink-muted)]">
+                  Mapped Surface Samples by Playbook
+                </div>
+                <div className="mt-2 space-y-2.5 text-[12px]">
+                  {Object.entries(repo.samples_by_playbook || {}).map(([pb, samples]) => (
+                    <div key={pb}>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-medium text-[var(--ink-primary)]">
+                          {PLAYBOOK_LABELS[pb] || pb}
+                        </span>
+                        {repo.playbook_hashes[pb] && (
+                          <span className="font-mono text-[10.5px] text-[var(--ink-muted)]">
+                            #{repo.playbook_hashes[pb].slice(0, 8)}
+                          </span>
+                        )}
+                      </div>
+                      <ul className="mt-1 space-y-0.5 text-[11.5px] text-[var(--ink-secondary)]">
+                        {samples.slice(0, 4).map((s, idx) => (
+                          <li key={idx} className="truncate font-mono">
+                            {s.path}
+                            {s.line ? `:${s.line}` : ""}
+                            {s.route_path ? ` (${s.route_path})` : s.symbol ? ` · ${s.symbol}` : ""}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  ))}
+                  {Object.keys(repo.samples_by_playbook || {}).length === 0 && (
+                    <p className="text-[var(--ink-muted)]">No surface samples recorded yet.</p>
+                  )}
+                </div>
+              </div>
+            </div>
+          </td>
+        </tr>
+      )}
+    </>
   );
 }

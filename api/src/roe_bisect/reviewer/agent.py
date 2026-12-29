@@ -881,6 +881,7 @@ class NeonReviewer:
                     injection_texts.append(f"{entry.get('title', '')} {entry.get('reason', '')}")
         injection_hit = detect_prompt_injection(injection_texts)
 
+        diff_base_sha = getattr(sandbox, "effective_base_sha", sandbox.base_sha)
         pr_envelope: dict[str, Any] = {
             "repository": repo_full_name,
             "pr_number": pr_number,
@@ -895,6 +896,8 @@ class NeonReviewer:
             "body": (pr_body or "")[:8_000],
             "reviewer_trigger_hint": trigger_hint,
         }
+        if diff_base_sha and diff_base_sha != sandbox.base_sha:
+            pr_envelope["merge_base_sha"] = diff_base_sha
 
         user_parts: list[str] = []
         if ctx.static_prefix:
@@ -993,12 +996,16 @@ class NeonReviewer:
         )
         total_cost_micro_usd = 0
         all_pricing_known = True
+        specialist_status: str | None = None
+        specialist_error: str | None = None
         if run_specialist:
             spec_usage_acc = TokenUsage()
             spec_cost_acc: list[int] = []
+            grace_s = max(0.0, float(self.settings.specialist_grace_seconds))
+            specialist_max_turns = min(max_turns, self.settings.max_turns_initial)
 
-            async def _run_both() -> tuple[Any, Any]:
-                return await asyncio.gather(
+            async def _run_both() -> tuple[Any, Any, bool]:
+                prim_task = asyncio.create_task(
                     self._run_investigator_async(
                         system_instruction=INVESTIGATOR_SYSTEM_PROMPT,
                         initial_prompt=initial_prompt,
@@ -1014,14 +1021,16 @@ class NeonReviewer:
                         pr_number=pr_number,
                         on_progress=on_progress,
                         feature_kind="pr_review",
-                    ),
+                    )
+                )
+                spec_task = asyncio.create_task(
                     self._run_investigator_async(
                         system_instruction=SPECIALIST_SECURITY_RELIABILITY_PROMPT,
                         initial_prompt=initial_prompt,
                         active_model=active_model,
                         thinking_level=effort.level,
                         has_kb_tools=has_kb_tools,
-                        max_turns=max_turns,
+                        max_turns=specialist_max_turns,
                         sandbox=sandbox,
                         kb_reader=kb_reader,
                         prev_reviewed_sha=diff_since_sha,
@@ -1032,13 +1041,37 @@ class NeonReviewer:
                         feature_kind="pr_specialist",
                         usage_accumulator=spec_usage_acc,
                         cost_micro_accumulator=spec_cost_acc,
-                    ),
-                    return_exceptions=True,
+                    )
                 )
+                try:
+                    prim_val = await prim_task
+                except BaseException:
+                    spec_task.cancel()
+                    await asyncio.wait({spec_task}, timeout=5.0)
+                    if spec_task.done() and not spec_task.cancelled():
+                        spec_task.exception()
+                    raise
+                done, _ = await asyncio.wait({spec_task}, timeout=grace_s)
+                if spec_task not in done:
+                    spec_task.cancel()
+                    await asyncio.wait({spec_task}, timeout=5.0)
+                    if spec_task.done() and not spec_task.cancelled():
+                        spec_task.exception()
+                    return (
+                        prim_val,
+                        TimeoutError(
+                            f"Exceeded {int(round(grace_s))}s post-primary grace window; cancelled."
+                        ),
+                        True,
+                    )
+                if spec_task.cancelled():
+                    return prim_val, asyncio.CancelledError("Specialist task was cancelled."), False
+                spec_exc = spec_task.exception()
+                if spec_exc is not None:
+                    return prim_val, spec_exc, False
+                return prim_val, spec_task.result(), False
 
-            prim_res, spec_res = run_coro_sync(_run_both())
-            if isinstance(prim_res, BaseException):
-                raise prim_res
+            prim_res, spec_res, spec_timed_out = run_coro_sync(_run_both())
             (
                 draft,
                 usage,
@@ -1052,11 +1085,14 @@ class NeonReviewer:
             all_pricing_known = all_pricing_known and prim_known
 
             if isinstance(spec_res, BaseException):
-                # Preserve partial tokens & micro-USD from completed specialist turns even when it fails.
+                # Preserve partial tokens & micro-USD from completed specialist turns even when it fails or times out.
                 usage.merge(spec_usage_acc)
                 total_cost_micro_usd += sum(spec_cost_acc)
+                specialist_status = "timed_out" if spec_timed_out else "failed"
+                specialist_error = str(spec_res)[:300]
                 logger.warning(
-                    "Specialist review pass failed on %s#%d (continuing with primary draft; preserved %d prompt tokens): %s",
+                    "Specialist review pass %s on %s#%d (continuing with primary draft; preserved %d prompt tokens): %s",
+                    "timed out" if spec_timed_out else "failed",
                     repo_full_name,
                     pr_number,
                     spec_usage_acc.prompt_tokens,
@@ -1072,6 +1108,7 @@ class NeonReviewer:
                     spec_cost_micro,
                     spec_known,
                 ) = spec_res
+                specialist_status = "completed"
                 draft.findings = merge_candidate_findings(draft.findings, spec_draft.findings)
                 if spec_draft.injection_detected:
                     draft.injection_detected = True
@@ -1237,6 +1274,8 @@ class NeonReviewer:
             injection_evidence=final_inj_evidence,
             recommended_merge_method=draft.recommended_merge_method,
             merge_method_reason=draft.merge_method_reason,
+            specialist_status=specialist_status,
+            specialist_error=specialist_error,
             kb_docs_loaded=loaded_kb,
             rule_files_loaded=ctx.rule_files_loaded,
             traces=traces,

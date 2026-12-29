@@ -10,10 +10,13 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
+import time
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
 from sqlalchemy.orm import Session
 
 from roe_bisect.config import (
@@ -23,6 +26,7 @@ from roe_bisect.config import (
     Settings,
     infer_provider_for_model,
 )
+from roe_bisect.d1_dialect import db_cache_scope, db_cache_scope_for_engine, execute_read_batch
 from roe_bisect.models import AppSetting, Organization, OrgSetting
 from roe_bisect.org_service import PROVIDER_SECRET_KINDS, get_org_secret
 
@@ -34,6 +38,268 @@ LEGACY_ORG_PROVIDER_SETTINGS_KEY = "reviewer_provider"
 VALID_BACKENDS: tuple[BackendKind, ...] = ("agy", "gemini-api")
 MODEL_NAME_MAX_LENGTH = 64
 MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}$")
+
+_BACKEND_SETTINGS_CACHE_TTL_SECONDS = 30.0
+_BACKEND_SETTINGS_CACHE_MAX_SIZE = 256
+_backend_settings_cache_lock = threading.Lock()
+_backend_settings_cache: dict[tuple[int, int | None, str], tuple[float, _OrgConfigSnapshot]] = {}
+
+
+@dataclass(frozen=True)
+class _OrgConfigSnapshot:
+    resolved_org_id: int | None
+    org_exists: bool
+    account_type: str | None
+    installation_status: str | None
+    github_account_id: int | None
+    github_login: str | None
+    daily_spend_cap_usd: float | None
+    monthly_spend_cap_usd: float | None
+    org_count_gt_one: bool
+    org_backend_json: dict[str, Any] | None
+    app_backend_json: dict[str, Any] | None
+    org_model_json: dict[str, Any] | None
+    org_legacy_provider_json: dict[str, Any] | None
+    app_model_json: dict[str, Any] | None
+
+
+def clear_backend_settings_cache(scope_id: int | None = None) -> None:
+    """Clear process-local cached backend/model/org settings (all or one DB engine scope)."""
+    with _backend_settings_cache_lock:
+        if scope_id is None:
+            _backend_settings_cache.clear()
+        else:
+            stale = [k for k in _backend_settings_cache if k[0] == scope_id]
+            for k in stale:
+                _backend_settings_cache.pop(k, None)
+
+
+@event.listens_for(Organization, "after_insert")
+@event.listens_for(Organization, "after_update")
+@event.listens_for(Organization, "after_delete")
+@event.listens_for(OrgSetting, "after_insert")
+@event.listens_for(OrgSetting, "after_update")
+@event.listens_for(OrgSetting, "after_delete")
+@event.listens_for(AppSetting, "after_insert")
+@event.listens_for(AppSetting, "after_update")
+@event.listens_for(AppSetting, "after_delete")
+def _on_backend_settings_table_change(_mapper: object, connection: object, _target: object) -> None:
+    engine = getattr(connection, "engine", None)
+    clear_backend_settings_cache(db_cache_scope_for_engine(engine) if engine is not None else None)
+
+
+def _load_org_config_snapshot(
+    session: Session,
+    settings: Settings,
+    org_id: int | None,
+) -> _OrgConfigSnapshot:
+    """Load org + `org_settings` + `app_settings` in ONE D1 batch with a 30s in-process TTL."""
+    scope = db_cache_scope(session)
+    cache_key = (scope, org_id, settings.deployment_mode)
+    now_mono = time.monotonic()
+    with _backend_settings_cache_lock:
+        hit = _backend_settings_cache.get(cache_key)
+        if hit is not None and hit[0] > now_mono:
+            return hit[1]
+
+    resolved_org_id = org_id
+    is_saas = settings.deployment_mode == "saas"
+    org_count_gt_one = False
+    org_row: Organization | None = None
+
+    stmts: list[Any] = []
+    idx_org: int | None = None
+    idx_self_org_ids: int | None = None
+    idx_org_count: int | None = None
+    idx_org_settings: int | None = None
+    idx_app_settings: int | None = None
+
+    if resolved_org_id is not None:
+        idx_org = len(stmts)
+        stmts.append(select(Organization).where(Organization.id == resolved_org_id))
+        idx_org_settings = len(stmts)
+        stmts.append(
+            select(OrgSetting.key, OrgSetting.value_json).where(
+                OrgSetting.org_id == resolved_org_id,
+                OrgSetting.key.in_(
+                    (
+                        REVIEW_BACKEND_KEY,
+                        REVIEWER_MODEL_SETTINGS_KEY,
+                        LEGACY_ORG_PROVIDER_SETTINGS_KEY,
+                    )
+                ),
+            )
+        )
+        if not is_saas:
+            idx_org_count = len(stmts)
+            stmts.append(select(func.count(Organization.id)))
+    elif not is_saas:
+        idx_self_org_ids = len(stmts)
+        stmts.append(select(Organization).order_by(Organization.id.asc()).limit(2))
+
+    # Fetch AppSetting keys (always needed for backend fallback or self-hosted model fallback).
+    idx_app_settings = len(stmts)
+    app_keys = (
+        (REVIEW_BACKEND_KEY,)
+        if is_saas
+        else (REVIEW_BACKEND_KEY, REVIEWER_MODEL_SETTINGS_KEY)
+    )
+    stmts.append(
+        select(AppSetting.key, AppSetting.value_json).where(AppSetting.key.in_(app_keys))
+    )
+
+    results = execute_read_batch(session, stmts)
+
+    if idx_org is not None:
+        org_row = results[idx_org].scalars().first()
+    if idx_org_count is not None:
+        org_count_gt_one = int(results[idx_org_count].scalar() or 0) > 1
+    if idx_self_org_ids is not None:
+        found_orgs = list(results[idx_self_org_ids].scalars().all())
+        org_count_gt_one = len(found_orgs) > 1
+        if len(found_orgs) == 1:
+            org_row = found_orgs[0]
+            resolved_org_id = int(org_row.id)
+
+    org_settings_map: dict[str, dict[str, Any]] = {}
+    if idx_org_settings is not None:
+        for k, v in results[idx_org_settings].all():
+            if isinstance(v, dict):
+                org_settings_map[str(k)] = v
+    elif resolved_org_id is not None:
+        # Single-org self_hosted auto-resolved org_id: fetch its OrgSetting rows once.
+        for k, v in session.execute(
+            select(OrgSetting.key, OrgSetting.value_json).where(
+                OrgSetting.org_id == resolved_org_id,
+                OrgSetting.key.in_(
+                    (
+                        REVIEW_BACKEND_KEY,
+                        REVIEWER_MODEL_SETTINGS_KEY,
+                        LEGACY_ORG_PROVIDER_SETTINGS_KEY,
+                    )
+                ),
+            )
+        ).all():
+            if isinstance(v, dict):
+                org_settings_map[str(k)] = v
+
+    app_settings_map: dict[str, dict[str, Any]] = {}
+    if idx_app_settings is not None:
+        for k, v in results[idx_app_settings].all():
+            if isinstance(v, dict):
+                app_settings_map[str(k)] = v
+
+    snap = _OrgConfigSnapshot(
+        resolved_org_id=resolved_org_id,
+        org_exists=org_row is not None,
+        account_type=org_row.account_type if org_row is not None else None,
+        installation_status=org_row.installation_status if org_row is not None else None,
+        github_account_id=org_row.github_account_id if org_row is not None else None,
+        github_login=org_row.github_login if org_row is not None else None,
+        daily_spend_cap_usd=(
+            float(org_row.daily_spend_cap_usd)
+            if (org_row is not None and org_row.daily_spend_cap_usd is not None)
+            else None
+        ),
+        monthly_spend_cap_usd=(
+            float(org_row.monthly_spend_cap_usd)
+            if (org_row is not None and org_row.monthly_spend_cap_usd is not None)
+            else None
+        ),
+        org_count_gt_one=org_count_gt_one,
+        org_backend_json=org_settings_map.get(REVIEW_BACKEND_KEY),
+        app_backend_json=app_settings_map.get(REVIEW_BACKEND_KEY),
+        org_model_json=org_settings_map.get(REVIEWER_MODEL_SETTINGS_KEY),
+        org_legacy_provider_json=org_settings_map.get(LEGACY_ORG_PROVIDER_SETTINGS_KEY),
+        app_model_json=app_settings_map.get(REVIEWER_MODEL_SETTINGS_KEY),
+    )
+    with _backend_settings_cache_lock:
+        if len(_backend_settings_cache) >= _BACKEND_SETTINGS_CACHE_MAX_SIZE:
+            expired = [k for k, (exp, _) in _backend_settings_cache.items() if exp <= now_mono]
+            for k in expired:
+                _backend_settings_cache.pop(k, None)
+            if len(_backend_settings_cache) >= _BACKEND_SETTINGS_CACHE_MAX_SIZE:
+                _backend_settings_cache.clear()
+        _backend_settings_cache[cache_key] = (
+            now_mono + _BACKEND_SETTINGS_CACHE_TTL_SECONDS,
+            snap,
+        )
+    return snap
+
+
+def _backend_override_from_snapshot(
+    snap: _OrgConfigSnapshot, *, allow_app_fallback: bool = True
+) -> dict[str, Any] | None:
+    if isinstance(snap.org_backend_json, dict):
+        org_backend = snap.org_backend_json.get("backend")
+        if org_backend in VALID_BACKENDS:
+            return {
+                "backend": org_backend,
+                "updated_by": snap.org_backend_json.get("updated_by"),
+                "updated_at": snap.org_backend_json.get("updated_at"),
+            }
+    if not allow_app_fallback:
+        return None
+    if isinstance(snap.app_backend_json, dict):
+        backend = snap.app_backend_json.get("backend")
+        if backend in VALID_BACKENDS:
+            return {
+                "backend": backend,
+                "updated_by": snap.app_backend_json.get("updated_by"),
+                "updated_at": snap.app_backend_json.get("updated_at"),
+            }
+    return None
+
+
+def _raw_model_settings_from_snapshot(
+    snap: _OrgConfigSnapshot, *, allow_app_fallback: bool = True
+) -> dict[str, Any] | None:
+    if isinstance(snap.org_model_json, dict):
+        return snap.org_model_json
+    if isinstance(snap.org_legacy_provider_json, dict):
+        return snap.org_legacy_provider_json
+    if allow_app_fallback and isinstance(snap.app_model_json, dict):
+        return snap.app_model_json
+    return None
+
+
+def _is_org_agy_allowed_from_snapshot(
+    snap: _OrgConfigSnapshot,
+    settings: Settings,
+    *,
+    require_local_runtime: bool = False,
+) -> bool:
+    runtime_ok = settings.agy_runtime_enabled
+    if require_local_runtime:
+        if not runtime_ok:
+            return False
+    else:
+        if not (runtime_ok or (settings.agy_routed_externally and settings.has_agy_org_allowlist)):
+            return False
+
+    if not settings.has_agy_org_allowlist:
+        return settings.deployment_mode != "saas" and runtime_ok
+
+    if not snap.org_exists:
+        return False
+    if (snap.account_type or "").strip().lower() != "organization":
+        return False
+    inst_status = (snap.installation_status or "active").strip().lower()
+    if inst_status and inst_status != "active":
+        return False
+
+    allowed_ids = settings.agy_allowed_org_id_set
+    if allowed_ids:
+        if snap.github_account_id is None or int(snap.github_account_id) not in allowed_ids:
+            return False
+
+    allowed_logins = settings.agy_allowed_org_login_set
+    if allowed_logins:
+        login_norm = (snap.github_login or "").strip().lower()
+        if not login_norm or login_norm not in allowed_logins:
+            return False
+
+    return True
 
 
 def _is_valid_model_name(cleaned: str) -> bool:
@@ -131,7 +397,10 @@ def is_org_agy_allowed(
 
     target_org = org
     if target_org is None and org_id is not None and session is not None:
-        target_org = session.get(Organization, org_id)
+        snap = _load_org_config_snapshot(session, settings, org_id)
+        return _is_org_agy_allowed_from_snapshot(
+            snap, settings, require_local_runtime=require_local_runtime
+        )
     if target_org is None:
         return False
     if (target_org.account_type or "").strip().lower() != "organization":
@@ -250,31 +519,74 @@ def load_provider_override(
     return None
 
 
+def resolve_model_and_provider_settings(
+    session: Session,
+    settings: Settings,
+    *,
+    org_id: int | None = None,
+    allow_app_fallback: bool | None = None,
+) -> tuple[LlmProviderKind, str, str, dict[str, Any] | None]:
+    """Resolve provider, review/fast models, and raw model overrides via cached org snapshot."""
+    snap = _load_org_config_snapshot(session, settings, org_id)
+    if allow_app_fallback is None:
+        fallback = (settings.deployment_mode != "saas") and not (
+            org_id is not None and snap.org_count_gt_one
+        )
+    else:
+        fallback = allow_app_fallback
+    data = _raw_model_settings_from_snapshot(snap, allow_app_fallback=fallback)
+    model_override: dict[str, Any] | None = None
+    saved_provider: LlmProviderKind | None = None
+    if data is not None:
+        raw_prov = data.get("provider")
+        if isinstance(raw_prov, str) and raw_prov.strip().lower() in VALID_LLM_PROVIDERS:
+            saved_provider = raw_prov.strip().lower()  # type: ignore[assignment]
+        review_model_raw = data.get("review_model")
+        fast_model_raw = data.get("fast_model")
+        valid_review = (
+            review_model_raw.strip()
+            if isinstance(review_model_raw, str) and _is_valid_model_name(review_model_raw.strip())
+            else None
+        )
+        valid_fast = (
+            fast_model_raw.strip()
+            if isinstance(fast_model_raw, str) and _is_valid_model_name(fast_model_raw.strip())
+            else None
+        )
+        if valid_review is not None or valid_fast is not None:
+            model_override = {
+                "review_model": valid_review,
+                "fast_model": valid_fast,
+                "updated_by": data.get("updated_by"),
+                "updated_at": data.get("updated_at"),
+            }
+
+    effective_review_model = (model_override or {}).get("review_model") or settings.review_model
+    effective_fast_model = (model_override or {}).get("fast_model") or settings.fast_model
+    if saved_provider is not None:
+        effective_provider: LlmProviderKind = saved_provider
+    elif settings.llm_provider in VALID_LLM_PROVIDERS:
+        effective_provider = settings.llm_provider
+    else:
+        effective_provider = infer_provider_for_model(settings.review_model, default="gemini")
+    return effective_provider, effective_review_model, effective_fast_model, model_override
+
+
 def resolve_provider(
     session: Session, settings: Settings, *, org_id: int | None = None
 ) -> LlmProviderKind:
     """Return the effective LLM provider applying any saved override over deployment defaults."""
-    allow_fallback = _allow_app_settings_fallback(session, settings, org_id)
-    saved = load_provider_override(
-        session, org_id=org_id, allow_app_fallback=allow_fallback
-    )
-    if saved is not None:
-        return saved
-    if settings.llm_provider in VALID_LLM_PROVIDERS:
-        return settings.llm_provider
-    return infer_provider_for_model(settings.review_model, default="gemini")
+    provider, _, _, _ = resolve_model_and_provider_settings(session, settings, org_id=org_id)
+    return provider
 
 
 def resolve_models(
     session: Session, settings: Settings, *, org_id: int | None = None
 ) -> tuple[str, str]:
     """Return `(effective_review_model, effective_fast_model)` applying any saved overrides."""
-    allow_fallback = _allow_app_settings_fallback(session, settings, org_id)
-    overrides = load_model_overrides(
-        session, org_id=org_id, allow_app_fallback=allow_fallback
+    _, review_model, fast_model, _ = resolve_model_and_provider_settings(
+        session, settings, org_id=org_id
     )
-    review_model = (overrides or {}).get("review_model") or settings.review_model
-    fast_model = (overrides or {}).get("fast_model") or settings.fast_model
     return review_model, fast_model
 
 
@@ -285,12 +597,20 @@ def resolve_backend(
     org_id: int | None = None,
     require_local_runtime: bool = True,
 ) -> BackendKind:
-    agy_ok = is_org_agy_allowed(
-        session, settings, org_id=org_id, require_local_runtime=require_local_runtime
+    runtime_ok = settings.agy_runtime_enabled
+    if require_local_runtime and not runtime_ok:
+        return "gemini-api"
+    if not (runtime_ok or (settings.agy_routed_externally and settings.has_agy_org_allowlist)):
+        return "gemini-api"
+    if not settings.has_agy_org_allowlist and settings.deployment_mode == "saas":
+        return "gemini-api"
+    snap = _load_org_config_snapshot(session, settings, org_id)
+    agy_ok = _is_org_agy_allowed_from_snapshot(
+        snap, settings, require_local_runtime=require_local_runtime
     )
     if not agy_ok:
         return "gemini-api"
-    override = load_backend_override(session, org_id=org_id, allow_app_fallback=True)
+    override = _backend_override_from_snapshot(snap, allow_app_fallback=True)
     if override is None:
         if (
             not require_local_runtime
@@ -318,6 +638,64 @@ def _resolve_single_self_hosted_org_id(session: Session, settings: Settings) -> 
     if len(org_ids) == 1:
         return int(org_ids[0])
     return None
+
+
+def resolve_usage_context(
+    session: Session, settings: Settings, *, org_id: int | None = None
+) -> dict[str, Any]:
+    """Lightweight org settings for analytics/usage endpoints (avoids decrypting BYOK secrets)."""
+    snap = _load_org_config_snapshot(session, settings, org_id)
+    resolved_org_id = snap.resolved_org_id
+    org_agy_local = _is_org_agy_allowed_from_snapshot(
+        snap, settings, require_local_runtime=True
+    )
+    if not org_agy_local:
+        effective_backend: BackendKind = "gemini-api"
+    else:
+        override = _backend_override_from_snapshot(snap, allow_app_fallback=True)
+        effective_backend = (
+            override["backend"] if override is not None else settings.backend
+        )
+
+    fallback = (settings.deployment_mode != "saas") and not (
+        resolved_org_id is not None and snap.org_count_gt_one
+    )
+    raw_model = _raw_model_settings_from_snapshot(snap, allow_app_fallback=fallback)
+    review_override = (
+        raw_model.get("review_model").strip()
+        if isinstance(raw_model, dict)
+        and isinstance(raw_model.get("review_model"), str)
+        and _is_valid_model_name(raw_model["review_model"].strip())
+        else None
+    )
+    fast_override = (
+        raw_model.get("fast_model").strip()
+        if isinstance(raw_model, dict)
+        and isinstance(raw_model.get("fast_model"), str)
+        and _is_valid_model_name(raw_model["fast_model"].strip())
+        else None
+    )
+    review_model = review_override or settings.review_model
+    fast_model = fast_override or settings.fast_model
+    daily_budget_usd = (
+        snap.daily_spend_cap_usd
+        if snap.daily_spend_cap_usd is not None
+        else settings.daily_budget_usd
+    )
+    monthly_budget_usd = (
+        snap.monthly_spend_cap_usd
+        if snap.monthly_spend_cap_usd is not None
+        else settings.monthly_budget_usd
+    )
+    return {
+        "org_id": resolved_org_id,
+        "backend": effective_backend,
+        "org_agy_local": org_agy_local,
+        "review_model": review_model,
+        "fast_model": fast_model,
+        "daily_budget_usd": daily_budget_usd,
+        "monthly_budget_usd": monthly_budget_usd,
+    }
 
 
 def effective_settings(
@@ -430,6 +808,7 @@ def save_backend_override(
         else:
             row.value_json = payload
     session.flush()
+    clear_backend_settings_cache(db_cache_scope(session))
     return payload
 
 
@@ -465,6 +844,7 @@ def save_provider_override(
             row.value_json = existing
             row.updated_at = now
         session.flush()
+        clear_backend_settings_cache(db_cache_scope(session))
         return cleaned
 
     row = session.get(AppSetting, REVIEWER_MODEL_SETTINGS_KEY)
@@ -477,6 +857,7 @@ def save_provider_override(
     else:
         row.value_json = existing
     session.flush()
+    clear_backend_settings_cache(db_cache_scope(session))
     return cleaned
 
 
@@ -542,6 +923,7 @@ def save_model_overrides(
     else:
         row.value_json = payload
     session.flush()
+    clear_backend_settings_cache(db_cache_scope(session))
     return payload
 
 
@@ -556,6 +938,7 @@ def clear_backend_override(
         row = session.get(AppSetting, REVIEW_BACKEND_KEY)
         if row is not None:
             session.delete(row)
+    clear_backend_settings_cache(db_cache_scope(session))
 
 
 def clear_model_overrides(session: Session, *, org_id: int | None = None) -> None:
@@ -566,7 +949,9 @@ def clear_model_overrides(session: Session, *, org_id: int | None = None) -> Non
         legacy = session.get(OrgSetting, (org_id, LEGACY_ORG_PROVIDER_SETTINGS_KEY))
         if legacy is not None:
             session.delete(legacy)
+        clear_backend_settings_cache(db_cache_scope(session))
         return
     row = session.get(AppSetting, REVIEWER_MODEL_SETTINGS_KEY)
     if row is not None:
         session.delete(row)
+    clear_backend_settings_cache(db_cache_scope(session))

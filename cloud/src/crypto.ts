@@ -128,3 +128,120 @@ export async function verifyInternalSecret(
   }
   return timingSafeEqualStrings(provided, expected);
 }
+
+const SESSION_COOKIE_NAME = "bisect_session";
+
+export interface VerifiedSessionPayload {
+  login: string;
+  activeOrgId: number | null;
+  orgLogin: string | null;
+}
+
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]!);
+  }
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function base64UrlToUtf8(token: string): string | null {
+  if (!/^[A-Za-z0-9_-]+$/.test(token)) {
+    return null;
+  }
+  const padded =
+    token.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (token.length % 4)) % 4);
+  try {
+    const binary = atob(padded);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new TextDecoder().decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
+function extractCookieValue(cookieHeader: string | null, name: string): string | null {
+  if (!cookieHeader) return null;
+  for (const part of cookieHeader.split(";")) {
+    const eqIdx = part.indexOf("=");
+    if (eqIdx < 0) continue;
+    const k = part.slice(0, eqIdx).trim();
+    if (k === name) {
+      const val = part.slice(eqIdx + 1).trim();
+      return val || null;
+    }
+  }
+  return null;
+}
+
+/**
+ * Verifies the HMAC-SHA256 signed `bisect_session` browser cookie at the edge using
+ * the exact same signing contract as Python `roe_bisect.server.auth.verify_signed_payload`.
+ */
+export async function verifySignedSessionCookie(
+  cookieHeader: string | null,
+  secret: string | undefined,
+  nowSeconds: number = Date.now() / 1000,
+): Promise<VerifiedSessionPayload | null> {
+  const cleanSecret = secret?.trim() ?? "";
+  if (!cleanSecret) return null;
+
+  const rawToken = extractCookieValue(cookieHeader, SESSION_COOKIE_NAME);
+  if (!rawToken) return null;
+
+  const dotIdx = rawToken.indexOf(".");
+  if (dotIdx <= 0 || dotIdx === rawToken.length - 1 || rawToken.indexOf(".", dotIdx + 1) !== -1) {
+    return null;
+  }
+  const encoded = rawToken.slice(0, dotIdx);
+  const providedSig = rawToken.slice(dotIdx + 1);
+
+  const key = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(cleanSecret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode(encoded)));
+  const expectedSig = bytesToBase64Url(mac);
+  if (!(await timingSafeEqualStrings(providedSig, expectedSig))) {
+    return null;
+  }
+
+  const decoded = base64UrlToUtf8(encoded);
+  if (!decoded) return null;
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(decoded);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return null;
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (obj.typ === "mcp") {
+    return null;
+  }
+  const exp = obj.exp;
+  if (typeof exp !== "number" || !Number.isFinite(exp) || exp <= nowSeconds) {
+    return null;
+  }
+  const login = typeof obj.login === "string" ? obj.login.trim() : "";
+  if (!login) {
+    return null;
+  }
+  const rawActiveId = obj.active_org_id;
+  const activeOrgId =
+    typeof rawActiveId === "number" && Number.isInteger(rawActiveId) && rawActiveId > 0
+      ? rawActiveId
+      : null;
+  const orgLogin = typeof obj.org === "string" && obj.org.trim() ? obj.org.trim() : null;
+
+  return { login, activeOrgId, orgLogin };
+}

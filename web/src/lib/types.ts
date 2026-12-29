@@ -1158,8 +1158,14 @@ export interface McpStatusResponse {
   last_seen_at: string | null;
   last_transport: string | null;
   last_tool: string | null;
+  tokens_total?: number;
+  active_token_count?: number;
+  tokens_limit?: number;
+  tokens_offset?: number;
   tokens: McpTokenItem[];
   prereview_count: number;
+  prereviews_limit?: number;
+  prereviews_offset?: number;
   recent_prereviews: LocalPrereviewReceipt[];
   tools: McpToolSummary[];
 }
@@ -1264,12 +1270,15 @@ export interface PullsInboxResponse {
   page: number;
   page_size: number;
   total_pages: number;
+  truncated?: boolean;
   state: "open" | "closed" | "all";
   state_counts: { open: number; closed: number; all: number };
   repos: string[];
   authors: string[];
   active_jobs?: ActiveReviewJob[];
   active_counts?: { running: number; queued: number };
+  recent_runs?: ReviewRunSummary[];
+  runs_total?: number;
   effective_backend?: ReviewerBackend;
   server_time?: string;
 }
@@ -1369,6 +1378,8 @@ export interface PrLiveState {
   additions?: number;
   deletions?: number;
   changed_files_count?: number;
+  checks_total?: number;
+  files_truncated?: boolean;
   checks: PrLiveCheckItem[];
   files: PrLiveFileItem[];
 }
@@ -1554,11 +1565,44 @@ export interface KbLearningDocItem {
   entries: KbLearningEntry[];
 }
 
+export interface RulesRepoOption {
+  id: number;
+  full_name: string;
+  kb_indexed: boolean;
+}
+
 export interface RulesListResponse {
   items: RuleItem[];
+  repositories?: RulesRepoOption[];
   repo_instruction_files?: RepoInstructionFileItem[];
   learnings?: KbLearningDocItem[];
   github_rule_creation_policy?: "admins" | "org_members";
+}
+
+export interface EvalVendorSpec {
+  id: string;
+  display_name: string;
+  known_logins: string[];
+  pricing_model: "per_review" | "per_seat" | "hybrid" | string;
+  default_cost_per_review_usd: number;
+  default_seat_usd_monthly: number | null;
+  pricing_notes: string;
+}
+
+export interface EvalDetectedVendor {
+  vendor: string;
+  display_name: string;
+  runs: number;
+  prs: number;
+  findings: number;
+  pricing_model: string;
+  default_cost_per_review_usd: number;
+  default_seat_usd_monthly: number | null;
+}
+
+export interface EvalVendorsResponse {
+  supported: EvalVendorSpec[];
+  detected: EvalDetectedVendor[];
 }
 
 export interface EvalExperiment {
@@ -1566,6 +1610,8 @@ export interface EvalExperiment {
   ablation: string;
   model: string;
   thinking_level: string;
+  incumbent_vendor?: string;
+  incumbent_vendor_label?: string;
   cases: number;
   avg_recall: number | null;
   false_positive_hits: number;
@@ -1577,9 +1623,153 @@ export interface EvalExperiment {
   avg_anchor_rate: number;
   avg_cache_hit_pct?: number | null;
   avg_cost_usd: number;
+  total_cost_usd?: number;
+  total_judge_cost_usd?: number;
+  total_spend_usd?: number;
   avg_greptile_cost_usd?: number | null;
+  avg_incumbent_cost_usd?: number | null;
   avg_latency_s: number;
   avg_greptile_latency_s?: number | null;
+  avg_incumbent_latency_s?: number | null;
+  max_budget_usd?: number | null;
+  budget_stopped?: boolean;
+  budget_stop_reason?: string | null;
+  cases_skipped_for_budget?: number;
+  estimated_savings_per_pr_usd?: number | null;
+  estimated_savings_pct?: number | null;
+}
+
+export interface EvalExperimentReport {
+  experiment_name: string;
+  dataset_name: string | null;
+  ablation: string;
+  backend: string;
+  model: string;
+  incumbent_vendor: string;
+  incumbent_vendor_label: string;
+  vendors_breakdown: Record<string, number>;
+  execution: {
+    cases_planned: number;
+    cases_run: number;
+    cases_failed: number;
+    cases_skipped_for_budget: number;
+    max_budget_usd: number | null;
+    budget_stopped: boolean;
+    budget_stop_reason: string | null;
+    total_review_cost_usd: number;
+    total_judge_cost_usd: number;
+    total_spend_usd: number;
+    budget_remaining_usd: number | null;
+    budget_utilization_pct: number | null;
+  };
+  quality: {
+    bisect: {
+      total_findings: number;
+      avg_findings_per_pr: number;
+      severity_counts: { P0: number; P1: number; P2: number };
+      security_findings: number;
+      avg_confidence_score: number | null;
+      avg_recall: number | null;
+      matched_ground_truth_bugs: number;
+      total_ground_truth_bugs: number;
+      false_positive_hits: number;
+      extra_likely_real_bugs: number;
+      extra_likely_noise: number;
+      estimated_precision_pct: number | null;
+      avg_valid_anchor_rate: number;
+      avg_cache_hit_pct: number | null;
+    };
+    incumbent: {
+      vendor: string;
+      vendor_label: string;
+      total_findings: number;
+      avg_findings_per_pr: number;
+      severity_counts: { P0: number; P1: number; P2: number };
+      security_findings: number;
+      avg_confidence_score: number | null;
+      addressed_findings: number;
+      dismissed_findings: number;
+      historical_addressed_rate_pct: number | null;
+    };
+    head_to_head: {
+      judged_cases: number;
+      judge_wins: number;
+      judge_ties: number;
+      judge_losses: number;
+      judge_win_rate_pct: number | null;
+      judge_non_loss_rate_pct: number | null;
+      blind_votes_total: number;
+      blind_votes_bisect: number;
+      blind_votes_incumbent: number;
+      blind_votes_tie: number;
+    };
+  };
+  latency: {
+    bisect_avg_s: number;
+    bisect_p50_s: number;
+    bisect_p90_s: number;
+    incumbent_avg_s: number | null;
+    incumbent_p50_s: number | null;
+    incumbent_p90_s: number | null;
+    delta_avg_s: number | null;
+    speedup_factor: number | null;
+  };
+  roi: {
+    assumptions: {
+      monthly_prs: number;
+      team_size: number;
+      reviews_per_pr: number;
+      observed_reviews_per_pr: number | null;
+      pricing_model: "per_review" | "per_seat" | "custom" | string;
+      incumbent_cost_per_review_usd: number;
+      incumbent_seat_usd_monthly: number | null;
+      include_bisect_platform_fee: boolean;
+      bisect_platform_fee_monthly_usd: number;
+      pricing_notes: string;
+    };
+    per_review: {
+      bisect_ai_usd: number;
+      incumbent_usd: number;
+      savings_usd: number;
+      savings_pct: number | null;
+    };
+    per_pr: {
+      bisect_ai_usd: number;
+      bisect_total_usd: number;
+      incumbent_usd: number;
+      savings_usd: number;
+      savings_pct: number | null;
+    };
+    monthly: {
+      bisect_ai_usd: number;
+      bisect_platform_fee_usd: number;
+      bisect_total_usd: number;
+      incumbent_usd: number;
+      savings_usd: number;
+      savings_pct: number | null;
+      self_hosted_savings_usd: number;
+    };
+    annual: {
+      bisect_total_usd: number;
+      incumbent_usd: number;
+      savings_usd: number;
+      savings_pct: number | null;
+      self_hosted_savings_usd: number;
+    };
+  };
+  by_bucket: Array<{
+    bucket: string;
+    cases: number;
+    avg_recall: number | null;
+    judge_wins: number;
+    judge_ties: number;
+    judge_losses: number;
+    bisect_findings: number;
+    incumbent_findings: number;
+    avg_bisect_cost_usd: number;
+    avg_incumbent_cost_usd: number;
+  }>;
+  markdown?: string;
 }
 
 export interface EvalComparisonCase {
@@ -1592,8 +1782,12 @@ export interface EvalComparisonCase {
   pr_url: string;
   head_sha: string;
   trigger_hint: string | null;
+  incumbent_vendor?: string;
+  incumbent_vendor_label?: string;
+  incumbent_bot_login?: string | null;
   confidence_score: number | null;
   greptile_confidence_score: number | null;
+  incumbent_confidence_score?: number | null;
   recall_score: number | null;
   false_positive_hits: number | null;
   valid_anchor_rate: number;
@@ -1602,9 +1796,13 @@ export interface EvalComparisonCase {
   judge_cost_usd: number;
   latency_s: number;
   greptile_cost_usd?: number | null;
+  incumbent_cost_usd?: number | null;
   greptile_model?: string | null;
+  incumbent_model?: string | null;
   greptile_total_rounds?: number | null;
+  incumbent_total_rounds?: number | null;
   greptile_latency_s?: number | null;
+  incumbent_latency_s?: number | null;
   model: string;
   thinking_level: string;
   kb_docs_loaded: string[];
@@ -1633,6 +1831,7 @@ export interface EvalComparisonCase {
     is_resolved?: boolean;
     replies?: Array<{ author?: string; body?: string; disposition?: string }>;
   }>;
+  incumbent_findings?: EvalComparisonCase["greptile_findings"];
   ground_truth: Array<{ kind?: string; path?: string; title?: string; severity?: string }>;
   judge_verdict: "candidate" | "tie" | "baseline" | null;
   judge_summary: string | null;
@@ -1661,7 +1860,10 @@ export interface BlindPair {
 export type KbTier = "micro" | "standard" | "monorepo";
 export type AuditCadence = "off" | "daily" | "weekly";
 export type AutofixMode = "off" | "manual" | "auto";
+export type DeepAuditMode = "off" | "surface_delta" | "weekly_full";
 export type AuditKind = "security" | "ci_tests";
+export type FindingSensitivity = "standard" | "restricted";
+export type VerificationStatus = "static_only" | "code_verified" | "reproduced_in_test" | "refuted";
 export type MergeMethodSetting = "AUTO" | "SQUASH" | "MERGE" | "REBASE";
 
 export interface KbRefreshJob {
@@ -1761,6 +1963,8 @@ export interface RepoSetting {
   test_audit_cadence: AuditCadence;
   security_autofix_mode: AutofixMode;
   test_autofix_mode: AutofixMode;
+  security_deep_audit_mode?: DeepAuditMode;
+  security_sandbox_verify?: boolean;
   latest_kb_job?: KbRefreshJob | null;
   kb_cost_estimate?: KbCostEstimate | null;
   reviews_enabled: boolean;
@@ -1772,6 +1976,8 @@ export interface RepoSetting {
   summary_settings?: RepoSummarySettings;
   routing_rules?: RepoRoutingRule[];
   auto_merge_enabled: boolean;
+  auto_approve_on_5: boolean;
+  auto_approve_admins_only?: boolean;
   auto_merge_max_impact?: "low" | "medium" | "high" | "critical";
   auto_merge_branches?: string[];
   ci_forensics_enabled?: boolean;
@@ -1786,6 +1992,9 @@ export interface RepoSetting {
   auto_merge_opt_in_label: string | null;
   opt_out_labels: string[];
   require_human_paths: string[];
+  pushed_at?: string | null;
+  last_reviewed_at?: string | null;
+  last_activity_at?: string | null;
   last_synced_at: string | null;
 }
 
@@ -1796,6 +2005,8 @@ export interface RepoDefaults {
   test_audit_cadence: AuditCadence;
   security_autofix_mode: AutofixMode;
   test_autofix_mode: AutofixMode;
+  security_deep_audit_mode?: DeepAuditMode;
+  security_sandbox_verify?: boolean;
   reviews_enabled: boolean;
   trigger_mode: "mention" | "push";
   review_drafts: boolean;
@@ -1805,6 +2016,8 @@ export interface RepoDefaults {
   summary_settings?: RepoSummarySettings;
   routing_rules?: RepoRoutingRule[];
   auto_merge_enabled: boolean;
+  auto_approve_on_5: boolean;
+  auto_approve_admins_only?: boolean;
   auto_merge_max_impact?: "low" | "medium" | "high" | "critical";
   auto_merge_branches?: string[];
   ci_forensics_enabled?: boolean;
@@ -1879,6 +2092,10 @@ export interface AuditFindingItem {
   severity: "P0" | "P1" | "P2";
   risk_level: "low" | "medium" | "high";
   reachability: "reachable" | "needs_review" | "unlikely" | "dev_only" | null;
+  sensitivity?: FindingSensitivity;
+  verification_status?: VerificationStatus;
+  asvs_id?: string | null;
+  redacted?: boolean;
   source: string;
   title: string;
   summary: string;
@@ -1920,6 +2137,8 @@ export interface AuditRepoPosture {
   full_name: string;
   cadence: AuditCadence;
   autofix_mode?: AutofixMode;
+  deep_audit_mode?: DeepAuditMode;
+  sandbox_verify?: boolean;
   open_total: number;
   open_p0: number;
   open_p1: number;
@@ -1928,10 +2147,65 @@ export interface AuditRepoPosture {
   in_pr_count: number;
   outdated_count: number;
   vuln_count: number;
+  appsec_count?: number;
+  reproduced_count?: number;
   est_prunable_tests: number;
   est_time_saved_seconds: number;
   latest_run: AuditRunItem | null;
   latest_metrics: Record<string, unknown>;
+  attack_surface_summary?: Record<string, unknown> | null;
+}
+
+export interface AttackSurfaceSample {
+  kind?: string;
+  path?: string;
+  line?: number;
+  symbol?: string;
+  summary?: string;
+  risk_signals?: string[];
+  http_method?: string;
+  route_path?: string;
+  auth_markers?: string[];
+}
+
+export interface AttackSurfaceRepoItem {
+  repo_id: number;
+  repository: string;
+  deep_audit_mode: DeepAuditMode;
+  sandbox_verify: boolean;
+  commit_sha: string | null;
+  scanned_at: string | null;
+  sast_engine: string | null;
+  gitleaks_status: string | null;
+  trivy_status: string | null;
+  files_scanned: number;
+  overall_hash: string | null;
+  counts: Record<string, number>;
+  playbook_hashes: Record<string, string>;
+  deep_audit: Record<string, unknown> | null;
+  sandbox_verify_stats: Record<string, unknown> | null;
+  appsec_open?: number;
+  appsec_p0?: number;
+  appsec_p1?: number;
+  appsec_p2?: number;
+  samples_by_playbook?: Record<string, AttackSurfaceSample[]>;
+  repo_security_spec?: Record<string, unknown> | null;
+}
+
+export interface AttackSurfaceOverviewResponse {
+  totals: {
+    files_scanned: number;
+    routes: number;
+    unauthenticated_routes: number;
+    ssrf_sinks: number;
+    tenant_sinks: number;
+    auth_flows: number;
+    data_exposure_sinks: number;
+    iac_risks: number;
+    appsec_open?: number;
+  };
+  repositories: AttackSurfaceRepoItem[];
+  admin_view: boolean;
 }
 
 export interface AuditWorkflowMetric {
@@ -2029,6 +2303,7 @@ export interface AuditAutofixJobItem {
   completed_at: string | null;
   created_at: string | null;
   updated_at: string | null;
+  redacted?: boolean;
 }
 
 export interface AuditOverviewResponse {
@@ -2036,6 +2311,7 @@ export interface AuditOverviewResponse {
   kpis: Record<string, number | null | undefined>;
   bundles: AuditBundleItem[];
   repositories: AuditRepoPosture[];
+  all_repositories?: Array<{ id: number; full_name: string }>;
   workflows: AuditWorkflowMetric[];
   trends: AuditTrendPoint[];
   recent_runs: AuditRunItem[];

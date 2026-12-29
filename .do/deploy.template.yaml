@@ -64,6 +64,9 @@ spec:
         - key: BISECT_SETUP_TOKEN
           scope: RUN_TIME
           type: SECRET
+        - key: BISECT_INTERNAL_DISPATCH_SECRET
+          scope: RUN_TIME
+          type: SECRET
     - name: web
       image:
         registry_type: GHCR
@@ -81,6 +84,9 @@ spec:
         - key: BISECT_API_INTERNAL_URL
           scope: RUN_TIME
           value: http://api:8000
+        - key: BISECT_INTERNAL_DISPATCH_SECRET
+          scope: RUN_TIME
+          type: SECRET
   ingress:
     rules:
       - component:

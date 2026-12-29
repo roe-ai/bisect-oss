@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -165,6 +166,10 @@ class Settings(BaseSettings):
     agy_sandbox: bool = Field(default=True, alias="BISECT_AGY_SANDBOX")
     # Outer wall-clock safety ceiling; live NDJSON progress watchdogs handle startup/stalls much faster.
     agy_timeout: str = Field(default="15m", alias="BISECT_AGY_TIMEOUT")
+    agy_specialist_timeout: str = Field(default="10m", alias="BISECT_AGY_SPECIALIST_TIMEOUT")
+    specialist_grace_seconds: float = Field(
+        default=120.0, ge=0.0, alias="BISECT_SPECIALIST_GRACE_SECONDS"
+    )
     agy_verifier_timeout: str = Field(default="3m", alias="BISECT_AGY_VERIFIER_TIMEOUT")
     agy_startup_timeout_seconds: float = Field(
         default=45.0, alias="BISECT_AGY_STARTUP_TIMEOUT_SECONDS"
@@ -209,6 +214,7 @@ class Settings(BaseSettings):
     )
     slack_bot_token: str | None = Field(default=None, alias="BISECT_SLACK_BOT_TOKEN")
     slack_signing_secret: str | None = Field(default=None, alias="BISECT_SLACK_SIGNING_SECRET")
+    slack_org_id: int | None = Field(default=None, alias="BISECT_SLACK_ORG_ID")
     sentry_webhook_secret: str | None = Field(default=None, alias="BISECT_SENTRY_WEBHOOK_SECRET")
     datadog_webhook_secret: str | None = Field(default=None, alias="BISECT_DATADOG_WEBHOOK_SECRET")
     oncall_slack_channel: str | None = Field(
@@ -233,8 +239,20 @@ class Settings(BaseSettings):
     max_kb_prompt_chars: int = Field(default=180_000, alias="BISECT_MAX_KB_PROMPT_CHARS")
     enable_semgrep: bool = Field(default=True, alias="BISECT_ENABLE_SEMGREP")
     semgrep_bin: str = Field(default="semgrep", alias="BISECT_SEMGREP_BIN")
+    opengrep_bin: str = Field(default="opengrep", alias="BISECT_OPENGREP_BIN")
+    gitleaks_bin: str = Field(default="gitleaks", alias="BISECT_GITLEAKS_BIN")
+    trivy_bin: str = Field(default="trivy", alias="BISECT_TRIVY_BIN")
     semgrep_configs: str = Field(default="", alias="BISECT_SEMGREP_CONFIGS")
     semgrep_timeout_seconds: float = Field(default=30.0, alias="BISECT_SEMGREP_TIMEOUT_SECONDS")
+    security_deep_audit_enabled: bool = Field(
+        default=True, alias="BISECT_SECURITY_DEEP_AUDIT_ENABLED"
+    )
+    security_deep_audit_max_cost_usd: float = Field(
+        default=1.50, alias="BISECT_SECURITY_DEEP_AUDIT_MAX_COST_USD"
+    )
+    security_sandbox_verify_enabled: bool = Field(
+        default=True, alias="BISECT_SECURITY_SANDBOX_VERIFY_ENABLED"
+    )
     enable_specialist_pass: bool = Field(default=False, alias="BISECT_ENABLE_SPECIALIST_PASS")
 
     # Worker & scheduler cadence
@@ -273,6 +291,9 @@ class Settings(BaseSettings):
         default=16384, ge=0, alias="BISECT_R2_TRACE_OFFLOAD_MIN_BYTES"
     )
     worker_stale_lock_minutes: int = Field(default=20, alias="BISECT_WORKER_STALE_LOCK_MINUTES")
+    worker_max_runtime_minutes: int = Field(
+        default=45, ge=5, alias="BISECT_WORKER_MAX_RUNTIME_MINUTES"
+    )
     worker_max_attempts: int = Field(default=3, alias="BISECT_WORKER_MAX_ATTEMPTS")
     synchronize_debounce_seconds: int = Field(
         default=20, alias="BISECT_SYNCHRONIZE_DEBOUNCE_SECONDS"
@@ -325,6 +346,11 @@ class Settings(BaseSettings):
     # Dashboard session authentication & multi-org / BYOVM setup
     public_domain: str = Field(default="", alias="BISECT_DOMAIN")
     public_url: str = Field(default="http://localhost:3000", alias="BISECT_PUBLIC_URL")
+    trusted_proxy_cidrs: str = Field(
+        default="127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,fc00::/7",
+        alias="BISECT_TRUSTED_PROXY_CIDRS",
+    )
+    trusted_proxy_hops: int = Field(default=1, ge=1, le=10, alias="BISECT_TRUSTED_PROXY_HOPS")
     cf_saas_zone_id: str | None = Field(default=None, alias="BISECT_CF_SAAS_ZONE_ID")
     cf_saas_api_token: str | None = Field(default=None, alias="BISECT_CF_SAAS_API_TOKEN")
     cf_saas_fallback_origin: str = Field(
@@ -358,6 +384,7 @@ class Settings(BaseSettings):
         "oncall_slack_webhook_url",
         "slack_bot_token",
         "slack_signing_secret",
+        "slack_org_id",
         "sentry_webhook_secret",
         "datadog_webhook_secret",
         "oncall_slack_channel",
@@ -403,6 +430,7 @@ class Settings(BaseSettings):
         "github_app_slug",
         "agy_allowed_org_ids",
         "agy_allowed_orgs",
+        "trusted_proxy_cidrs",
         mode="before",
     )
     @classmethod
@@ -561,6 +589,28 @@ class Settings(BaseSettings):
             self.github_app_id
             and (self.github_app_private_key_path or self.normalized_github_app_private_key_pem)
         )
+
+    @property
+    def trusted_proxy_networks(
+        self,
+    ) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+        """Return validated CIDR networks trusted to supply X-Forwarded-* headers."""
+        raw = (self.trusted_proxy_cidrs or "").strip()
+        if not raw or raw.lower() in ("none", "false", "off"):
+            return ()
+        nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+        for token in raw.split(","):
+            entry = token.strip()
+            if not entry:
+                continue
+            try:
+                net = ipaddress.ip_network(entry, strict=False)
+            except ValueError:
+                continue
+            if net.prefixlen == 0:
+                continue
+            nets.append(net)
+        return tuple(nets)
 
     @property
     def auth_enabled(self) -> bool:

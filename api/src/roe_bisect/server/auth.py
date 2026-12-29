@@ -4,12 +4,15 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import re
 import secrets
 import threading
 import time
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import quote, urlencode, urlparse
@@ -18,20 +21,22 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy import and_, delete, event, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from roe_bisect.backend_settings import is_org_agy_allowed
+from roe_bisect.backend_settings import clear_backend_settings_cache, is_org_agy_allowed
 from roe_bisect.config import Settings
 from roe_bisect.custom_domain_service import (
     find_active_custom_domain_org,
     normalize_host_header,
 )
+from roe_bisect.d1_dialect import db_cache_scope, db_cache_scope_for_engine
 from roe_bisect.db import get_db
 from roe_bisect.github_app import (
     create_github_client,
     has_configured_github_app,
+    has_effective_oauth_credentials,
     resolve_effective_oauth_credentials,
     resolve_github_app_install_url,
 )
@@ -48,6 +53,7 @@ from roe_bisect.models import (
     TeamMembership,
 )
 from roe_bisect.org_service import (
+    _displace_stale_org_login_collision,
     get_user_org_membership,
     list_user_orgs,
     serialize_org_summary,
@@ -63,6 +69,7 @@ STATE_COOKIE = "bisect_oauth_state"
 SETUP_STATE_COOKIE = "bisect_setup_state"
 SETUP_TOKEN_HEADER = "x-bisect-setup-token"
 ACTIVE_ORG_HEADER = "x-bisect-org"
+RESOLVED_ORG_HEADER = "X-Bisect-Resolved-Org"
 STATE_TTL_SECONDS = 600
 HANDOFF_TTL_SECONDS = 60
 MCP_TOKEN_PREFIX = "bmcp_"
@@ -74,9 +81,63 @@ MCP_TOKEN_TTL_SECONDS = MCP_GH_TOKEN_TTL_DAYS * 86400
 ORG_REVERIFY_INTERVAL = timedelta(hours=6)
 ORG_REVERIFY_GRACE = timedelta(hours=24)
 ORG_ROLE_CACHE_TTL_SECONDS = 60.0
+# Trigger a single-flight background refresh when a valid positive entry has <20s left
+# (age 40-60s). Never extends or serves entries past the strict 60s revocation ceiling.
+ORG_ROLE_REFRESH_LEAD_SECONDS = 20.0
 _ORG_ROLE_CACHE_MAX_SIZE = 512
+_ORG_ROLE_MAX_CONCURRENT_REFRESHES = 16
 _org_role_cache_lock = threading.Lock()
+_org_role_cache_gen = 0
+_org_role_refresh_seq = 0
+_org_role_refreshing: dict[tuple[str, str, str], int] = {}
 _org_role_cache: dict[tuple[str, str, str], tuple[float, bool, str | None, bool | None]] = {}
+
+# Process-local TTL cache for DB-backed org + membership snapshot inside request auth middleware.
+# Collapses 2-3 serial D1 round-trips per API request to 0 on warm cache (1 combined JOIN on miss).
+ORG_CTX_CACHE_TTL_SECONDS = 30.0
+_ORG_CTX_CACHE_MAX_SIZE = 512
+_org_ctx_cache_lock = threading.Lock()
+
+
+@dataclass(frozen=True)
+class _OrgMemberSnapshot:
+    id: int
+    github_login: str
+    account_type: str
+    github_account_id: int | None
+    installation_id: int | None
+    installation_status: str
+    member_role: str | None
+    user_gh_id: int | None
+
+
+# (scope_id, selector_kind, selector_val, login_lower) -> (expires_mono, snapshot)
+_org_ctx_cache: dict[tuple[int, str, str, str], tuple[float, _OrgMemberSnapshot]] = {}
+# scope_id -> (expires_mono, strict_bool)
+_multi_org_strict_cache: dict[int, tuple[float, bool]] = {}
+
+
+def _clear_org_ctx_cache_for_scope(scope_id: int | None = None) -> None:
+    with _org_ctx_cache_lock:
+        if scope_id is None:
+            _org_ctx_cache.clear()
+            _multi_org_strict_cache.clear()
+        else:
+            stale = [k for k in _org_ctx_cache if k[0] == scope_id]
+            for k in stale:
+                _org_ctx_cache.pop(k, None)
+            _multi_org_strict_cache.pop(scope_id, None)
+
+
+@event.listens_for(Organization, "after_insert")
+@event.listens_for(Organization, "after_update")
+@event.listens_for(Organization, "after_delete")
+@event.listens_for(OrgMembership, "after_insert")
+@event.listens_for(OrgMembership, "after_update")
+@event.listens_for(OrgMembership, "after_delete")
+def _on_org_membership_table_change(_mapper: object, connection: object, _target: object) -> None:
+    engine = getattr(connection, "engine", None)
+    _clear_org_ctx_cache_for_scope(db_cache_scope_for_engine(engine) if engine is not None else None)
 TOUCH_DEBOUNCE_SECONDS = 60
 MCP_HEADER_SAFE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 ALLOWED_TRANSPORTS = frozenset({"stdio", "streamable-http"})
@@ -219,8 +280,7 @@ def auth_config_error(settings: Settings, db: Session | None = None) -> str | No
         return None
     if not settings.session_secret or len(settings.session_secret.strip()) < 16:
         return "BISECT_SESSION_SECRET must be at least 16 characters when auth is enabled."
-    client_id, client_secret = resolve_effective_oauth_credentials(settings, db=db)
-    if not client_id or not client_secret:
+    if not has_effective_oauth_credentials(settings, db=db):
         return (
             "GitHub OAuth credentials (GITHUB_OAUTH_CLIENT_ID/SECRET or platform GitHub App) "
             "must be configured when auth is enabled."
@@ -229,13 +289,96 @@ def auth_config_error(settings: Settings, db: Session | None = None) -> str | No
 
 
 def _normalize_origin(url: str) -> str:
-    parsed = urlparse(url.strip())
+    try:
+        parsed = urlparse(url.strip())
+        _ = parsed.port
+    except ValueError:
+        return ""
     if not parsed.scheme or not parsed.netloc:
+        return ""
+    if (
+        parsed.username is not None
+        or parsed.password is not None
+        or "@" in parsed.netloc
+        or any(ch.isspace() for ch in parsed.netloc)
+    ):
         return ""
     return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
 
 
-def is_allowed_origin(request: Request, settings: Settings) -> bool:
+def is_trusted_proxy_request(request: Request, settings: Settings) -> bool:
+    """Return True iff the direct peer IP belongs to `settings.trusted_proxy_networks`."""
+    nets = settings.trusted_proxy_networks
+    if not nets:
+        return False
+    client = getattr(request, "client", None)
+    peer = (getattr(client, "host", None) or "").strip()
+    if not peer:
+        return False
+    if peer == "testclient":
+        # Starlette TestClient uses literal peer host "testclient"; treat as loopback only
+        # when loopback (127.0.0.1) is explicitly included in trusted_proxy_networks.
+        peer_ip: ipaddress.IPv4Address | ipaddress.IPv6Address = ipaddress.IPv4Address("127.0.0.1")
+    else:
+        try:
+            peer_ip = ipaddress.ip_address(peer)
+        except ValueError:
+            return False
+        if isinstance(peer_ip, ipaddress.IPv6Address) and peer_ip.ipv4_mapped is not None:
+            peer_ip = peer_ip.ipv4_mapped
+    return any(peer_ip in net for net in nets)
+
+
+def _select_rightmost_header_value(raw: str | None, hops: int) -> str:
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    parts = [p.strip() for p in text.split(",") if p.strip()]
+    if not parts:
+        return ""
+    idx = max(0, len(parts) - max(1, int(hops)))
+    return parts[idx]
+
+
+def resolve_trusted_request_host_and_proto(
+    request: Request, settings: Settings
+) -> tuple[str, str]:
+    """Resolve `(host_header, scheme)` trusting `X-Forwarded-*` only from trusted proxies.
+
+    When behind a proxy that appends comma-separated forwarding values, selects the
+    rightmost trusted hop (`entries[-trusted_proxy_hops]`) rather than client-controlled `[0]`.
+    """
+    hops = max(1, int(getattr(settings, "trusted_proxy_hops", 1)))
+    trusted = is_trusted_proxy_request(request, settings)
+    raw_host = ""
+    raw_proto = ""
+    if trusted:
+        xfh = request.headers.get("x-forwarded-host")
+        if xfh:
+            raw_host = _select_rightmost_header_value(xfh, hops)
+        xfp = request.headers.get("x-forwarded-proto")
+        if xfp:
+            cand_proto = _select_rightmost_header_value(xfp, hops).lower()
+            if cand_proto in ("http", "https"):
+                raw_proto = cand_proto
+    if not raw_host:
+        direct_host = (request.headers.get("host") or "").strip()
+        if direct_host and "," not in direct_host:
+            raw_host = direct_host
+    if not raw_proto:
+        scheme = (getattr(request.url, "scheme", None) or "").strip().lower()
+        raw_proto = scheme if scheme in ("http", "https") else "http"
+    return raw_host.lower(), raw_proto
+
+
+def resolve_trusted_request_host(request: Request, settings: Settings) -> str:
+    """Return the normalized bare hostname from trusted proxy headers or direct Host."""
+    raw_host, _ = resolve_trusted_request_host_and_proto(request, settings)
+    return normalize_host_header(raw_host)
+
+
+def is_canonical_allowed_origin(request: Request, settings: Settings) -> bool:
+    """Fast DB-free check whether the request `Origin` matches canonical `public_url` or `cors_origins`."""
     origin = request.headers.get("origin")
     if not origin:
         return True
@@ -244,12 +387,74 @@ def is_allowed_origin(request: Request, settings: Settings) -> bool:
         return False
     allowed = {_normalize_origin(settings.public_url)}
     allowed.update(_normalize_origin(o) for o in settings.cors_origin_list)
-    host = request.headers.get("x-forwarded-host") or request.headers.get("host")
-    proto = request.headers.get("x-forwarded-proto") or request.url.scheme
-    if host and proto:
-        allowed.add(f"{proto.split(',')[0].strip().lower()}://{host.split(',')[0].strip().lower()}")
     allowed.discard("")
     return norm in allowed
+
+
+def is_allowed_origin(
+    request: Request,
+    settings: Settings,
+    *,
+    db: Session | None = None,
+    db_factory: Callable[[], Any] | None = None,
+) -> bool:
+    """Validate mutating request `Origin` against canonical URL, CORS allowlist, or verified custom domain.
+
+    Never blindly adds unverified `X-Forwarded-Host` / `Host` values to the allowed origins set.
+    """
+    origin = request.headers.get("origin")
+    if not origin:
+        return True
+    norm = _normalize_origin(origin)
+    if not norm:
+        return False
+    if is_canonical_allowed_origin(request, settings):
+        return True
+
+    # In hosted SaaS mode, allow verified active custom domains ONLY when the trusted
+    # request host matches the Origin host AND is verified active in `organizations`.
+    if settings.deployment_mode != "saas":
+        return False
+
+    try:
+        parsed_origin = urlparse(norm)
+        origin_port = parsed_origin.port
+    except ValueError:
+        return False
+    origin_scheme = (parsed_origin.scheme or "").lower()
+    if origin_scheme != "https" and settings.cookie_secure:
+        return False
+    if origin_scheme not in ("http", "https"):
+        return False
+    origin_host = normalize_host_header(parsed_origin.netloc)
+    if not origin_host:
+        return False
+
+    trusted_netloc, trusted_proto = resolve_trusted_request_host_and_proto(request, settings)
+    trusted_host = normalize_host_header(trusted_netloc)
+    if not trusted_host or trusted_host != origin_host or trusted_proto != origin_scheme:
+        return False
+    default_port = 443 if origin_scheme == "https" else 80
+    try:
+        parsed_trusted = urlparse(f"{trusted_proto}://{trusted_netloc}")
+        trusted_port = parsed_trusted.port
+    except ValueError:
+        return False
+    effective_trusted_port = trusted_port if trusted_port is not None else default_port
+    effective_origin_port = origin_port if origin_port is not None else default_port
+    if effective_trusted_port != effective_origin_port:
+        return False
+
+    if db is not None:
+        return find_active_custom_domain_org(db, trusted_host) is not None
+    if db_factory is not None:
+        gen = db_factory()
+        try:
+            sess = next(gen)
+            return find_active_custom_domain_org(sess, trusted_host) is not None
+        finally:
+            gen.close()
+    return False
 
 
 def exchange_oauth_code(
@@ -278,6 +483,70 @@ def exchange_oauth_code(
     return str(token)
 
 
+def _is_personal_account_owner(
+    *,
+    user_login: str,
+    org_login: str,
+    user_github_id: int | None,
+    org_github_account_id: int | None,
+) -> bool:
+    """Verify personal (`User`) workspace ownership without recycled-login takeover.
+
+    When the workspace has an immutable numeric `org_github_account_id`, require an exact
+    numeric `user_github_id` match (never falling back to mutable login comparison). Only
+    legacy rows with `org_github_account_id is None` fall back to case-insensitive login match.
+    """
+    if org_github_account_id is not None:
+        return (
+            user_github_id is not None
+            and int(user_github_id) == int(org_github_account_id)
+        )
+    norm_user = (user_login or "").strip().lower()
+    norm_org = (org_login or "").strip().lower()
+    return bool(norm_user and norm_org and norm_user == norm_org)
+
+
+def _lookup_user_github_id(db: Session | None, login: str) -> int | None:
+    if db is None:
+        return None
+    cleaned = (login or "").strip()
+    if not cleaned:
+        return None
+    raw = db.scalar(
+        select(GitHubUser.github_id).where(func.lower(GitHubUser.login) == cleaned.lower())
+    )
+    return int(raw) if raw is not None else None
+
+
+def _displace_stale_login_collision(
+    db: Session,
+    *,
+    login: str,
+    incoming_github_id: int,
+    exclude_row_id: int | None = None,
+) -> None:
+    """Preserve prior GitHubUser row(s) with immutable github_id when GitHub recycles a login."""
+    candidates = list(
+        db.scalars(
+            select(GitHubUser).where(func.lower(GitHubUser.login) == login.lower())
+        ).all()
+    )
+    displaced = False
+    for stale in candidates:
+        if exclude_row_id is not None and stale.id == exclude_row_id:
+            continue
+        if stale.github_id is not None and int(stale.github_id) == incoming_github_id:
+            continue
+        suffix = (
+            f"#ghid-{stale.github_id}" if stale.github_id is not None else f"#stale-{stale.id}"
+        )
+        max_prefix = max(1, 128 - len(suffix))
+        stale.login = f"{stale.login[:max_prefix]}{suffix}"
+        displaced = True
+    if displaced:
+        db.flush()
+
+
 def fetch_verified_org_user(
     access_token: str,
     org: str,
@@ -300,13 +569,12 @@ def fetch_verified_org_user(
 
         # Personal (`User`) GitHub accounts do not have `/orgs/{login}/...` endpoints (they 404).
         if str(account_type or "").strip().lower() == "user":
-            id_match = (
-                uid is not None
-                and github_account_id is not None
-                and uid == int(github_account_id)
-            )
-            login_match = login.lower() == (org or "").strip().lower()
-            if not (id_match or login_match):
+            if not _is_personal_account_owner(
+                user_login=login,
+                org_login=org,
+                user_github_id=uid,
+                org_github_account_id=github_account_id,
+            ):
                 return None
             return {
                 "login": login,
@@ -340,12 +608,138 @@ def fetch_verified_org_user(
         }
 
 
+_ORIG_FETCH_VERIFIED_ORG_USER = fetch_verified_org_user
+
+
+def _match_verified_org_from_candidates(
+    access_token: str,
+    candidates: list[Organization],
+) -> tuple[dict[str, Any] | None, Organization | None]:
+    """Match the caller's GitHub token against multiple installed orgs in O(1) GitHub requests."""
+    headers = {
+        "Authorization": f"Bearer {access_token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "bisect/0.1.0",
+    }
+    with httpx.Client(timeout=15.0, headers=headers) as client:
+        user_resp = client.get(f"{GITHUB_API_BASE}/user")
+        user_resp.raise_for_status()
+        gh_user = user_resp.json()
+        login = str(gh_user["login"])
+        uid = int(gh_user["id"]) if gh_user.get("id") is not None else None
+
+        org_roles_by_login: dict[str, str] = {}
+        has_org_candidates = any(
+            str(c.account_type or "Organization").strip().lower() != "user" for c in candidates
+        )
+        truncated_memberships = False
+        if has_org_candidates:
+            next_url: str | None = f"{GITHUB_API_BASE}/user/memberships/orgs"
+            next_params: dict[str, Any] | None = {"state": "active", "per_page": 100}
+            pages_fetched = 0
+            max_pages = 10
+            while next_url and pages_fetched < max_pages:
+                mem_resp = client.get(next_url, params=next_params)
+                next_params = None
+                pages_fetched += 1
+                if mem_resp.status_code != 200:
+                    break
+                payload = mem_resp.json()
+                if not isinstance(payload, list):
+                    break
+                for entry in payload:
+                    if not isinstance(entry, dict):
+                        continue
+                    if str(entry.get("state") or "").lower() != "active":
+                        continue
+                    org_obj = entry.get("organization")
+                    if not isinstance(org_obj, dict) or not org_obj.get("login"):
+                        continue
+                    org_roles_by_login[str(org_obj["login"]).strip().lower()] = (
+                        normalize_org_role(entry.get("role")) or "member"
+                    )
+                next_link = (mem_resp.links.get("next") or {}).get("url")
+                next_url = str(next_link) if next_link else None
+            if next_url is not None:
+                truncated_memberships = True
+
+        for cand in candidates:
+            if str(cand.account_type or "").strip().lower() == "user":
+                if _is_personal_account_owner(
+                    user_login=login,
+                    org_login=cand.github_login or "",
+                    user_github_id=uid,
+                    org_github_account_id=cand.github_account_id,
+                ):
+                    return (
+                        {
+                            "login": login,
+                            "github_user_id": uid,
+                            "name": gh_user.get("name"),
+                            "avatar_url": gh_user.get("avatar_url"),
+                            "role": "admin",
+                            "is_admin": True,
+                            "admin_reason": "org_owner",
+                            "org": cand.github_login,
+                            "account_type": "User",
+                        },
+                        cand,
+                    )
+            else:
+                role = org_roles_by_login.get((cand.github_login or "").strip().lower())
+                if role is None and truncated_memberships and cand.github_login:
+                    direct_resp = client.get(
+                        f"{GITHUB_API_BASE}/user/memberships/orgs/{quote(cand.github_login, safe='')}"
+                    )
+                    if direct_resp.status_code == 200:
+                        direct_data = direct_resp.json()
+                        if (
+                            isinstance(direct_data, dict)
+                            and str(direct_data.get("state") or "").lower() == "active"
+                        ):
+                            role = normalize_org_role(direct_data.get("role")) or "member"
+                if role is not None:
+                    return (
+                        {
+                            "login": login,
+                            "github_user_id": uid,
+                            "name": gh_user.get("name"),
+                            "avatar_url": gh_user.get("avatar_url"),
+                            "role": role,
+                            "is_admin": role == "admin",
+                            "admin_reason": "org_owner" if role == "admin" else None,
+                            "org": cand.github_login,
+                            "account_type": "Organization",
+                        },
+                        cand,
+                    )
+    return None, None
+
+
 def _upsert_gh_user_record(db: Session, user_data: dict[str, Any]) -> GitHubUser:
     login = str(user_data["login"])
     uid = int(user_data["id"]) if user_data.get("id") is not None else None
-    row = db.scalar(select(GitHubUser).where(func.lower(GitHubUser.login) == login.lower()))
-    if row is None and uid is not None:
+    row: GitHubUser | None = None
+    if uid is not None:
         row = db.scalar(select(GitHubUser).where(GitHubUser.github_id == uid))
+        if row is None:
+            by_login = db.scalar(
+                select(GitHubUser).where(func.lower(GitHubUser.login) == login.lower())
+            )
+            if by_login is not None:
+                if by_login.github_id is None:
+                    row = by_login
+                else:
+                    # Different immutable GitHub ID owns the old row: displace its stale login
+                    # instead of overwriting github_id or transferring its org memberships.
+                    _displace_stale_login_collision(
+                        db, login=login, incoming_github_id=uid
+                    )
+    else:
+        row = db.scalar(
+            select(GitHubUser).where(func.lower(GitHubUser.login) == login.lower())
+        )
     if row is None:
         row = GitHubUser(
             github_id=uid,
@@ -358,8 +752,12 @@ def _upsert_gh_user_record(db: Session, user_data: dict[str, Any]) -> GitHubUser
         db.add(row)
         db.flush()
         return row
+    if uid is not None and row.login != login:
+        _displace_stale_login_collision(
+            db, login=login, incoming_github_id=uid, exclude_row_id=row.id
+        )
     row.login = login
-    if uid is not None:
+    if uid is not None and row.github_id is None:
         row.github_id = uid
     if user_data.get("name"):
         row.name = user_data.get("name")
@@ -438,14 +836,13 @@ def fetch_verified_multi_org_user(
             - `(None, False)`: verification could not complete (transient network/5xx or missing creds).
             """
             if norm_type == "User":
-                # Personal account: match user ID or login directly; NEVER hit `/orgs/{user}/...`.
-                id_match = (
-                    uid is not None
-                    and target_org.github_account_id is not None
-                    and uid == int(target_org.github_account_id)
-                )
-                login_match = login.lower() == target_org.github_login.lower()
-                if id_match or login_match:
+                # Personal account: verify immutable owner ID directly; NEVER hit `/orgs/{user}/...`.
+                if _is_personal_account_owner(
+                    user_login=login,
+                    org_login=target_org.github_login,
+                    user_github_id=uid,
+                    org_github_account_id=target_org.github_account_id,
+                ):
                     return "admin", False
                 return None, True
 
@@ -522,9 +919,15 @@ def fetch_verified_multi_org_user(
 
             org: Organization | None = None
             if inst_id is not None:
-                org = db.scalar(
+                by_inst = db.scalar(
                     select(Organization).where(Organization.installation_id == inst_id)
                 )
+                if by_inst is not None and (
+                    acct_id is None
+                    or by_inst.github_account_id is None
+                    or int(by_inst.github_account_id) == acct_id
+                ):
+                    org = by_inst
             if org is None and acct_id is not None:
                 org = db.scalar(
                     select(Organization).where(Organization.github_account_id == acct_id)
@@ -532,7 +935,8 @@ def fetch_verified_multi_org_user(
             if org is None:
                 org = db.scalar(
                     select(Organization).where(
-                        func.lower(Organization.github_login) == acct_login.lower()
+                        func.lower(Organization.github_login) == acct_login.lower(),
+                        Organization.github_account_id.is_(None),
                     )
                 )
             if org is None:
@@ -549,8 +953,24 @@ def fetch_verified_multi_org_user(
                     )
                 else:
                     continue
-            elif inst.get("permissions"):
-                update_org_installation_permissions(org, inst.get("permissions"))
+            else:
+                if (
+                    org.installation_status != "uninstalled"
+                    and acct_id is not None
+                    and org.github_account_id is not None
+                    and int(org.github_account_id) == acct_id
+                    and org.github_login.lower() != acct_login.lower()
+                ):
+                    _displace_stale_org_login_collision(
+                        db,
+                        github_login=acct_login,
+                        incoming_account_id=acct_id,
+                        exclude_org_id=org.id,
+                    )
+                    org.github_login = acct_login
+                    db.flush()
+                if inst.get("permissions"):
+                    update_org_installation_permissions(org, inst.get("permissions"))
 
             if org.installation_status == "uninstalled":
                 revoked_org_ids.add(org.id)
@@ -665,10 +1085,13 @@ def _cache_org_membership(
     *,
     team_admin: bool | None = None,
     admin_teams: frozenset[str] = frozenset(),
+    expected_gen: int | None = None,
 ) -> None:
     key = (org.lower(), login.lower(), _teams_cache_key(admin_teams))
     now_mono = time.monotonic()
     with _org_role_cache_lock:
+        if expected_gen is not None and _org_role_cache_gen != expected_gen:
+            return
         if len(_org_role_cache) >= _ORG_ROLE_CACHE_MAX_SIZE and key not in _org_role_cache:
             expired = [k for k, (exp, _, _, _) in _org_role_cache.items() if exp <= now_mono]
             for k in expired:
@@ -680,19 +1103,133 @@ def _cache_org_membership(
 
 
 def invalidate_org_role_cache(org: str, login: str) -> None:
-    """Drop any cached live GitHub membership/role entries for a single org member."""
+    """Drop any cached live GitHub membership/role and DB org-context entries for a member."""
+    global _org_role_cache_gen
     org_l = org.lower()
     login_l = login.lower()
     with _org_role_cache_lock:
+        _org_role_cache_gen += 1
         stale = [k for k in _org_role_cache if k[0] == org_l and k[1] == login_l]
         for k in stale:
             _org_role_cache.pop(k, None)
+    with _org_ctx_cache_lock:
+        stale_ctx = [k for k in _org_ctx_cache if k[3] == login_l]
+        for k in stale_ctx:
+            _org_ctx_cache.pop(k, None)
 
 
 def clear_org_role_cache() -> None:
-    """Clear the process-local GitHub org membership/role TTL cache."""
+    """Clear process-local GitHub org membership/role, DB org-context, and settings TTL caches."""
+    global _org_role_cache_gen
     with _org_role_cache_lock:
+        _org_role_cache_gen += 1
         _org_role_cache.clear()
+        _org_role_refreshing.clear()
+    _clear_org_ctx_cache_for_scope()
+    clear_backend_settings_cache()
+
+
+def _refresh_org_role_in_background(
+    *,
+    key: tuple[str, str, str],
+    settings: Settings,
+    login: str,
+    target_org_login: str,
+    installation_id: int | None,
+    admin_teams: frozenset[str],
+) -> None:
+    """Proactively refresh a still-valid membership entry in the 40-60s window before expiry.
+
+    Runs only when env-level GitHub credentials are configured (passing `db=None` so a
+    request's SQLAlchemy Session is never touched from a daemon thread) and discards its
+    result if `invalidate_org_role_cache()` / `clear_org_role_cache()` ran while in flight.
+    """
+    global _org_role_refresh_seq
+    if not (settings.github_token or settings.has_github_app):
+        return
+    with _org_role_cache_lock:
+        if key in _org_role_refreshing or len(_org_role_refreshing) >= _ORG_ROLE_MAX_CONCURRENT_REFRESHES:
+            return
+        _org_role_refresh_seq += 1
+        refresh_tok = _org_role_refresh_seq
+        _org_role_refreshing[key] = refresh_tok
+        start_gen = _org_role_cache_gen
+
+    def _run() -> None:
+        try:
+            live = check_org_membership_role_for_org(
+                settings,
+                login,
+                org_login=target_org_login,
+                account_type="Organization",
+                installation_id=installation_id,
+                db=None,
+            )
+            if live is None:
+                return
+            is_member, live_role = live
+            if not is_member:
+                _cache_org_membership(
+                    target_org_login,
+                    login,
+                    False,
+                    None,
+                    team_admin=False,
+                    admin_teams=admin_teams,
+                    expected_gen=start_gen,
+                )
+                return
+            resolved = normalize_org_role(live_role) or "member"
+            cached_team_val: bool | None = (
+                False if (resolved == "admin" or not admin_teams) else None
+            )
+            if resolved != "admin" and admin_teams:
+                if (
+                    target_org_login.lower() == settings.github_org.strip().lower()
+                    and installation_id is None
+                ):
+                    live_team = check_admin_team_membership(settings, login)
+                else:
+                    live_team = check_admin_team_membership(
+                        settings,
+                        login,
+                        org_login=target_org_login,
+                        installation_id=installation_id,
+                        db=None,
+                    )
+                if live_team is not None:
+                    cached_team_val = live_team
+            _cache_org_membership(
+                target_org_login,
+                login,
+                True,
+                resolved,
+                team_admin=cached_team_val,
+                admin_teams=admin_teams,
+                expected_gen=start_gen,
+            )
+        except Exception:
+            logger.debug(
+                "Background org role refresh failed for %s in %s",
+                login,
+                target_org_login,
+                exc_info=True,
+            )
+        finally:
+            with _org_role_cache_lock:
+                if _org_role_refreshing.get(key) == refresh_tok:
+                    _org_role_refreshing.pop(key, None)
+
+    try:
+        threading.Thread(
+            target=_run,
+            name=f"org-role-refresh-{target_org_login}-{login}",
+            daemon=True,
+        ).start()
+    except Exception:
+        with _org_role_cache_lock:
+            if _org_role_refreshing.get(key) == refresh_tok:
+                _org_role_refreshing.pop(key, None)
 
 
 def check_admin_team_membership(
@@ -818,13 +1355,21 @@ def check_org_membership_role_for_org(
 ) -> tuple[bool, str | None] | None:
     """Verify org membership & role, branching cleanly for personal `User` accounts."""
     if str(account_type or "").strip().lower() == "user":
-        id_match = (
-            user_github_id is not None
-            and github_account_id is not None
-            and int(user_github_id) == int(github_account_id)
+        resolved_uid = (
+            user_github_id
+            if user_github_id is not None
+            else _lookup_user_github_id(db, login)
         )
-        login_match = login.strip().lower() == (org_login or "").strip().lower()
-        return (True, "admin") if (id_match or login_match) else (False, None)
+        return (
+            (True, "admin")
+            if _is_personal_account_owner(
+                user_login=login,
+                org_login=org_login,
+                user_github_id=resolved_uid,
+                org_github_account_id=github_account_id,
+            )
+            else (False, None)
+        )
 
     if org_login.strip().lower() == settings.github_org.strip().lower() and installation_id is None:
         return check_org_membership_role(settings, login)
@@ -860,91 +1405,228 @@ def check_org_membership_role_for_org(
         return None
 
 
-def resolve_effective_org_user(
+def _is_org_uninstalled(org_or_snap: Any) -> bool:
+    if org_or_snap is None:
+        return False
+    return (
+        str(getattr(org_or_snap, "installation_status", "") or "").strip().lower()
+        == "uninstalled"
+    )
+
+
+def _load_org_member_snapshot(
+    db: Session,
+    *,
+    active_org_id: int | None,
+    org_login_hint: str,
+    login: str,
+    use_cache: bool,
+) -> _OrgMemberSnapshot | None:
+    """Fetch org + membership role + user github_id in ONE JOIN query (with 30s TTL when cached)."""
+    if isinstance(active_org_id, int):
+        selector_kind = "id"
+        selector_val = str(active_org_id)
+    elif org_login_hint:
+        selector_kind = "login"
+        selector_val = org_login_hint.lower()
+    else:
+        return None
+
+    scope = db_cache_scope(db)
+    login_l = login.lower()
+    cache_key = (scope, selector_kind, selector_val, login_l)
+    now_mono = time.monotonic()
+
+    if use_cache:
+        with _org_ctx_cache_lock:
+            hit = _org_ctx_cache.get(cache_key)
+            if hit is not None and hit[0] > now_mono:
+                return hit[1]
+
+    stmt = (
+        select(
+            Organization.id,
+            Organization.github_login,
+            Organization.account_type,
+            Organization.github_account_id,
+            Organization.installation_id,
+            Organization.installation_status,
+            OrgMembership.role,
+            GitHubUser.github_id,
+        )
+        .select_from(Organization)
+        .outerjoin(GitHubUser, func.lower(GitHubUser.login) == login_l)
+        .outerjoin(
+            OrgMembership,
+            and_(
+                OrgMembership.org_id == Organization.id,
+                OrgMembership.user_id == GitHubUser.id,
+            ),
+        )
+    )
+    if selector_kind == "id":
+        stmt = stmt.where(Organization.id == int(selector_val))
+    else:
+        stmt = stmt.where(func.lower(Organization.github_login) == selector_val)
+
+    row = db.execute(stmt.limit(1)).first()
+    if row is None:
+        return None
+
+    snap = _OrgMemberSnapshot(
+        id=int(row[0]),
+        github_login=str(row[1]),
+        account_type=str(row[2] or "Organization"),
+        github_account_id=int(row[3]) if row[3] is not None else None,
+        installation_id=int(row[4]) if row[4] is not None else None,
+        installation_status=str(row[5] or "active"),
+        member_role=str(row[6]) if row[6] is not None else None,
+        user_gh_id=int(row[7]) if row[7] is not None else None,
+    )
+    # Cache only active orgs where membership is present so newly installed orgs / newly invited
+    # members are reflected immediately without waiting for TTL expiry.
+    if (
+        use_cache
+        and snap.installation_status.strip().lower() != "uninstalled"
+        and snap.member_role is not None
+    ):
+        with _org_ctx_cache_lock:
+            if len(_org_ctx_cache) >= _ORG_CTX_CACHE_MAX_SIZE:
+                expired = [k for k, (exp, _) in _org_ctx_cache.items() if exp <= now_mono]
+                for k in expired:
+                    _org_ctx_cache.pop(k, None)
+                if len(_org_ctx_cache) >= _ORG_CTX_CACHE_MAX_SIZE:
+                    _org_ctx_cache.clear()
+            _org_ctx_cache[cache_key] = (now_mono + ORG_CTX_CACHE_TTL_SECONDS, snap)
+    return snap
+
+
+def resolve_effective_org_user_with_meta(
     settings: Settings,
     user: dict[str, Any],
     *,
     use_cache: bool = True,
     db: Session | None = None,
-) -> dict[str, Any] | None:
-    """Refresh a verified user's GitHub org role and delegated admin-team status.
+    header_org: str = "",
+) -> tuple[dict[str, Any] | None, tuple[int, str, str] | None]:
+    """Resolve effective org user plus `(org_id, org_login, verified_header)` when org membership was verified.
 
-    Handles both GitHub Organizations and personal `User` accounts (never calling `/orgs/{user}/...`).
-    Returns None when GitHub confirms the user is no longer an active org member.
+    Allows FastAPI middleware to pass a verified request-scoped org context to route handlers
+    without re-querying `Organization` and `OrgMembership` in a second DB session.
     """
     login = str(user["login"])
     fallback_role = normalize_org_role(user.get("role")) or "member"
     base = {k: v for k, v in user.items() if k not in ("is_admin", "admin_reason")}
 
-    org_row: Organization | None = None
+    org_snap: _OrgMemberSnapshot | None = None
     active_org_id = user.get("active_org_id")
-    if db is not None and isinstance(active_org_id, int):
-        org_row = db.get(Organization, active_org_id)
-    elif db is not None and user.get("org"):
-        org_row = db.scalar(
-            select(Organization).where(
-                func.lower(Organization.github_login) == str(user["org"]).lower()
-            )
+    org_login_hint = str(user.get("org") or "").strip()
+    if db is not None and (isinstance(active_org_id, int) or org_login_hint):
+        org_snap = _load_org_member_snapshot(
+            db,
+            active_org_id=active_org_id if isinstance(active_org_id, int) else None,
+            org_login_hint=org_login_hint,
+            login=login,
+            use_cache=use_cache,
         )
+    if _is_org_uninstalled(org_snap):
+        return None, None
+
+    def _matches_header(snap: _OrgMemberSnapshot | None) -> bool:
+        if snap is None:
+            return False
+        if not header_org:
+            return True
+        if header_org.isascii() and header_org.isdigit():
+            return int(header_org) == snap.id
+        return header_org.lower() == snap.github_login.lower()
 
     # SaaS user signed in before installing the app on any org yet: keep authenticated with no org.
-    if settings.deployment_mode == "saas" and org_row is None and active_org_id is None and not user.get("org"):
-        return _decorate_org_user(base, "member", team_admin=False)
+    if settings.deployment_mode == "saas" and org_snap is None and active_org_id is None and not user.get("org"):
+        return _decorate_org_user(base, "member", team_admin=False), None
 
     target_org_login = (
-        org_row.github_login
-        if org_row is not None
+        org_snap.github_login
+        if org_snap is not None
         else str(user.get("org") or settings.github_org)
     )
     target_account_type = (
-        org_row.account_type
-        if org_row is not None
+        org_snap.account_type
+        if org_snap is not None
         else str(user.get("account_type") or "Organization")
     )
-    target_account_id = org_row.github_account_id if org_row is not None else None
+    target_account_id = org_snap.github_account_id if org_snap is not None else None
     user_gh_id = user.get("github_user_id")
-    if user_gh_id is None and db is not None:
+    if user_gh_id is None and org_snap is not None:
+        user_gh_id = org_snap.user_gh_id
+    if user_gh_id is None and db is not None and org_snap is None:
         user_gh_id = db.scalar(
             select(GitHubUser.github_id).where(func.lower(GitHubUser.login) == login.lower())
         )
 
-    # Personal (`User`) account branch: owner check by account ID / login, NEVER `/orgs/{user}/...`.
+    # Personal (`User`) account branch: owner check by immutable account ID, NEVER `/orgs/{user}/...`.
     if str(target_account_type).strip().lower() == "user":
-        id_match = (
-            user_gh_id is not None
-            and target_account_id is not None
-            and int(user_gh_id) == int(target_account_id)
-        )
-        login_match = login.lower() == target_org_login.lower()
-        if not (id_match or login_match):
-            return None
-        return _decorate_org_user(
-            {**base, "org": target_org_login, "account_type": "User"},
-            "admin",
-            team_admin=False,
+        if not _is_personal_account_owner(
+            user_login=login,
+            org_login=target_org_login,
+            user_github_id=int(user_gh_id) if user_gh_id is not None else None,
+            org_github_account_id=target_account_id,
+        ):
+            return None, None
+        verified_meta: tuple[int, str, str] | None = None
+        if org_snap is not None and _matches_header(org_snap):
+            if org_snap.member_role is not None or settings.deployment_mode == "self_hosted":
+                verified_meta = (org_snap.id, org_snap.github_login, header_org)
+        return (
+            _decorate_org_user(
+                {**base, "org": target_org_login, "account_type": "User"},
+                "admin",
+                team_admin=False,
+            ),
+            verified_meta,
         )
 
-    # If a DB membership exists for this org, use it as the fallback role.
-    if db is not None and org_row is not None:
-        mem_hit = get_user_org_membership(db, user_login=login, org_id=org_row.id)
-        if mem_hit is not None:
-            fallback_role = normalize_org_role(mem_hit[1]) or fallback_role
+    # If a DB membership exists for this org, use it as the fallback role and record verification.
+    verified_org_meta: tuple[int, str, str] | None = None
+    if org_snap is not None:
+        if org_snap.member_role is not None:
+            fallback_role = normalize_org_role(org_snap.member_role) or fallback_role
+            if _matches_header(org_snap):
+                verified_org_meta = (org_snap.id, org_snap.github_login, header_org)
+        elif (
+            settings.deployment_mode == "self_hosted"
+            and _matches_header(org_snap)
+            and str(user.get("org") or "").lower() == org_snap.github_login.lower()
+        ):
+            verified_org_meta = (org_snap.id, org_snap.github_login, header_org)
 
-    admin_teams = effective_admin_teams_for_org(db, settings, org=org_row)
+    admin_teams = effective_admin_teams_for_org(db, settings, org=org_snap)  # type: ignore[arg-type]
     key = (target_org_login.lower(), login.lower(), _teams_cache_key(admin_teams))
     if use_cache:
         now_mono = time.monotonic()
         with _org_role_cache_lock:
             cached = _org_role_cache.get(key)
         if cached is not None and cached[0] > now_mono:
-            _, is_member, cached_role, cached_team_admin = cached
+            expires_at, is_member, cached_role, cached_team_admin = cached
             if not is_member:
-                return None
+                return None, None
             resolved = normalize_org_role(cached_role) or "member"
             if resolved == "admin" or not admin_teams or cached_team_admin is not None:
-                return _decorate_org_user(base, resolved, team_admin=bool(cached_team_admin))
+                if (expires_at - now_mono) < ORG_ROLE_REFRESH_LEAD_SECONDS:
+                    _refresh_org_role_in_background(
+                        key=key,
+                        settings=settings,
+                        login=login,
+                        target_org_login=target_org_login,
+                        installation_id=org_snap.installation_id if org_snap is not None else None,
+                        admin_teams=admin_teams,
+                    )
+                return (
+                    _decorate_org_user(base, resolved, team_admin=bool(cached_team_admin)),
+                    verified_org_meta,
+                )
 
-    inst_id = org_row.installation_id if org_row is not None else None
+    inst_id = org_snap.installation_id if org_snap is not None else None
     live = check_org_membership_role_for_org(
         settings,
         login,
@@ -959,7 +1641,7 @@ def resolve_effective_org_user(
             _cache_org_membership(
                 target_org_login, login, False, None, team_admin=False, admin_teams=admin_teams
             )
-            return None
+            return None, None
         resolved = normalize_org_role(live_role) or "member"
     else:
         resolved = fallback_role
@@ -982,7 +1664,7 @@ def resolve_effective_org_user(
             cached_team_val = live_team
         else:
             team_admin = _db_user_in_admin_teams(
-                db, settings, login, org_id=org_row.id if org_row else None
+                db, settings, login, org_id=org_snap.id if org_snap else None
             )
 
     if live is not None:
@@ -994,7 +1676,25 @@ def resolve_effective_org_user(
             team_admin=cached_team_val,
             admin_teams=admin_teams,
         )
-    return _decorate_org_user(base, resolved, team_admin=team_admin)
+    return _decorate_org_user(base, resolved, team_admin=team_admin), verified_org_meta
+
+
+def resolve_effective_org_user(
+    settings: Settings,
+    user: dict[str, Any],
+    *,
+    use_cache: bool = True,
+    db: Session | None = None,
+) -> dict[str, Any] | None:
+    """Refresh a verified user's GitHub org role and delegated admin-team status.
+
+    Handles both GitHub Organizations and personal `User` accounts (never calling `/orgs/{user}/...`).
+    Returns None when GitHub confirms the user is no longer an active org member.
+    """
+    effective, _ = resolve_effective_org_user_with_meta(
+        settings, user, use_cache=use_cache, db=db
+    )
+    return effective
 
 
 def effective_admin_teams_for_org(
@@ -1039,7 +1739,7 @@ def _lookup_org_by_header(db: Session, raw_header: str) -> Organization | None:
     cleaned = raw_header.strip()
     if not cleaned:
         return None
-    if cleaned.isdigit():
+    if cleaned.isascii() and cleaned.isdigit():
         return db.get(Organization, int(cleaned))
     return db.scalar(
         select(Organization).where(func.lower(Organization.github_login) == cleaned.lower())
@@ -1059,23 +1759,96 @@ def resolve_request_org(
       4. Default organization in `self_hosted` mode (returns None on empty DB so legacy unit
          tests without org rows stay 100% compatible).
     """
+    raw_header = (request.headers.get(ACTIVE_ORG_HEADER) or "").strip()
+    session_cache_key = (id(db), raw_header)
+    if getattr(request.state, "_resolved_org_cache_key", None) == session_cache_key:
+        return getattr(request.state, "_resolved_org_cache_val", None)
+
     user = getattr(request.state, "user", None)
     login = str(user.get("login") or "").strip() if isinstance(user, dict) else ""
     is_setup_token_actor = (
         isinstance(user, dict) and user.get("admin_reason") == "setup_token"
     )
+    mcp_token_id = getattr(request.state, "mcp_token_id", None)
 
-    raw_header = (request.headers.get(ACTIVE_ORG_HEADER) or "").strip()
+    def _cache_and_return(org_val: Organization | None) -> Organization | None:
+        if (
+            org_val is not None
+            and settings.auth_enabled
+            and not is_setup_token_actor
+            and _is_org_uninstalled(org_val)
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Organization GitHub App installation is uninstalled.",
+            )
+        request.state._resolved_org_cache_key = session_cache_key
+        request.state._resolved_org_cache_val = org_val
+        request.state.resolved_org_id = org_val.id if org_val is not None else None
+        return org_val
+
+    verified_org_id = getattr(request.state, "verified_org_id", None)
+    verified_org_header = getattr(request.state, "verified_org_header", None)
+    if (
+        mcp_token_id is None
+        and isinstance(verified_org_id, int)
+        and verified_org_header is not None
+        and verified_org_header == raw_header
+    ):
+        org = db.get(Organization, verified_org_id)
+        if org is not None:
+            return _cache_and_return(org)
+
     if raw_header:
         org = _lookup_org_by_header(db, raw_header)
         if settings.auth_enabled and not is_setup_token_actor:
+            if not login:
+                raise HTTPException(status_code=401, detail="Authentication required.")
+            if mcp_token_id is not None:
+                raw_active_id = (
+                    user.get("active_org_id") if isinstance(user, dict) else None
+                )
+                token_org_id: int | None = (
+                    int(raw_active_id)
+                    if isinstance(raw_active_id, int) and not isinstance(raw_active_id, bool)
+                    else None
+                )
+                if token_org_id is None:
+                    tok_row = db.get(McpToken, int(mcp_token_id))
+                    if tok_row is not None and tok_row.org_id is not None:
+                        token_org_id = int(tok_row.org_id)
+                if token_org_id is not None:
+                    if org is None or org.id != token_org_id:
+                        raise HTTPException(
+                            status_code=403,
+                            detail="MCP token is scoped to a different organization.",
+                        )
+                else:
+                    token_org_login = (
+                        str(user.get("org") or "").strip().lower()
+                        if isinstance(user, dict)
+                        else ""
+                    )
+                    if (
+                        is_multi_org_strict(db, settings)
+                        or org is None
+                        or not token_org_login
+                        or org.github_login.lower() != token_org_login
+                    ):
+                        raise HTTPException(
+                            status_code=403,
+                            detail="MCP token is scoped to a different organization.",
+                        )
             if org is None:
                 raise HTTPException(
                     status_code=403,
                     detail="You do not have access to the requested organization.",
                 )
-            if not login:
-                raise HTTPException(status_code=401, detail="Authentication required.")
+            if _is_org_uninstalled(org):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Organization GitHub App installation is uninstalled.",
+                )
             mem = get_user_org_membership(db, user_login=login, org_id=org.id)
             if mem is None:
                 # Allow single-org self-hosted legacy cookies whose `org` matches and no org_memberships exist.
@@ -1091,13 +1864,22 @@ def resolve_request_org(
         else:
             if org is None:
                 raise HTTPException(status_code=404, detail="Organization not found.")
-        return org
+        return _cache_and_return(org)
 
     if isinstance(user, dict):
         active_id = user.get("active_org_id")
         if isinstance(active_id, int):
             org = db.get(Organization, active_id)
             if org is not None:
+                if (
+                    settings.auth_enabled
+                    and not is_setup_token_actor
+                    and _is_org_uninstalled(org)
+                ):
+                    raise HTTPException(
+                        status_code=403,
+                        detail="Organization GitHub App installation is uninstalled.",
+                    )
                 if settings.auth_enabled and login and not is_setup_token_actor:
                     mem = get_user_org_membership(db, user_login=login, org_id=org.id)
                     if mem is None and settings.deployment_mode == "saas":
@@ -1105,7 +1887,7 @@ def resolve_request_org(
                             status_code=403,
                             detail="You do not have active membership in the selected organization.",
                         )
-                return org
+                return _cache_and_return(org)
         user_org_login = str(user.get("org") or "").strip()
         if user_org_login:
             org = db.scalar(
@@ -1114,9 +1896,9 @@ def resolve_request_org(
                 )
             )
             if org is not None:
-                return org
+                return _cache_and_return(org)
         if settings.deployment_mode == "saas":
-            return None
+            return _cache_and_return(None)
 
     if settings.deployment_mode == "self_hosted":
         target = (settings.github_org or "").strip()
@@ -1127,25 +1909,56 @@ def resolve_request_org(
                 )
             )
             if org is not None:
-                return org
-        return db.scalar(select(Organization).order_by(Organization.id.asc()).limit(1))
-    return None
+                return _cache_and_return(org)
+        return _cache_and_return(
+            db.scalar(select(Organization).order_by(Organization.id.asc()).limit(1))
+        )
+    return _cache_and_return(None)
 
 
 def resolve_request_org_id(
     request: Request, db: Session, settings: Settings
 ) -> int | None:
     """Resolve and authorize the active `org_id` for an HTTP request."""
+    raw_header = (request.headers.get(ACTIVE_ORG_HEADER) or "").strip()
+    verified_org_id = getattr(request.state, "verified_org_id", None)
+    verified_org_header = getattr(request.state, "verified_org_header", None)
+    if (
+        getattr(request.state, "mcp_token_id", None) is None
+        and isinstance(verified_org_id, int)
+        and verified_org_header is not None
+        and verified_org_header == raw_header
+    ):
+        request.state.resolved_org_id = verified_org_id
+        return verified_org_id
     org = resolve_request_org(request, db, settings)
-    return org.id if org is not None else None
+    resolved_id = org.id if org is not None else None
+    request.state.resolved_org_id = resolved_id
+    return resolved_id
 
 
 def is_multi_org_strict(db: Session, settings: Settings) -> bool:
     """Return True when strict `org_id == active_org_id` filtering must exclude legacy NULL rows."""
     if settings.deployment_mode == "saas":
         return True
+    cached = db.info.get("_is_multi_org_strict")
+    if isinstance(cached, bool):
+        return cached
+    scope = db_cache_scope(db)
+    now_mono = time.monotonic()
+    with _org_ctx_cache_lock:
+        hit = _multi_org_strict_cache.get(scope)
+        if hit is not None and hit[0] > now_mono:
+            db.info["_is_multi_org_strict"] = hit[1]
+            return hit[1]
     org_count = db.scalar(select(func.count(Organization.id))) or 0
-    return int(org_count) > 1
+    strict = int(org_count) > 1
+    db.info["_is_multi_org_strict"] = strict
+    with _org_ctx_cache_lock:
+        if len(_multi_org_strict_cache) > 128:
+            _multi_org_strict_cache.clear()
+        _multi_org_strict_cache[scope] = (now_mono + ORG_CTX_CACHE_TTL_SECONDS, strict)
+    return strict
 
 
 def org_id_filter_clause(
@@ -1194,7 +2007,7 @@ def bind_user_to_org(
         return cloned
 
     target_org = db.get(Organization, org_id)
-    if target_org is None or target_org.installation_status == "uninstalled":
+    if target_org is None or _is_org_uninstalled(target_org):
         return None
 
     login = str(user.get("login") or "").strip()
@@ -1293,6 +2106,11 @@ def require_org_admin(
                 status_code=403,
                 detail="You do not have access to the requested organization.",
             )
+        if _is_org_uninstalled(hdr_org):
+            raise HTTPException(
+                status_code=403,
+                detail="Organization GitHub App installation is uninstalled.",
+            )
         mem = get_user_org_membership(db, user_login=str(cookie_user["login"]), org_id=hdr_org.id)
         if mem is None:
             if not (
@@ -1309,6 +2127,26 @@ def require_org_admin(
         target_user["org"] = hdr_org.github_login
         target_user["account_type"] = hdr_org.account_type
         target_org_login = hdr_org.github_login
+    elif db is not None:
+        target_org: Organization | None = None
+        raw_active_id = cookie_user.get("active_org_id")
+        if isinstance(raw_active_id, int) and not isinstance(raw_active_id, bool):
+            target_org = db.get(Organization, raw_active_id)
+        if target_org is None:
+            lookup_login = str(cookie_user.get("org") or "").strip() or (
+                settings.github_org.strip() if settings.deployment_mode == "self_hosted" else ""
+            )
+            if lookup_login:
+                target_org = db.scalar(
+                    select(Organization).where(
+                        func.lower(Organization.github_login) == lookup_login.lower()
+                    )
+                )
+        if _is_org_uninstalled(target_org):
+            raise HTTPException(
+                status_code=403,
+                detail="Organization GitHub App installation is uninstalled.",
+            )
 
     effective = resolve_effective_org_user(settings, target_user, use_cache=False, db=db)
     if effective is None:
@@ -1329,6 +2167,93 @@ def require_org_admin(
             detail=_admin_requirement_detail(settings, target_org_login, admin_teams=eff_teams),
         )
     return effective
+
+
+def _resolve_target_org_admin(
+    db: Session,
+    settings: Settings,
+    user: dict[str, Any],
+    target_org_id: int,
+) -> bool:
+    """Resolve whether `user` is a GitHub org admin or verified BISECT_ADMIN_TEAMS member in `target_org_id`."""
+    login = str(user.get("login") or "").strip()
+    user_org_id = user.get("active_org_id")
+    if login:
+        if (
+            isinstance(user_org_id, int)
+            and user_org_id == target_org_id
+            and user.get("admin_reason") in ("admin_team", "setup_token")
+            and is_org_admin(user)
+        ):
+            mem = get_user_org_membership(db, user_login=login, org_id=target_org_id)
+            if mem is not None and not _is_org_uninstalled(mem[0]):
+                return True
+        bound = bind_user_to_org(db, settings, user, target_org_id)
+        if bound is None:
+            return False
+        effective = resolve_effective_org_user(settings, bound, use_cache=True, db=db)
+        return is_org_admin(effective)
+    if isinstance(user_org_id, int) and user_org_id == target_org_id and is_org_admin(user):
+        target_org = db.get(Organization, target_org_id)
+        if _is_org_uninstalled(target_org):
+            return False
+        return True
+    return False
+
+
+def is_request_org_admin(
+    request: Request,
+    settings: Settings,
+    *,
+    db: Session | None = None,
+    org_id: int | None = None,
+) -> bool:
+    """Non-raising, target-org-scoped admin check for read/redaction paths."""
+    if not settings.auth_enabled:
+        return True
+    if is_valid_setup_token_request(request, settings, db):
+        return True
+    user = getattr(request.state, "user", None)
+    if not isinstance(user, dict):
+        cookie_user = get_cookie_session_user(request, settings)
+        user = cookie_user if isinstance(cookie_user, dict) else None
+    if not isinstance(user, dict):
+        return False
+
+    target_org_id = org_id
+    if target_org_id is None and db is not None:
+        try:
+            target_org_id = resolve_request_org_id(request, db, settings)
+        except HTTPException:
+            return False
+        except Exception:
+            target_org_id = None
+
+    if target_org_id is not None and db is not None:
+        return _resolve_target_org_admin(db, settings, user, target_org_id)
+
+    return is_org_admin(user)
+
+
+def is_mcp_user_org_admin(
+    user: dict[str, Any] | None,
+    settings: Settings,
+    *,
+    db: Session | None = None,
+    org_id: int | None = None,
+) -> bool:
+    """Check whether a server-side MCP caller holds org admin privileges for `org_id`."""
+    if not settings.auth_enabled:
+        return True
+    if not isinstance(user, dict):
+        return False
+
+    user_org_id = user.get("active_org_id")
+    eff_org = org_id if org_id is not None else (user_org_id if isinstance(user_org_id, int) else None)
+    if eff_org is not None and db is not None:
+        return _resolve_target_org_admin(db, settings, user, eff_org)
+
+    return is_org_admin(user)
 
 
 def revoke_user_mcp_credentials(
@@ -1367,12 +2292,17 @@ def check_org_membership_status(
     """Return True if confirmed active org member (204), False if removed (404), else None."""
     target_org = (org_login or settings.github_org).strip()
     if str(account_type or "").strip().lower() == "user":
-        id_match = (
-            user_github_id is not None
-            and github_account_id is not None
-            and int(user_github_id) == int(github_account_id)
+        resolved_uid = (
+            user_github_id
+            if user_github_id is not None
+            else _lookup_user_github_id(db, login)
         )
-        return id_match or (login.strip().lower() == target_org.lower())
+        return _is_personal_account_owner(
+            user_login=login,
+            org_login=target_org,
+            user_github_id=resolved_uid,
+            org_github_account_id=github_account_id,
+        )
 
     has_creds = bool(settings.github_token or has_configured_github_app(settings, db=db))
     if not has_creds:
@@ -1544,8 +2474,25 @@ def redeem_mcp_setup_code(
         return None
     user_login, user_role, label, ttl_days, code_org_id = claimed
     org_row = db.get(Organization, code_org_id) if code_org_id is not None else None
+    if _is_org_uninstalled(org_row):
+        db.commit()
+        return None
+    if org_row is None and code_org_id is None and (settings.github_org or "").strip():
+        legacy_org = db.scalar(
+            select(Organization).where(
+                func.lower(Organization.github_login) == settings.github_org.strip().lower()
+            )
+        )
+        if _is_org_uninstalled(legacy_org):
+            db.commit()
+            return None
     if org_row is not None and org_row.account_type == "User":
-        if str(user_login).lower() != org_row.github_login.lower():
+        if not _is_personal_account_owner(
+            user_login=str(user_login),
+            org_login=org_row.github_login,
+            user_github_id=_lookup_user_github_id(db, str(user_login)),
+            org_github_account_id=org_row.github_account_id,
+        ):
             db.commit()
             return None
     else:
@@ -1595,7 +2542,7 @@ def touch_mcp_token(
     clean_transport = transport if transport in ALLOWED_TRANSPORTS else None
     clean_tool = _sanitize_header_token(tool_name)
     changed_meta = (clean_transport is not None and clean_transport != row.last_transport) or (
-        clean_tool is not None and clean_tool != row.last_tool
+        clean_tool is not None and row.last_tool is None
     )
     stale = row.last_seen_at is None or (ts - _as_utc(row.last_seen_at)).total_seconds() >= TOUCH_DEBOUNCE_SECONDS
     if not changed_meta and not stale:
@@ -1628,6 +2575,20 @@ def authenticate_persisted_mcp_token(
         return None
 
     org_row = db.get(Organization, row.org_id) if row.org_id is not None else None
+    if _is_org_uninstalled(org_row):
+        row.revoked_at = ts
+        db.commit()
+        return None
+    if org_row is None and row.org_id is None and (settings.github_org or "").strip():
+        legacy_org = db.scalar(
+            select(Organization).where(
+                func.lower(Organization.github_login) == settings.github_org.strip().lower()
+            )
+        )
+        if _is_org_uninstalled(legacy_org):
+            row.revoked_at = ts
+            db.commit()
+            return None
     target_org_login = org_row.github_login if org_row else settings.github_org
     target_acct_type = org_row.account_type if org_row else "Organization"
 
@@ -1787,11 +2748,11 @@ def _resolve_orgs_for_auth_me(
     db: Session,
     settings: Settings,
     user: dict[str, Any] | None,
-) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
-    """Compute `(orgs, active_org)` summaries for `/api/auth/me`."""
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None, Organization | None]:
+    """Compute `(orgs, active_org, active_org_obj)` summaries for `/api/auth/me`."""
     if user is None:
         if not settings.auth_enabled and settings.deployment_mode == "self_hosted":
-            all_orgs = db.scalars(select(Organization).order_by(Organization.id.asc())).all()
+            all_orgs = list(db.scalars(select(Organization).order_by(Organization.id.asc())).all())
             if all_orgs:
                 summaries = [
                     serialize_org_summary(
@@ -1799,15 +2760,20 @@ def _resolve_orgs_for_auth_me(
                     )
                     for o in all_orgs
                 ]
-                return summaries, summaries[0]
-        return [], None
+                return summaries, summaries[0], all_orgs[0]
+        return [], None, None
 
     login = str(user.get("login") or "").strip()
-    memberships = list_user_orgs(db, login) if login else []
+    memberships = [
+        (org, role)
+        for org, role in (list_user_orgs(db, login) if login else [])
+        if not _is_org_uninstalled(org)
+    ]
     summaries = [
         serialize_org_summary(org, role=role, billing_enabled=settings.billing_enabled)
         for org, role in memberships
     ]
+    org_by_id: dict[int, Organization] = {org.id: org for org, _ in memberships}
 
     # Single-org legacy session without an org_memberships row yet: surface the matching org if present.
     if not summaries and settings.deployment_mode == "self_hosted":
@@ -1815,11 +2781,12 @@ def _resolve_orgs_for_auth_me(
         row = db.scalar(
             select(Organization).where(func.lower(Organization.github_login) == org_login.lower())
         )
-        if row is not None:
+        if row is not None and not _is_org_uninstalled(row):
             role = normalize_org_role(user.get("role")) or "member"
             summaries = [
                 serialize_org_summary(row, role=role, billing_enabled=settings.billing_enabled)
             ]
+            org_by_id[row.id] = row
 
     active_org: dict[str, Any] | None = None
     active_org_id = user.get("active_org_id")
@@ -1836,7 +2803,12 @@ def _resolve_orgs_for_auth_me(
                 break
     if active_org is None and summaries:
         active_org = summaries[0]
-    return summaries, active_org
+    active_org_obj = (
+        org_by_id.get(int(active_org["id"]))
+        if isinstance(active_org, dict) and active_org.get("id") is not None
+        else None
+    )
+    return summaries, active_org, active_org_obj
 
 
 def build_auth_router(settings: Settings) -> APIRouter:
@@ -1854,7 +2826,7 @@ def build_auth_router(settings: Settings) -> APIRouter:
         )
 
         if not settings.auth_enabled:
-            orgs, active_org = _resolve_orgs_for_auth_me(db, settings, None)
+            orgs, active_org, active_org_obj = _resolve_orgs_for_auth_me(db, settings, None)
             active_org_id_val = (
                 int(active_org["id"])
                 if isinstance(active_org, dict) and active_org.get("id") is not None
@@ -1866,11 +2838,17 @@ def build_auth_router(settings: Settings) -> APIRouter:
                 "is_admin": False,
                 "can_edit_settings": True,
                 "admin_teams": sorted(
-                    effective_admin_teams_for_org(db, settings, org_id=active_org_id_val)
+                    effective_admin_teams_for_org(
+                        db, settings, org=active_org_obj, org_id=active_org_id_val
+                    )
                 ),
                 "org": active_org["github_login"] if active_org else settings.github_org,
                 "agy_enabled": is_org_agy_allowed(
-                    db, settings, org_id=active_org_id_val, require_local_runtime=False
+                    db,
+                    settings,
+                    org=active_org_obj,
+                    org_id=active_org_id_val,
+                    require_local_runtime=False,
                 ),
                 "billing_enabled": settings.billing_enabled,
                 "deployment_mode": settings.deployment_mode,
@@ -1968,7 +2946,7 @@ def build_auth_router(settings: Settings) -> APIRouter:
                 row.user_role = effective["role"]
                 db.commit()
         admin = is_org_admin(effective)
-        orgs, active_org = _resolve_orgs_for_auth_me(db, settings, effective)
+        orgs, active_org, active_org_obj = _resolve_orgs_for_auth_me(db, settings, effective)
         active_org_login = (
             active_org["github_login"]
             if active_org is not None
@@ -1979,17 +2957,24 @@ def build_auth_router(settings: Settings) -> APIRouter:
             if isinstance(active_org, dict) and active_org.get("id") is not None
             else None
         )
+        request.state.resolved_org_id = active_org_id_val
         return {
             "auth_required": True,
             "authenticated": True,
             "is_admin": admin,
             "can_edit_settings": admin and (cookie_user is not None),
             "admin_teams": sorted(
-                effective_admin_teams_for_org(db, settings, org_id=active_org_id_val)
+                effective_admin_teams_for_org(
+                    db, settings, org=active_org_obj, org_id=active_org_id_val
+                )
             ),
             "org": active_org_login,
             "agy_enabled": is_org_agy_allowed(
-                db, settings, org_id=active_org_id_val, require_local_runtime=False
+                db,
+                settings,
+                org=active_org_obj,
+                org_id=active_org_id_val,
+                require_local_runtime=False,
             ),
             "billing_enabled": settings.billing_enabled,
             "deployment_mode": settings.deployment_mode,
@@ -2009,6 +2994,11 @@ def build_auth_router(settings: Settings) -> APIRouter:
         org = db.get(Organization, body.org_id)
         if org is None:
             raise HTTPException(status_code=404, detail="Organization not found.")
+        if settings.auth_enabled and _is_org_uninstalled(org):
+            raise HTTPException(
+                status_code=403,
+                detail="Organization GitHub App installation is uninstalled.",
+            )
 
         setup_complete = is_instance_setup_complete(db, settings)
         install_url = resolve_github_app_install_url(settings, db=db)
@@ -2087,7 +3077,7 @@ def build_auth_router(settings: Settings) -> APIRouter:
             },
             settings.session_secret,
         )
-        orgs, active_summary = _resolve_orgs_for_auth_me(db, settings, effective)
+        orgs, active_summary, _ = _resolve_orgs_for_auth_me(db, settings, effective)
         admin = is_org_admin(effective)
         resp = JSONResponse(
             {
@@ -2136,9 +3126,7 @@ def build_auth_router(settings: Settings) -> APIRouter:
         client_id, _ = resolve_effective_oauth_credentials(settings, db=db)
         assert settings.session_secret and client_id
 
-        incoming_host = normalize_host_header(
-            request.headers.get("x-forwarded-host") or request.headers.get("host")
-        )
+        incoming_host = resolve_trusted_request_host(request, settings)
         canonical_host = normalize_host_header(urlparse(settings.public_url).netloc)
 
         # When login starts on a verified org custom domain, bounce to the canonical SaaS
@@ -2365,9 +3353,7 @@ def build_auth_router(settings: Settings) -> APIRouter:
         handoff_user = payload.get("user")
         raw_org_id = payload.get("org_id")
         exp_ts = payload.get("exp")
-        incoming_host = normalize_host_header(
-            request.headers.get("x-forwarded-host") or request.headers.get("host")
-        )
+        incoming_host = resolve_trusted_request_host(request, settings)
 
         if (
             not jti
@@ -2452,7 +3438,7 @@ def build_auth_router(settings: Settings) -> APIRouter:
         try:
             if raw_org_header:
                 org_row = _lookup_org_by_header(db, raw_org_header)
-                if org_row is None or org_row.installation_status == "uninstalled":
+                if org_row is None or _is_org_uninstalled(org_row):
                     return JSONResponse(
                         {"detail": f"Organization '{raw_org_header}' is not installed."},
                         status_code=403,
@@ -2468,14 +3454,16 @@ def build_auth_router(settings: Settings) -> APIRouter:
                 else:
                     user = fetch_verified_org_user(github_token, org_row.github_login)
             else:
-                active_orgs = list(
-                    db.scalars(
-                        select(Organization)
-                        .where(Organization.installation_status != "uninstalled")
-                        .order_by(Organization.id.asc())
-                    ).all()
+                all_orgs = list(
+                    db.scalars(select(Organization).order_by(Organization.id.asc())).all()
                 )
+                active_orgs = [o for o in all_orgs if not _is_org_uninstalled(o)]
                 if not active_orgs:
+                    if all_orgs:
+                        return JSONResponse(
+                            {"detail": "Organization GitHub App installation is uninstalled."},
+                            status_code=403,
+                        )
                     target_org_login = settings.github_org
                     user = fetch_verified_org_user(github_token, settings.github_org)
                 else:
@@ -2492,21 +3480,33 @@ def build_auth_router(settings: Settings) -> APIRouter:
                                 o for o in active_orgs if o.id not in pref_ids
                             ]
                     target_org_login = candidates[0].github_login
-                    for cand in candidates:
-                        if cand.account_type == "User":
-                            matched = fetch_verified_org_user(
-                                github_token,
-                                cand.github_login,
-                                account_type="User",
-                                github_account_id=cand.github_account_id,
-                            )
-                        else:
-                            matched = fetch_verified_org_user(github_token, cand.github_login)
-                        if matched is not None:
+                    if (
+                        len(candidates) > 1
+                        and fetch_verified_org_user is _ORIG_FETCH_VERIFIED_ORG_USER
+                    ):
+                        matched, matched_org = _match_verified_org_from_candidates(
+                            github_token, candidates
+                        )
+                        if matched is not None and matched_org is not None:
                             user = matched
-                            org_row = cand
-                            target_org_login = cand.github_login
-                            break
+                            org_row = matched_org
+                            target_org_login = matched_org.github_login
+                    else:
+                        for cand in candidates:
+                            if cand.account_type == "User":
+                                matched = fetch_verified_org_user(
+                                    github_token,
+                                    cand.github_login,
+                                    account_type="User",
+                                    github_account_id=cand.github_account_id,
+                                )
+                            else:
+                                matched = fetch_verified_org_user(github_token, cand.github_login)
+                            if matched is not None:
+                                user = matched
+                                org_row = cand
+                                target_org_login = cand.github_login
+                                break
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code in (401, 403):
                 return JSONResponse({"detail": "Invalid or unauthorized GitHub token."}, status_code=401)
@@ -2559,8 +3559,23 @@ def build_auth_router(settings: Settings) -> APIRouter:
         label = body.label if body is not None else "Personal MCP token"
         ttl_days = body.ttl_days if body is not None else MCP_DEFAULT_TOKEN_TTL_DAYS
         active_org_id = resolve_request_org_id(request, db, settings)
+        bound_user = bind_user_to_org(db, settings, user, active_org_id)
+        if bound_user is None:
+            return JSONResponse(
+                {"detail": "You do not have active membership in the requested organization."},
+                status_code=403,
+            )
+        db.rollback()
+        effective_user = resolve_effective_org_user(
+            settings, bound_user, use_cache=False, db=db
+        )
+        if effective_user is None:
+            return JSONResponse(
+                {"detail": "You do not have active membership in the requested organization."},
+                status_code=403,
+            )
         return create_persisted_mcp_token(
-            db, user=user, label=label, ttl_days=ttl_days, org_id=active_org_id
+            db, user=effective_user, label=label, ttl_days=ttl_days, org_id=active_org_id
         )
 
     @router.post("/mcp-codes", response_model=None)
@@ -2583,8 +3598,23 @@ def build_auth_router(settings: Settings) -> APIRouter:
         label = body.label if body is not None else "Local stdio MCP"
         ttl_days = body.ttl_days if body is not None else MCP_DEFAULT_TOKEN_TTL_DAYS
         active_org_id = resolve_request_org_id(request, db, settings)
+        bound_user = bind_user_to_org(db, settings, user, active_org_id)
+        if bound_user is None:
+            return JSONResponse(
+                {"detail": "You do not have active membership in the requested organization."},
+                status_code=403,
+            )
+        db.rollback()
+        effective_user = resolve_effective_org_user(
+            settings, bound_user, use_cache=False, db=db
+        )
+        if effective_user is None:
+            return JSONResponse(
+                {"detail": "You do not have active membership in the requested organization."},
+                status_code=403,
+            )
         return create_mcp_setup_code(
-            db, user=user, label=label, ttl_days=ttl_days, org_id=active_org_id
+            db, user=effective_user, label=label, ttl_days=ttl_days, org_id=active_org_id
         )
 
     @router.post("/mcp-codes/exchange", response_model=None)

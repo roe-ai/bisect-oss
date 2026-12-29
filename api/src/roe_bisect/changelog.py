@@ -938,44 +938,30 @@ def _safe_github_pr_url(raw_url: str | None, repo_full_name: str, pr_number: int
     return fallback
 
 
-def _fetch_live_merged_prs(
+_REFRESH_IN_PROGRESS: set[str] = set()
+
+
+def _sync_live_merged_prs_now(
     settings: Settings,
     repo_full_name: str,
     *,
-    force_refresh: bool = False,
     gh_factory: Callable[[Settings], Any] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Fetch newly merged PRs beyond `MAX_CURATED_PR_NUMBER`, with 5-minute TTL caching."""
-    can_query_gh = gh_factory is not None or bool(settings.has_github_app or settings.github_token)
-    if not can_query_gh or "/" not in repo_full_name:
-        return [], {"enabled": False, "synced_at": None, "error": None}
-
-    now = time.monotonic()
-    with _CACHE_LOCK:
-        same_repo = _LIVE_CACHE["repo"] == repo_full_name
-        age = now - float(_LIVE_CACHE["fetched_at"] or 0.0)
-        if same_repo and _LIVE_CACHE["fetched_at"] > 0:
-            if not force_refresh and age < LIVE_SYNC_TTL_SECONDS:
-                return list(_LIVE_CACHE["items"]), {
-                    "enabled": True,
-                    "synced_at": _LIVE_CACHE["synced_at"],
-                    "error": _LIVE_CACHE["error"],
-                }
-            if force_refresh and age < REFRESH_COOLDOWN_SECONDS:
-                return list(_LIVE_CACHE["items"]), {
-                    "enabled": True,
-                    "synced_at": _LIVE_CACHE["synced_at"],
-                    "error": _LIVE_CACHE["error"],
-                }
-
     owner, name = repo_full_name.split("/", 1)
-    make_gh = gh_factory or create_github_client
     items: list[dict[str, Any]] = []
     err_msg: str | None = None
     synced_at: str | None = None
 
     try:
-        gh = make_gh(settings)
+        if gh_factory is not None:
+            gh = gh_factory(settings)
+        else:
+            try:
+                gh = create_github_client(
+                    settings, repositories=[name], timeout=4.0, max_retries=0
+                )
+            except TypeError:
+                gh = create_github_client(settings)
         try:
             pulls = gh.list_closed_pull_requests(owner, name, per_page=30)
         finally:
@@ -1037,6 +1023,73 @@ def _fetch_live_merged_prs(
     return items, {"enabled": True, "synced_at": synced_at, "error": err_msg}
 
 
+def _refresh_changelog_in_background(settings: Settings, repo_full_name: str) -> None:
+    with _CACHE_LOCK:
+        if repo_full_name in _REFRESH_IN_PROGRESS:
+            return
+        _REFRESH_IN_PROGRESS.add(repo_full_name)
+
+    def _run() -> None:
+        try:
+            _sync_live_merged_prs_now(settings, repo_full_name)
+        finally:
+            with _CACHE_LOCK:
+                _REFRESH_IN_PROGRESS.discard(repo_full_name)
+
+    try:
+        threading.Thread(target=_run, name="changelog-live-sync", daemon=True).start()
+    except Exception:
+        with _CACHE_LOCK:
+            _REFRESH_IN_PROGRESS.discard(repo_full_name)
+
+
+def _fetch_live_merged_prs(
+    settings: Settings,
+    repo_full_name: str,
+    *,
+    force_refresh: bool = False,
+    gh_factory: Callable[[Settings], Any] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Fetch newly merged PRs beyond `MAX_CURATED_PR_NUMBER`, with 5-minute TTL + SWR caching."""
+    can_query_gh = gh_factory is not None or bool(settings.has_github_app or settings.github_token)
+    if not can_query_gh or "/" not in repo_full_name:
+        return [], {"enabled": False, "synced_at": None, "error": None}
+
+    now = time.monotonic()
+    stale_snapshot: tuple[list[dict[str, Any]], dict[str, Any]] | None = None
+    with _CACHE_LOCK:
+        same_repo = _LIVE_CACHE["repo"] == repo_full_name
+        age = now - float(_LIVE_CACHE["fetched_at"] or 0.0)
+        if same_repo and _LIVE_CACHE["fetched_at"] > 0:
+            if not force_refresh and age < LIVE_SYNC_TTL_SECONDS:
+                return list(_LIVE_CACHE["items"]), {
+                    "enabled": True,
+                    "synced_at": _LIVE_CACHE["synced_at"],
+                    "error": _LIVE_CACHE["error"],
+                }
+            if force_refresh and age < REFRESH_COOLDOWN_SECONDS:
+                return list(_LIVE_CACHE["items"]), {
+                    "enabled": True,
+                    "synced_at": _LIVE_CACHE["synced_at"],
+                    "error": _LIVE_CACHE["error"],
+                }
+            if not force_refresh and gh_factory is None:
+                stale_snapshot = (
+                    list(_LIVE_CACHE["items"]),
+                    {
+                        "enabled": True,
+                        "synced_at": _LIVE_CACHE["synced_at"],
+                        "error": _LIVE_CACHE["error"],
+                    },
+                )
+
+    if stale_snapshot is not None:
+        _refresh_changelog_in_background(settings, repo_full_name)
+        return stale_snapshot
+
+    return _sync_live_merged_prs_now(settings, repo_full_name, gh_factory=gh_factory)
+
+
 def build_changelog_payload(
     settings: Settings,
     *,
@@ -1044,8 +1097,7 @@ def build_changelog_payload(
     gh_factory: Callable[[Settings], Any] | None = None,
 ) -> dict[str, Any]:
     """Serialize Bisect's retroactive versioned changelog plus live post-release merged PRs."""
-    org = (settings.github_org or "roe-ai").strip().strip("/") or "roe-ai"
-    repo_full_name = f"{org}/bisect"
+    repo_full_name = CHANGELOG_REPO_DEFAULT
 
     live_items, live_sync = _fetch_live_merged_prs(
         settings,

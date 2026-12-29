@@ -643,7 +643,7 @@ describe("edge router (src/index.ts)", () => {
     expect(typeof ContainerProxy).toBe("function");
     expect(typeof BisectWebContainer).toBe("function");
 
-    // Verify BisectWebContainer defaults (port 3000, sleepAfter 5m, enableInternet false, pingEndpoint localhost/login)
+    // Verify BisectWebContainer defaults (port 3000, sleepAfter 30m, enableInternet false, pingEndpoint localhost/login)
     const mockWebDoCtx = {
       id: { toString: () => "web-primary" },
       container: { running: false },
@@ -659,7 +659,7 @@ describe("edge router (src/index.ts)", () => {
     } as unknown as ConstructorParameters<typeof BisectWebContainer>[0];
     const webContainerInstance = new BisectWebContainer(mockWebDoCtx, {} as BisectCloudEnv);
     expect(webContainerInstance.defaultPort).toBe(3000);
-    expect(webContainerInstance.sleepAfter).toBe("5m");
+    expect(webContainerInstance.sleepAfter).toBe("30m");
     expect(webContainerInstance.enableInternet).toBe(false);
     expect(webContainerInstance.pingEndpoint).toBe("localhost/login");
     expect(webContainerInstance.envVars).toEqual({
@@ -837,7 +837,12 @@ describe("edge router (src/index.ts)", () => {
 
     const { d1 } = createMockD1Database();
     const coordinatorCalls: Array<{ name: string; url: string; body: unknown }> = [];
-    const webContainerCalls: Array<{ slot: string; url: string; body: string }> = [];
+    const webContainerCalls: Array<{
+      slot: string;
+      url: string;
+      body: string;
+      internalSecret: string | null;
+    }> = [];
 
     const env = {
       BISECT_INTERNAL_DISPATCH_SECRET: "mesh-secret",
@@ -857,7 +862,12 @@ describe("edge router (src/index.ts)", () => {
       BISECT_WEB_CONTAINER: {
         getByName: vi.fn((slot: string) => ({
           fetch: vi.fn(async (req: Request) => {
-            webContainerCalls.push({ slot, url: req.url, body: await req.text() });
+            webContainerCalls.push({
+              slot,
+              url: req.url,
+              body: await req.text(),
+              internalSecret: req.headers.get("X-Bisect-Internal-Secret"),
+            });
             return Response.json({ results: [{ ok: true }] });
           }),
         })),
@@ -959,11 +969,23 @@ describe("edge router (src/index.ts)", () => {
     expect(sandboxRes.status).toBe(400);
     expect(await sandboxRes.json()).toMatchObject({ ok: false, exitCode: 2 });
 
-    // 4. web.bisect.internal routes POST /internal/validate-mermaid to BISECT_WEB_CONTAINER ("web-primary")
-    const mermaidRes = await proxy.fetch(
+    // 4. web.bisect.internal enforces X-Bisect-Internal-Secret and forwards it to BISECT_WEB_CONTAINER ("web-primary")
+    const mermaidDenied = await proxy.fetch(
       new Request("http://web.bisect.internal/internal/validate-mermaid", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ diagrams: ["flowchart LR\nA-->B"] }),
+      }),
+    );
+    expect(mermaidDenied.status).toBe(401);
+
+    const mermaidRes = await proxy.fetch(
+      new Request("http://web.bisect.internal/internal/validate-mermaid", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Bisect-Internal-Secret": "mesh-secret",
+        },
         body: JSON.stringify({ diagrams: ["flowchart LR\nA-->B"] }),
       }),
     );
@@ -974,6 +996,7 @@ describe("edge router (src/index.ts)", () => {
         slot: "web-primary",
         url: "http://bisect-web/internal/validate-mermaid",
         body: JSON.stringify({ diagrams: ["flowchart LR\nA-->B"] }),
+        internalSecret: "mesh-secret",
       },
     ]);
   });
@@ -1335,5 +1358,427 @@ describe("wrangler.jsonc structural sanity", () => {
       }),
     ).rejects.toThrow("remained running after destroy()");
     expect(store.get(CONTAINER_ENV_FINGERPRINT_KEY)).toBe(fifth.fingerprint);
+  });
+
+  it("supports HEAD /healthz, edge-caches immutable /_next/static/* assets with cookies stripped, and authenticates /api/pulls/stream at edge via signed cookie + D1", async () => {
+    const { d1 } = createMockD1Database();
+
+    // 1. HEAD /healthz returns 200 with empty body (not 500)
+    const headHealthEnv = {
+      BISECT_DEPLOYMENT_MODE: "saas",
+      CONTAINER_POOL_SIZE: "4",
+      DB: d1,
+      BISECT_API_CONTAINER: { getByName: vi.fn() },
+    } as unknown as BisectCloudEnv;
+    const headRes = await worker.fetch(
+      new Request("https://bisect.example.com/healthz", { method: "HEAD" }),
+      headHealthEnv,
+      {} as ExecutionContext,
+    );
+    expect(headRes.status).toBe(200);
+    expect(await headRes.text()).toBe("");
+
+    // 2. caches.default edge caching on /_next/static/* strips Cookie/Authorization & serves HIT without container call
+    const cacheMap = new Map<string, Response>();
+    const fakeCache = {
+      match: vi.fn(async (req: Request) => {
+        const hit = cacheMap.get(req.url);
+        return hit ? hit.clone() : undefined;
+      }),
+      put: vi.fn(async (req: Request, res: Response) => {
+        cacheMap.set(req.url, res.clone());
+      }),
+    };
+    const origCaches = (globalThis as unknown as { caches?: unknown }).caches;
+    (globalThis as unknown as { caches: unknown }).caches = { default: fakeCache };
+
+    const seenWebHeaders: Headers[] = [];
+    const webEnv = {
+      WEB_ORIGIN: "",
+      BISECT_DEPLOYMENT_MODE: "saas",
+      CONTAINER_POOL_SIZE: "4",
+      DB: d1,
+      BISECT_WEB_CONTAINER: {
+        getByName: vi.fn(() => ({
+          fetch: vi.fn(async (req: Request) => {
+            seenWebHeaders.push(new Headers(req.headers));
+            return new Response("console.log('chunk');", {
+              status: 200,
+              headers: {
+                "Content-Type": "application/javascript",
+                "Set-Cookie": "should_not_cache=1",
+                "Cache-Control": "public, max-age=0",
+              },
+            });
+          }),
+        })),
+      },
+    } as unknown as BisectCloudEnv;
+    const waitUntilPromises: Array<Promise<unknown>> = [];
+    const ctx = {
+      waitUntil: (p: Promise<unknown>) => {
+        waitUntilPromises.push(p);
+      },
+    } as unknown as ExecutionContext;
+
+    try {
+      const staticUrl = "https://bisect.example.com/_next/static/chunks/main-abc123.js";
+      const r1 = await worker.fetch(
+        new Request(staticUrl, {
+          headers: { Cookie: "bisect_session=secret", Authorization: "Bearer tok" },
+        }),
+        webEnv,
+        ctx,
+      );
+      await Promise.all(waitUntilPromises);
+      expect(r1.status).toBe(200);
+      expect(r1.headers.get("Cache-Control")).toBe("public, max-age=31536000, immutable");
+      expect(r1.headers.get("Set-Cookie")).toBeNull();
+      expect(seenWebHeaders).toHaveLength(1);
+      expect(seenWebHeaders[0]!.get("Cookie")).toBeNull();
+      expect(seenWebHeaders[0]!.get("Authorization")).toBeNull();
+
+      // Second request hits edge cache with zero container invocations.
+      const r2 = await worker.fetch(new Request(staticUrl), webEnv, ctx);
+      expect(r2.status).toBe(200);
+      expect(await r2.text()).toBe("console.log('chunk');");
+      expect(seenWebHeaders).toHaveLength(1);
+    } finally {
+      (globalThis as unknown as { caches?: unknown }).caches = origCaches;
+    }
+
+    // 3. Fast edge cookie + D1 auth for /api/pulls/stream requires a fresh (<60s) live
+    //    /api/auth/me verification first (preventing removed org members from bypassing revocation),
+    //    then serves subsequent stream connects from D1 without extra /api/auth/me calls,
+    //    and evicts immediately on /api/auth/logout.
+    const secret = "edge-stream-test-secret-0123456789";
+    const payloadJson = JSON.stringify({
+      login: "alice",
+      active_org_id: 7,
+      exp: Math.floor(Date.now() / 1000) + 3600,
+    });
+    const encoded = Buffer.from(payloadJson, "utf8").toString("base64url");
+    const hmacKey = await crypto.subtle.importKey(
+      "raw",
+      new TextEncoder().encode(secret),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"],
+    );
+    const sigBytes = new Uint8Array(
+      await crypto.subtle.sign("HMAC", hmacKey, new TextEncoder().encode(encoded)),
+    );
+    const sig = Buffer.from(sigBytes).toString("base64url");
+    const signedCookie = `bisect_session=${encoded}.${sig}`;
+
+    const seenStreamSql: string[] = [];
+    const apiContainerFetch = vi.fn(async (req: Request) => {
+      const p = new URL(req.url).pathname;
+      if (p === "/api/auth/me") {
+        return new Response(
+          JSON.stringify({
+            auth_required: true,
+            authenticated: true,
+            active_org: { id: 7, github_login: "acme" },
+            orgs: [{ id: 7, github_login: "acme" }],
+          }),
+          {
+            status: 200,
+            headers: {
+              "Content-Type": "application/json",
+              "X-Bisect-Resolved-Org": "7",
+            },
+          },
+        );
+      }
+      if (p === "/api/auth/logout") {
+        return Response.json({ ok: true });
+      }
+      return new Response("unexpected", { status: 500 });
+    });
+    const coordinatorSlots: string[] = [];
+    const streamDb = {
+      prepare: vi.fn((sql: string) => {
+        seenStreamSql.push(sql);
+        return {
+          bind: vi.fn((orgId: number, login: string) => ({
+            first: vi.fn(async () => (orgId === 7 && login === "alice" ? { id: 7 } : null)),
+          })),
+        };
+      }),
+    } as unknown as D1Database;
+
+    const streamEnv = {
+      BISECT_DEPLOYMENT_MODE: "saas",
+      BISECT_SESSION_SECRET: secret,
+      CONTAINER_POOL_SIZE: "4",
+      DB: streamDb,
+      BISECT_API_CONTAINER: { getByName: vi.fn(() => ({ fetch: apiContainerFetch })) },
+      ORG_COORDINATOR: {
+        getByName: vi.fn((slot: string) => {
+          coordinatorSlots.push(slot);
+          return {
+            fetch: vi.fn(async () => new Response("data: ok\n\n", { status: 200 })),
+          };
+        }),
+      },
+    } as unknown as BisectCloudEnv;
+
+    // 3a. Cold isolate (no recent /api/auth/me): falls back to /api/auth/me for live GitHub check.
+    const streamResCold = await worker.fetch(
+      new Request("https://bisect.example.com/api/pulls/stream", {
+        headers: { Cookie: signedCookie },
+      }),
+      streamEnv,
+      {} as ExecutionContext,
+    );
+    expect(streamResCold.status).toBe(200);
+    expect(coordinatorSlots).toEqual(["org:7"]);
+    expect(apiContainerFetch).toHaveBeenCalledTimes(1);
+
+    // 3b. Subsequent stream connect within 60s hits edge D1 fast-path with 0 extra /api/auth/me calls
+    //     and requires `installation_status = 'active'`.
+    const streamResWarm = await worker.fetch(
+      new Request("https://bisect.example.com/api/pulls/stream", {
+        headers: { Cookie: signedCookie },
+      }),
+      streamEnv,
+      {} as ExecutionContext,
+    );
+    expect(streamResWarm.status).toBe(200);
+    expect(coordinatorSlots).toEqual(["org:7", "org:7"]);
+    expect(apiContainerFetch).toHaveBeenCalledTimes(1);
+    expect(seenStreamSql.some((s) => s.includes("= 'active'"))).toBe(true);
+
+    // 3c. Logout evicts edge verification cache -> next stream connect must re-verify via /api/auth/me.
+    await worker.fetch(
+      new Request("https://bisect.example.com/api/auth/logout", {
+        method: "POST",
+        headers: { Cookie: signedCookie },
+      }),
+      streamEnv,
+      {} as ExecutionContext,
+    );
+    expect(apiContainerFetch).toHaveBeenCalledTimes(2);
+    const streamResPostLogout = await worker.fetch(
+      new Request("https://bisect.example.com/api/pulls/stream", {
+        headers: { Cookie: signedCookie },
+      }),
+      streamEnv,
+      {} as ExecutionContext,
+    );
+    expect(streamResPostLogout.status).toBe(200);
+    expect(apiContainerFetch).toHaveBeenCalledTimes(3);
+
+    // 3d. Self-hosted mode also requires `u.is_org_member = 1` in edge D1 SQL.
+    seenStreamSql.length = 0;
+    const selfHostedStreamRes = await worker.fetch(
+      new Request("https://bisect.example.com/api/pulls/stream", {
+        headers: { Cookie: signedCookie },
+      }),
+      { ...streamEnv, BISECT_DEPLOYMENT_MODE: "self_hosted" } as unknown as BisectCloudEnv,
+      {} as ExecutionContext,
+    );
+    expect(selfHostedStreamRes.status).toBe(200);
+    expect(seenStreamSql.some((s) => s.includes("u.is_org_member = 1"))).toBe(true);
+  });
+
+  it("edge-caches static Next.js HTML shells keyed by CF_VERSION_METADATA.id and strictly bypasses RSC requests", async () => {
+    const cacheMap = new Map<string, Response>();
+    const fakeCache = {
+      match: vi.fn(async (req: Request) => {
+        const hit = cacheMap.get(req.url);
+        return hit ? hit.clone() : undefined;
+      }),
+      put: vi.fn(async (req: Request, res: Response) => {
+        cacheMap.set(req.url, res.clone());
+      }),
+    };
+    const origCaches = (globalThis as unknown as { caches?: unknown }).caches;
+    (globalThis as unknown as { caches: unknown }).caches = { default: fakeCache };
+
+    const seenWebRequests: Array<{ url: string; headers: Headers }> = [];
+    const makeWebEnv = (versionId: string) =>
+      ({
+        WEB_ORIGIN: "",
+        BISECT_DEPLOYMENT_MODE: "saas",
+        CONTAINER_POOL_SIZE: "4",
+        CF_VERSION_METADATA: { id: versionId },
+        BISECT_WEB_CONTAINER: {
+          getByName: vi.fn(() => ({
+            fetch: vi.fn(async (req: Request) => {
+              seenWebRequests.push({ url: req.url, headers: new Headers(req.headers) });
+              if (req.headers.has("RSC") || new URL(req.url).searchParams.has("_rsc")) {
+                return new Response("0:[\"$\",\"div\",null,{}]\n", {
+                  status: 200,
+                  headers: { "Content-Type": "text/x-component" },
+                });
+              }
+              return new Response(`<html><body>Analytics ${versionId}</body></html>`, {
+                status: 200,
+                headers: {
+                  "Content-Type": "text/html; charset=utf-8",
+                  "Set-Cookie": "leak_me=1",
+                  "Cache-Control": "private, no-cache",
+                  Vary: "RSC, Next-Router-State-Tree",
+                },
+              });
+            }),
+          })),
+        },
+      }) as unknown as BisectCloudEnv;
+
+    const waitUntilPromises: Array<Promise<unknown>> = [];
+    const ctx = {
+      waitUntil: (p: Promise<unknown>) => {
+        waitUntilPromises.push(p);
+      },
+    } as unknown as ExecutionContext;
+
+    try {
+      const envV1 = makeWebEnv("ver-1");
+
+      // 1. First HTML request misses edge cache, strips Cookie/Authorization & query params, stores in caches.default.
+      const r1 = await worker.fetch(
+        new Request("https://bisect.example.com/analytics?days=30&repo=bisect", {
+          headers: {
+            Accept: "text/html,application/xhtml+xml",
+            Cookie: "bisect_session=secret",
+            Authorization: "Bearer secret-token",
+          },
+        }),
+        envV1,
+        ctx,
+      );
+      await Promise.all(waitUntilPromises);
+      expect(r1.status).toBe(200);
+      expect(r1.headers.get("X-Bisect-Edge-Html-Cache")).toBe("MISS");
+      expect(r1.headers.get("Cache-Control")).toBe("public, max-age=0, must-revalidate");
+      expect(r1.headers.get("Set-Cookie")).toBeNull();
+      expect(r1.headers.get("Vary")).toContain("RSC");
+      expect(await r1.text()).toContain("Analytics ver-1");
+      expect(seenWebRequests).toHaveLength(1);
+      expect(seenWebRequests[0]!.url).toBe("http://bisect-web/analytics");
+      expect(seenWebRequests[0]!.headers.get("Cookie")).toBeNull();
+      expect(seenWebRequests[0]!.headers.get("Authorization")).toBeNull();
+
+      // 2. Repeat HTML request with different query string hits edge cache with zero container call.
+      const r2 = await worker.fetch(
+        new Request("https://bisect.example.com/analytics?days=7", {
+          headers: { Accept: "text/html" },
+        }),
+        envV1,
+        ctx,
+      );
+      expect(r2.status).toBe(200);
+      expect(r2.headers.get("X-Bisect-Edge-Html-Cache")).toBe("HIT");
+      expect(r2.headers.get("Cache-Control")).toBe("public, max-age=0, must-revalidate");
+      expect(await r2.text()).toContain("Analytics ver-1");
+      expect(seenWebRequests).toHaveLength(1);
+
+      // 3. RSC navigation requests (RSC header or _rsc param) NEVER hit or poison the HTML cache.
+      const rsc1 = await worker.fetch(
+        new Request("https://bisect.example.com/analytics?_rsc=abc123", {
+          headers: { RSC: "1", Accept: "text/x-component", Cookie: "bisect_session=secret" },
+        }),
+        envV1,
+        ctx,
+      );
+      expect(rsc1.status).toBe(200);
+      expect(rsc1.headers.get("X-Bisect-Edge-Html-Cache")).toBeNull();
+      expect(rsc1.headers.get("Content-Type")).toBe("text/x-component");
+      expect(seenWebRequests).toHaveLength(2);
+      expect(seenWebRequests[1]!.url).toBe("http://bisect-web/analytics?_rsc=abc123");
+
+      // 4. Deploy version bump (ver-2) automatically busts edge cache and fetches fresh HTML.
+      const r3 = await worker.fetch(
+        new Request("https://bisect.example.com/analytics", {
+          headers: { Accept: "text/html" },
+        }),
+        makeWebEnv("ver-2"),
+        ctx,
+      );
+      await Promise.all(waitUntilPromises);
+      expect(r3.status).toBe(200);
+      expect(r3.headers.get("X-Bisect-Edge-Html-Cache")).toBe("MISS");
+      expect(await r3.text()).toContain("Analytics ver-2");
+      expect(seenWebRequests).toHaveLength(3);
+
+      // 5. External WEB_ORIGIN bypasses Worker-version-keyed HTML caching so external deploys never serve stale chunk hashes.
+      const origFetch = globalThis.fetch;
+      const extFetch = vi.fn(async () =>
+        new Response("<html><body>External Origin</body></html>", {
+          status: 200,
+          headers: { "Content-Type": "text/html; charset=utf-8" },
+        }),
+      );
+      globalThis.fetch = extFetch as unknown as typeof fetch;
+      try {
+        const extRes = await worker.fetch(
+          new Request("https://bisect.example.com/analytics", {
+            headers: { Accept: "text/html" },
+          }),
+          {
+            ...makeWebEnv("ver-2"),
+            WEB_ORIGIN: "https://web.external.example.com",
+          } as unknown as BisectCloudEnv,
+          ctx,
+        );
+        expect(extRes.status).toBe(200);
+        expect(extRes.headers.get("X-Bisect-Edge-Html-Cache")).toBeNull();
+        expect(await extRes.text()).toContain("External Origin");
+        expect(extFetch).toHaveBeenCalledTimes(1);
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+    } finally {
+      (globalThis as unknown as { caches?: unknown }).caches = origCaches;
+    }
+  });
+
+  it("blocks protocol-relative SSRF / open-proxy paths when WEB_ORIGIN or BISECT_WEB_CONTAINER is configured", async () => {
+    const origFetch = globalThis.fetch;
+    const fetchSpy = vi.fn(async () => new Response("upstream", { status: 200 }));
+    const webContainerFetch = vi.fn(async () => new Response("web-container", { status: 200 }));
+    globalThis.fetch = fetchSpy as unknown as typeof fetch;
+
+    try {
+      const extEnv = {
+        WEB_ORIGIN: "https://web.internal.example",
+        BISECT_DEPLOYMENT_MODE: "saas",
+        CONTAINER_POOL_SIZE: "4",
+      } as unknown as BisectCloudEnv;
+
+      const containerEnv = {
+        WEB_ORIGIN: "",
+        BISECT_DEPLOYMENT_MODE: "saas",
+        CONTAINER_POOL_SIZE: "4",
+        BISECT_WEB_CONTAINER: {
+          getByName: vi.fn(() => ({ fetch: webContainerFetch })),
+        },
+      } as unknown as BisectCloudEnv;
+
+      for (const maliciousUrl of [
+        "https://cloud.bisect.example.com//169.254.169.254/latest/meta-data/",
+        "https://cloud.bisect.example.com///evil.example.com/steal",
+        "https://cloud.bisect.example.com/\\evil.example.com/steal",
+        "https://cloud.bisect.example.com//internal/validate-mermaid",
+      ]) {
+        const resExt = await worker.fetch(new Request(maliciousUrl), extEnv, dummyCtx);
+        expect([400, 404]).toContain(resExt.status);
+
+        const resContainer = await worker.fetch(
+          new Request(maliciousUrl),
+          containerEnv,
+          dummyCtx,
+        );
+        expect([400, 404]).toContain(resContainer.status);
+      }
+
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(webContainerFetch).not.toHaveBeenCalled();
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });

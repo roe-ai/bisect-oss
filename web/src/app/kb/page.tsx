@@ -45,6 +45,7 @@ import {
   apiFetchCached,
   getCachedApiEntry,
   invalidateApiCache,
+  isAbortError,
 } from "@/lib/api";
 import { formatLocalDateTime } from "@/lib/time";
 import {
@@ -285,6 +286,24 @@ function KnowledgeBaseContent() {
     historyModeRef.current = "replace";
     setLoading(true);
     setReposError(null);
+
+    // When deep-linked to ?repo=<slug>, warm tree + initial doc in parallel with /api/kb/repos
+    // so the browser does not pay a serial repos -> tree -> doc waterfall.
+    if (initial.repo && !initial.repo.includes("/")) {
+      const warmTreeUrl = `/api/kb/${encodeURIComponent(initial.repo)}/tree`;
+      void apiFetchCached<KbTreeResponse>(warmTreeUrl, warmTreeUrl, {
+        freshMs: 60_000,
+        force: opts?.force,
+      }).catch(() => {});
+      if (initial.view?.kind !== "category") {
+        const warmPath = initial.view?.kind === "doc" && initial.view.path ? initial.view.path : "index.md";
+        const warmDocUrl = `/api/kb/${encodeURIComponent(initial.repo)}/doc?path=${encodeURIComponent(warmPath)}`;
+        void apiFetchCached<KbDocPayload>(warmDocUrl, warmDocUrl, {
+          freshMs: 60_000,
+          force: opts?.force,
+        }).catch(() => {});
+      }
+    }
 
     apiFetchCached<{ items: KbRepoItem[] }>("/api/kb/repos", "/api/kb/repos", {
       freshMs: 60_000,
@@ -552,20 +571,25 @@ function KnowledgeBaseContent() {
       return;
     }
     const reqId = ++searchReqRef.current;
+    const ctrl = new AbortController();
     const timer = window.setTimeout(() => {
       apiFetch<{ results: KbSearchHit[] }>(
-        `/api/kb/${encodeURIComponent(selectedRepo)}/search?q=${encodeURIComponent(q)}`
+        `/api/kb/${encodeURIComponent(selectedRepo)}/search?q=${encodeURIComponent(q)}`,
+        { signal: ctrl.signal }
       )
         .then((res) => {
-          if (reqId !== searchReqRef.current) return;
+          if (ctrl.signal.aborted || reqId !== searchReqRef.current) return;
           setHits(res.results || []);
         })
-        .catch(() => {
-          if (reqId !== searchReqRef.current) return;
+        .catch((err) => {
+          if (isAbortError(err) || ctrl.signal.aborted || reqId !== searchReqRef.current) return;
           setHits([]);
         });
     }, 200);
-    return () => window.clearTimeout(timer);
+    return () => {
+      window.clearTimeout(timer);
+      ctrl.abort();
+    };
   }, [selectedRepo, search]);
 
   const overviewItem = useMemo(

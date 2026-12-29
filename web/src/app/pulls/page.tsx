@@ -39,6 +39,7 @@ import {
 import { AutoMergeActionBadge } from "@/components/settings-tabs";
 import { ConfidencePill, SeverityBadge, StatusBadge } from "@/components/severity-badge";
 import {
+  ariaSortValue,
   buttonIconSmCls,
   buttonSecondaryCls,
   buttonSecondarySmCls,
@@ -50,10 +51,12 @@ import {
   SearchInput,
   SegmentedControl,
   Select,
+  SortHeaderButton,
   TableSectionHeader,
   tableHeaderRowCompactCls,
   tableRowHoverCls,
   toolbarCls,
+  type SortDirection,
 } from "@/components/ui";
 import {
   apiFetch,
@@ -180,7 +183,43 @@ function readableError(err: unknown): string {
 
 const DEFAULT_RUNS_PAGE_SIZE = 25;
 const RUNS_PAGE_SIZE_OPTIONS = [10, 25, 50, 100];
+
+type RunsSortBy =
+  | "started_at"
+  | "pr"
+  | "confidence_score"
+  | "round_number"
+  | "findings_count"
+  | "pr_author"
+  | "reviewer"
+  | "effort"
+  | "cache_hit_pct"
+  | "latency_ms"
+  | "cost";
+
+const VALID_RUNS_SORTS: ReadonlySet<string> = new Set([
+  "started_at",
+  "pr",
+  "confidence_score",
+  "round_number",
+  "findings_count",
+  "pr_author",
+  "reviewer",
+  "effort",
+  "cache_hit_pct",
+  "latency_ms",
+  "cost",
+]);
+
+function defaultRunsSortDir(key: RunsSortBy): SortDirection {
+  return key === "pr" || key === "pr_author" || key === "reviewer" ? "asc" : "desc";
+}
 const PULLS_IDLE_PAUSE_MS = 20 * 60_000;
+const PULLS_ACTIVE_JOB_IDLE_PAUSE_MS = 60 * 60_000;
+const SSE_RECONNECT_BASE_MS = 3_000;
+const SSE_RECONNECT_MAX_MS = 30_000;
+const SSE_FALLBACK_POLL_MS = 20_000;
+const SSE_AUTH_PROBE_COOLDOWN_MS = 30_000;
 
 function computePullsSnapshotSig(res: PullsSnapshotResponse): string {
   const itemsSig = (res.items || [])
@@ -253,22 +292,30 @@ const DetailActiveJobBanner = memo(function DetailActiveJobBanner({
 });
 
 export default function CodeReviewsPage() {
-  const { agyEnabled } = useAuth();
+  const { agyEnabled, activeOrg } = useAuth();
   const [viewMode, setViewMode] = useState<"inbox" | "runs">("inbox");
   const [prState, setPrState] = useState<PrInboxState>("open");
   const [inboxRefreshToken, setInboxRefreshToken] = useState(0);
+  const [inboxManualRefreshToken, setInboxManualRefreshToken] = useState(0);
   const [source, setSource] = useState<SourceFilter>("all");
   const [repo, setRepo] = useState("");
   const [debouncedRepo, setDebouncedRepo] = useState("");
   const [prFilter, setPrFilter] = useState<number | null>(null);
+  const [runsSort, setRunsSort] = useState<{ key: RunsSortBy; dir: SortDirection }>({
+    key: "started_at",
+    dir: "desc",
+  });
+  const runsSortBy = runsSort.key;
+  const runsSortDir = runsSort.dir;
   const [runsPage, setRunsPage] = useState<number>(1);
   const [runsPageSize, setRunsPageSize] = useState<number>(DEFAULT_RUNS_PAGE_SIZE);
   const [runsTotal, setRunsTotal] = useState<number>(0);
   const [runsTotalLoaded, setRunsTotalLoaded] = useState(false);
   const [allRunsTotal, setAllRunsTotal] = useState<number | null>(
     () =>
-      getCachedApiEntry<PullsSnapshotResponse>("/api/pulls|limit=12|offset=0|source=all")?.data
-        ?.total ??
+      getCachedApiEntry<PullsInboxResponse>(
+        "/api/pulls/inbox|state=open|source=all|sort=activity|page=1|page_size=20"
+      )?.data?.runs_total ??
       getCachedApiEntry<PullsSnapshotResponse>(
         `/api/pulls|limit=${DEFAULT_RUNS_PAGE_SIZE}|offset=0|source=all`
       )?.data?.total ??
@@ -291,14 +338,22 @@ export default function CodeReviewsPage() {
   const [runs, setRuns] = useState<ReviewRunSummary[]>([]);
   const [firehoseRuns, setFirehoseRuns] = useState<ReviewRunSummary[]>(
     () =>
-      getCachedApiEntry<PullsSnapshotResponse>("/api/pulls|limit=12|offset=0|source=all")?.data
-        ?.items ?? []
+      getCachedApiEntry<PullsInboxResponse>(
+        "/api/pulls/inbox|state=open|source=all|sort=activity|page=1|page_size=20"
+      )?.data?.recent_runs ?? []
   );
-  const [activeJobs, setActiveJobs] = useState<ActiveReviewJob[]>([]);
-  const [activeCounts, setActiveCounts] = useState<{ running: number; queued: number }>({
-    running: 0,
-    queued: 0,
-  });
+  const [activeJobs, setActiveJobs] = useState<ActiveReviewJob[]>(
+    () =>
+      getCachedApiEntry<PullsInboxResponse>(
+        "/api/pulls/inbox|state=open|source=all|sort=activity|page=1|page_size=20"
+      )?.data?.active_jobs ?? []
+  );
+  const [activeCounts, setActiveCounts] = useState<{ running: number; queued: number }>(
+    () =>
+      getCachedApiEntry<PullsInboxResponse>(
+        "/api/pulls/inbox|state=open|source=all|sort=activity|page=1|page_size=20"
+      )?.data?.active_counts ?? { running: 0, queued: 0 }
+  );
   const [effectiveBackend, setEffectiveBackend] = useState<ReviewerBackend | null>(null);
   const [streamState, setStreamState] = useState<"connecting" | "live" | "reconnecting">("connecting");
   const [liveEnabled, setLiveEnabled] = useState(true);
@@ -306,6 +361,10 @@ export default function CodeReviewsPage() {
   const [lastUpdatedAt, setLastUpdatedAt] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [detail, setDetail] = useState<ReviewRunDetail | null>(null);
+  const [detailRunId, setDetailRunId] = useState<number | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState<string | null>(null);
+  const [traceExpanded, setTraceExpanded] = useState(false);
   const [cockpitTab, setCockpitTab] = useState<"overview" | "tour" | "diff" | "chat">("overview");
   const [liveState, setLiveState] = useState<PrLiveState | null>(null);
   const [liveLoading, setLiveLoading] = useState(false);
@@ -328,13 +387,16 @@ export default function CodeReviewsPage() {
 
   const visible = useDocumentVisible();
   const { isIdle, markActive } = useIdlePause(
-    PULLS_IDLE_PAUSE_MS,
-    liveEnabled && activeJobs.length === 0
+    activeJobs.length > 0 && streamState === "live"
+      ? PULLS_ACTIVE_JOB_IDLE_PAUSE_MS
+      : PULLS_IDLE_PAUSE_MS,
+    liveEnabled
   );
-  const isIdlePaused = liveEnabled && isIdle && activeJobs.length === 0;
+  const isIdlePaused = liveEnabled && isIdle;
   const detailCtrlRef = useRef<AbortController | null>(null);
   const lastSnapSigRef = useRef<string>("");
   const lastLoadedQsRef = useRef<string>("");
+  const hadConnectedEverRef = useRef<boolean>(false);
 
   const syncRunQueryParam = useCallback((id: number | null) => {
     if (typeof window === "undefined") return;
@@ -361,60 +423,72 @@ export default function CodeReviewsPage() {
       detailCtrlRef.current?.abort();
       const ctrl = new AbortController();
       detailCtrlRef.current = ctrl;
+      setDetailRunId(id);
+      setDetailLoading(true);
+      setDetailError(null);
+      setTraceExpanded(false);
       setRetriggerMsg(null);
       setCockpitTab("overview");
       setSelectedDiffFile(null);
       setLiveState(null);
+      setLiveLoading(true);
+      if (updateUrl) syncRunQueryParam(id);
+
+      // Fire detail and live GitHub state in parallel (eliminates serial waterfall on drawer open).
       apiFetch<ReviewRunDetail>(`/api/pulls/${id}`, { signal: ctrl.signal })
         .then((res) => {
           if (ctrl.signal.aborted) return;
           setDetail(res);
-          if (updateUrl) syncRunQueryParam(id);
+          setDetailLoading(false);
         })
         .catch((err) => {
           if (isAbortError(err) || ctrl.signal.aborted) return;
           setDetail(null);
+          setDetailError(readableError(err));
+          setDetailLoading(false);
+        });
+
+      apiFetch<PrLiveState>(`/api/pulls/${id}/live`, {
+        signal: ctrl.signal,
+        timeoutMs: 15_000,
+      })
+        .then((res) => {
+          if (!ctrl.signal.aborted) setLiveState(res);
+        })
+        .catch((err) => {
+          if (isAbortError(err) || ctrl.signal.aborted) return;
+          setLiveState({ available: false, checks: [], files: [] });
+        })
+        .finally(() => {
+          if (!ctrl.signal.aborted) setLiveLoading(false);
         });
     },
     [syncRunQueryParam]
   );
 
-  const closeRun = () => {
+  const closeRun = useCallback(() => {
     detailCtrlRef.current?.abort();
     detailCtrlRef.current = null;
     setDetail(null);
+    setDetailRunId(null);
+    setDetailLoading(false);
+    setDetailError(null);
+    setTraceExpanded(false);
     setLiveState(null);
+    setLiveLoading(false);
     setSelectedDiffFile(null);
     setRetriggerMsg(null);
     syncRunQueryParam(null);
-  };
+  }, [syncRunQueryParam]);
 
   useEffect(() => {
-    if (!detail?.id) {
-      setLiveState(null);
-      setLiveLoading(false);
-      return;
-    }
-    const ctrl = new AbortController();
-    setLiveLoading(true);
-    apiFetch<PrLiveState>(`/api/pulls/${detail.id}/live`, {
-      signal: ctrl.signal,
-      timeoutMs: 15_000,
-    })
-      .then((res) => {
-        if (!ctrl.signal.aborted) setLiveState(res);
-      })
-      .catch((err) => {
-        if (isAbortError(err) || ctrl.signal.aborted) return;
-        setLiveState({ available: false, checks: [], files: [] });
-      })
-      .finally(() => {
-        if (!ctrl.signal.aborted) setLiveLoading(false);
-      });
-    return () => {
-      ctrl.abort();
+    if (detailRunId === null && !detail) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") closeRun();
     };
-  }, [detail?.id]);
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [detailRunId, detail, closeRun]);
 
   useEffect(() => {
     return () => {
@@ -482,18 +556,26 @@ export default function CodeReviewsPage() {
       stateCounts: { open: number; closed: number; all: number };
       activeJobs?: ActiveReviewJob[];
       activeCounts?: { running: number; queued: number };
+      recentRuns?: ReviewRunSummary[];
+      runsTotal?: number;
       effectiveBackend?: ReviewerBackend;
       lastUpdatedAt: string;
     }) => {
       if (meta.stateCounts) setInboxStateCounts(meta.stateCounts);
       if (Array.isArray(meta.activeJobs)) setActiveJobs(meta.activeJobs);
       if (meta.activeCounts) setActiveCounts(meta.activeCounts);
+      if (Array.isArray(meta.recentRuns)) setFirehoseRuns(meta.recentRuns);
+      if (typeof meta.runsTotal === "number") setAllRunsTotal(meta.runsTotal);
       if (meta.effectiveBackend) setEffectiveBackend(meta.effectiveBackend);
       setLastUpdatedAt(meta.lastUpdatedAt);
       setRefreshing(false);
     },
     []
   );
+
+  const handleInboxRefreshSettled = useCallback(() => {
+    setRefreshing(false);
+  }, []);
 
   const handleViewModeChange = (next: "inbox" | "runs") => {
     if (next === viewMode) return;
@@ -503,6 +585,8 @@ export default function CodeReviewsPage() {
       const url = new URL(window.location.href);
       url.searchParams.delete("page");
       url.searchParams.delete("page_size");
+      url.searchParams.delete("sort");
+      url.searchParams.delete("sort_dir");
       if (next === "runs") {
         url.searchParams.set("view", "runs");
       } else {
@@ -515,8 +599,17 @@ export default function CodeReviewsPage() {
     }
     if (next === "runs") {
       setRunsPage(1);
+      setRunsSort({ key: "started_at", dir: "desc" });
     }
   };
+
+  const toggleRunsSort = useCallback((key: RunsSortBy) => {
+    setRunsSort((prev) =>
+      prev.key === key
+        ? { key, dir: prev.dir === "desc" ? "asc" : "desc" }
+        : { key, dir: defaultRunsSortDir(key) }
+    );
+  }, []);
 
   useEffect(() => {
     const sp = new URLSearchParams(window.location.search);
@@ -528,6 +621,8 @@ export default function CodeReviewsPage() {
     const rawRun = Number(sp.get("run"));
     const rawPage = Number(sp.get("page"));
     const rawPageSize = Number(sp.get("page_size"));
+    const rawSort = (sp.get("sort") || "").trim().toLowerCase();
+    const rawSortDir = (sp.get("sort_dir") || "").trim().toLowerCase();
 
     const startInRuns =
       rawView === "runs" ||
@@ -536,6 +631,16 @@ export default function CodeReviewsPage() {
       setViewMode("runs");
       if (Number.isInteger(rawPage) && rawPage >= 1) setRunsPage(rawPage);
       if (RUNS_PAGE_SIZE_OPTIONS.includes(rawPageSize)) setRunsPageSize(rawPageSize);
+      const hydratedKey: RunsSortBy = VALID_RUNS_SORTS.has(rawSort)
+        ? (rawSort as RunsSortBy)
+        : "started_at";
+      const hydratedDir: SortDirection =
+        rawSortDir === "asc" || rawSortDir === "desc"
+          ? rawSortDir
+          : defaultRunsSortDir(hydratedKey);
+      if (hydratedKey !== "started_at" || hydratedDir !== "desc") {
+        setRunsSort({ key: hydratedKey, dir: hydratedDir });
+      }
     }
     if (rawState === "open" || rawState === "closed" || rawState === "all") {
       setPrState(rawState);
@@ -569,7 +674,13 @@ export default function CodeReviewsPage() {
 
   // Reset runsPage when runs-view filters change (after initial URL hydration).
   const prevRunsFilterSigRef = useRef<string | null>(null);
-  const runsFilterSig = `${source}|${debouncedRepo}|${prFilter ?? ""}|${runsPageSize}`;
+  const runsFilterSig = `${source}|${debouncedRepo}|${prFilter ?? ""}|${runsSortBy}|${runsSortDir}|${runsPageSize}`;
+  const isRunsPageResetPending =
+    urlReady &&
+    viewMode === "runs" &&
+    prevRunsFilterSigRef.current !== null &&
+    prevRunsFilterSigRef.current !== runsFilterSig &&
+    runsPage !== 1;
   useEffect(() => {
     if (!urlReady) return;
     if (prevRunsFilterSigRef.current !== null && prevRunsFilterSigRef.current !== runsFilterSig) {
@@ -589,40 +700,50 @@ export default function CodeReviewsPage() {
     else url.searchParams.set("page", String(runsPage));
     if (runsPageSize === DEFAULT_RUNS_PAGE_SIZE) url.searchParams.delete("page_size");
     else url.searchParams.set("page_size", String(runsPageSize));
+    if (runsSortBy === "started_at" && runsSortDir === "desc") {
+      url.searchParams.delete("sort");
+      url.searchParams.delete("sort_dir");
+    } else {
+      url.searchParams.set("sort", runsSortBy);
+      if (runsSortDir === defaultRunsSortDir(runsSortBy)) url.searchParams.delete("sort_dir");
+      else url.searchParams.set("sort_dir", runsSortDir);
+    }
     window.history.replaceState(null, "", url.pathname + url.search);
-  }, [urlReady, viewMode, debouncedRepo, runsPage, runsPageSize]);
+  }, [urlReady, viewMode, debouncedRepo, runsPage, runsPageSize, runsSortBy, runsSortDir]);
 
+  const viewModeRef = useRef(viewMode);
+  viewModeRef.current = viewMode;
+  const onLiveEventRef = useRef<(() => void) | null>(null);
+
+  // Lane 1: Direct Review runs data fetcher (runs ONLY on the Review runs tab; never waits for SSE).
   useEffect(() => {
-    if (!urlReady) return;
+    if (!urlReady || viewMode !== "runs" || isRunsPageResetPending) return;
     let cancelled = false;
-    const isInboxMode = viewMode === "inbox";
-    const runsOffset = isInboxMode ? 0 : (runsPage - 1) * runsPageSize;
-    const effectiveLimit = isInboxMode ? 12 : runsPageSize;
-    const isDefaultFirehoseQuery = isInboxMode && source === "all";
-    const defaultFirehoseKey = "/api/pulls|limit=12|offset=0|source=all";
+    const runsOffset = (runsPage - 1) * runsPageSize;
     const isDefaultPullsQuery =
-      !isInboxMode &&
       source === "all" &&
       !debouncedRepo &&
       prFilter === null &&
+      runsSortBy === "started_at" &&
+      runsSortDir === "desc" &&
       runsPage === 1 &&
       runsPageSize === DEFAULT_RUNS_PAGE_SIZE;
     const defaultPullsKey = `/api/pulls|limit=${DEFAULT_RUNS_PAGE_SIZE}|offset=0|source=all`;
     const initialSnapEntry = isDefaultPullsQuery
       ? getCachedApiEntry<PullsSnapshotResponse>(defaultPullsKey)
-      : isDefaultFirehoseQuery
-        ? getCachedApiEntry<PullsSnapshotResponse>(defaultFirehoseKey)
-        : null;
+      : null;
     const initialSnap = initialSnapEntry?.data ?? null;
     const initialSnapFresh = Boolean(initialSnapEntry?.fresh);
 
     const sp = new URLSearchParams({
       source,
-      limit: String(effectiveLimit),
+      limit: String(runsPageSize),
       offset: String(runsOffset),
     });
-    if (!isInboxMode && debouncedRepo) sp.set("repo", debouncedRepo);
-    if (!isInboxMode && prFilter !== null) sp.set("pr", String(prFilter));
+    if (debouncedRepo) sp.set("repo", debouncedRepo);
+    if (prFilter !== null) sp.set("pr", String(prFilter));
+    if (runsSortBy !== "started_at") sp.set("sort_by", runsSortBy);
+    if (runsSortBy !== "started_at" || runsSortDir !== "desc") sp.set("sort_dir", runsSortDir);
     const qs = sp.toString();
     const queryChanged = lastLoadedQsRef.current !== qs;
     if (queryChanged) {
@@ -630,28 +751,7 @@ export default function CodeReviewsPage() {
     }
 
     let inFlightCtrl: AbortController | null = null;
-    let fallbackTimer: number | null = null;
-    let initialSseTimer: number | null = null;
-    let eventRefreshTimer: number | null = null;
-    let pendingEventRefresh = false;
-    let receivedFirstLivePayload = false;
-    let hadPriorSnapshotInEffect = false;
-    let hasConnectedOnce = false;
-    let hadDisconnect = false;
-
-    const clearFallbackTimer = () => {
-      if (fallbackTimer !== null) {
-        window.clearTimeout(fallbackTimer);
-        fallbackTimer = null;
-      }
-    };
-
-    const clearEventRefreshTimer = () => {
-      if (eventRefreshTimer !== null) {
-        window.clearTimeout(eventRefreshTimer);
-        eventRefreshTimer = null;
-      }
-    };
+    let pendingRefresh = false;
 
     const applySnapshot = (
       res: PullsSnapshotResponse,
@@ -659,47 +759,34 @@ export default function CodeReviewsPage() {
     ) => {
       if (cancelled) return;
       const fromCache = Boolean(opts?.fromCache);
-      if (!fromCache) {
-        receivedFirstLivePayload = true;
-        setRunsError(null);
-      }
+      if (!fromCache) setRunsError(null);
       lastLoadedQsRef.current = qs;
-      if (!fromCache && initialSseTimer !== null) {
-        window.clearTimeout(initialSseTimer);
-        initialSseTimer = null;
-      }
-      if (!fromCache && !opts?.skipCacheWrite) {
-        if (isDefaultPullsQuery) {
-          setCachedApiData(defaultPullsKey, res);
-        } else if (isDefaultFirehoseQuery) {
-          setCachedApiData(defaultFirehoseKey, res);
-        }
+      if (!fromCache && !opts?.skipCacheWrite && isDefaultPullsQuery) {
+        setCachedApiData(defaultPullsKey, res);
       }
       const nextSig = computePullsSnapshotSig(res);
-      const changed = nextSig !== lastSnapSigRef.current;
-      if (changed) {
+      if (nextSig !== lastSnapSigRef.current) {
         lastSnapSigRef.current = nextSig;
-        if (isInboxMode) {
-          setFirehoseRuns(res.items || []);
-          if (typeof res.total === "number") {
-            setAllRunsTotal(res.total);
-          }
-        } else {
-          const nextTotal = res.total ?? (res.items || []).length;
-          setRuns(res.items || []);
-          setRunsTotal(nextTotal);
-          setRunsTotalLoaded(true);
-          if (!debouncedRepo && prFilter === null && typeof res.total === "number") {
-            setAllRunsTotal(res.total);
-          }
-          if (runsPage === 1 && !debouncedRepo && prFilter === null) {
-            setFirehoseRuns((res.items || []).slice(0, 12));
-          }
-          if (nextTotal > 0) {
-            const maxPage = Math.max(1, Math.ceil(nextTotal / runsPageSize));
-            if (runsPage > maxPage) {
-              setRunsPage(maxPage);
-            }
+        const nextTotal = res.total ?? (res.items || []).length;
+        setRuns(res.items || []);
+        setRunsTotal(nextTotal);
+        setRunsTotalLoaded(true);
+        if (!debouncedRepo && prFilter === null && typeof res.total === "number") {
+          setAllRunsTotal(res.total);
+        }
+        if (
+          runsPage === 1 &&
+          !debouncedRepo &&
+          prFilter === null &&
+          runsSortBy === "started_at" &&
+          runsSortDir === "desc"
+        ) {
+          setFirehoseRuns((res.items || []).slice(0, 12));
+        }
+        if (nextTotal > 0) {
+          const maxPage = Math.max(1, Math.ceil(nextTotal / runsPageSize));
+          if (runsPage > maxPage) {
+            setRunsPage(maxPage);
           }
         }
         if (Array.isArray(res.active_jobs)) {
@@ -716,14 +803,10 @@ export default function CodeReviewsPage() {
         if (res.effective_backend) {
           setEffectiveBackend(res.effective_backend);
         }
-        if (isInboxMode && hadPriorSnapshotInEffect) {
-          setInboxRefreshToken((t) => t + 1);
-        }
       }
-      hadPriorSnapshotInEffect = true;
       setLastUpdatedAt(new Date().toISOString());
       setLoading(false);
-      if (!isInboxMode && pendingAutoOpenRef.current && (res.items || []).length > 0) {
+      if (pendingAutoOpenRef.current && (res.items || []).length > 0) {
         pendingAutoOpenRef.current = false;
         const targetRound = pendingRoundRef.current;
         pendingRoundRef.current = null;
@@ -737,18 +820,11 @@ export default function CodeReviewsPage() {
       }
     };
 
-    const scheduleFallbackPoll = () => {
-      clearFallbackTimer();
-      if (cancelled || streamStateRef.current === "live") return;
-      fallbackTimer = window.setTimeout(() => {
-        fallbackTimer = null;
-        if (cancelled || streamStateRef.current === "live") return;
-        fetchOnce(false, true);
-      }, 15_000);
-    };
-
-    const fetchOnce = (manual = false, rescheduleFallback = false, useCache = false) => {
-      if (inFlightCtrl && !manual) return;
+    const fetchOnce = (manual = false, useCache = false) => {
+      if (inFlightCtrl && !manual) {
+        pendingRefresh = true;
+        return;
+      }
       if (manual && inFlightCtrl) {
         inFlightCtrl.abort();
       }
@@ -758,17 +834,12 @@ export default function CodeReviewsPage() {
         setRefreshing(true);
         setRunsError(null);
       }
-      const defaultCacheKey = isDefaultPullsQuery
-        ? defaultPullsKey
-        : isDefaultFirehoseQuery
-          ? defaultFirehoseKey
-          : null;
-      const viaCached = !manual && useCache && Boolean(defaultCacheKey);
+      const viaCached = !manual && useCache && isDefaultPullsQuery;
       const req = viaCached
-        ? apiFetchCached<PullsSnapshotResponse>(defaultCacheKey!, `/api/pulls?${qs}`)
+        ? apiFetchCached<PullsSnapshotResponse>(defaultPullsKey, `/api/pulls?${qs}`)
         : apiFetch<PullsSnapshotResponse>(`/api/pulls?${qs}`, {
             signal: ctrl.signal,
-            timeoutMs: 12_000,
+            timeoutMs: 15_000,
           });
       req
         .then((res) => {
@@ -777,42 +848,25 @@ export default function CodeReviewsPage() {
         .catch((err) => {
           if (isAbortError(err) || ctrl.signal.aborted) return;
           if (!cancelled) {
-            if (!isInboxMode) {
-              setRunsError(`Could not load review runs: ${readableError(err)}`);
-            }
+            setRunsError(`Could not load review runs: ${readableError(err)}`);
             setLoading(false);
           }
         })
         .finally(() => {
           if (inFlightCtrl === ctrl) inFlightCtrl = null;
           if (!cancelled && manual) setRefreshing(false);
-          if (!cancelled && pendingEventRefresh) {
-            pendingEventRefresh = false;
-            scheduleEventRefresh();
-          } else if (!cancelled && rescheduleFallback && streamStateRef.current !== "live") {
-            scheduleFallbackPoll();
+          if (!cancelled && pendingRefresh) {
+            pendingRefresh = false;
+            fetchOnce(false, false);
           }
         });
     };
 
-    const scheduleEventRefresh = () => {
-      if (cancelled) return;
-      clearEventRefreshTimer();
-      eventRefreshTimer = window.setTimeout(() => {
-        eventRefreshTimer = null;
-        if (cancelled) return;
-        if (inFlightCtrl) {
-          pendingEventRefresh = true;
-          return;
-        }
-        fetchOnce(false);
-      }, 300);
-    };
-
     refreshSnapshotRef.current = () => {
       markActive();
-      fetchOnce(true);
+      fetchOnce(true, false);
     };
+    onLiveEventRef.current = () => fetchOnce(false, false);
 
     if (initialSnap) {
       applySnapshot(initialSnap, { fromCache: true });
@@ -821,66 +875,203 @@ export default function CodeReviewsPage() {
       setLoading(true);
     }
     setRefreshing(false);
-
-    // Pause both SSE and background polling when paused, hidden, or long-idle,
-    // while still executing one-shot loads whenever filters/limit change.
-    const streamActive = liveEnabled && visible && !isIdlePaused;
-    if (!streamActive) {
-      if (!initialSnapFresh && queryChanged) {
-        fetchOnce(false, false, true);
-      }
-      return () => {
-        cancelled = true;
-        refreshSnapshotRef.current = null;
-        inFlightCtrl?.abort();
-      };
+    if (!initialSnapFresh) {
+      fetchOnce(false, true);
     }
 
-    updateStreamState("connecting");
+    return () => {
+      cancelled = true;
+      refreshSnapshotRef.current = null;
+      onLiveEventRef.current = null;
+      inFlightCtrl?.abort();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [urlReady, viewMode, isRunsPageResetPending, source, debouncedRepo, prFilter, runsSortBy, runsSortDir, runsPage, runsPageSize]);
 
+  // Lane 2: Persistent org-scoped live SSE event stream (never torn down on tab/filter/page changes).
+  // Manages explicit exponential-backoff reconnects so HTTP 429/502/503 responses (which put
+  // native EventSource into a permanent CLOSED state) and sleep/Wi-Fi drops always self-heal.
+  useEffect(() => {
+    const streamActive = liveEnabled && visible && !isIdlePaused;
+    if (!streamActive) {
+      return;
+    }
+
+    let cancelled = false;
+    let stoppedForAuth = false;
     let es: EventSource | null = null;
-    if (typeof window !== "undefined" && typeof EventSource !== "undefined") {
-      es = new EventSource(`/api/pulls/stream?${qs}`, { withCredentials: true });
-      // If SSE fails to emit its initial snapshot quickly (e.g. proxy buffering), fall back once.
-      initialSseTimer = window.setTimeout(() => {
-        initialSseTimer = null;
-        if (!cancelled && !receivedFirstLivePayload) {
-          fetchOnce(false, false, true);
-        }
-      }, 2_500);
+    let reconnectTimer: number | null = null;
+    let fallbackTimer: number | null = null;
+    let eventRefreshTimer: number | null = null;
+    let probeCtrl: AbortController | null = null;
+    let reconnectAttempt = 0;
+    let lastAuthProbeAt = 0;
+    let hasConnectedInSession = false;
+    let hadDisconnect = false;
+    let lastSseSnapSig = "";
 
-      es.onopen = () => {
-        if (!cancelled) {
-          updateStreamState("live");
-          clearFallbackTimer();
+    const clearReconnectTimer = () => {
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+    };
+    const clearFallbackTimer = () => {
+      if (fallbackTimer !== null) {
+        window.clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
+    };
+    const clearEventRefreshTimer = () => {
+      if (eventRefreshTimer !== null) {
+        window.clearTimeout(eventRefreshTimer);
+        eventRefreshTimer = null;
+      }
+    };
+    const closeStream = () => {
+      if (es) {
+        es.onopen = null;
+        es.onerror = null;
+        es.close();
+        es = null;
+      }
+    };
+
+    const triggerActiveViewRefresh = () => {
+      if (cancelled || stoppedForAuth || document.visibilityState !== "visible") return;
+      if (viewModeRef.current === "inbox") {
+        setInboxRefreshToken((t) => t + 1);
+      } else {
+        onLiveEventRef.current?.();
+      }
+    };
+
+    const scheduleEventRefresh = () => {
+      if (cancelled || stoppedForAuth) return;
+      clearEventRefreshTimer();
+      eventRefreshTimer = window.setTimeout(() => {
+        eventRefreshTimer = null;
+        triggerActiveViewRefresh();
+      }, 300);
+    };
+
+    const scheduleFallbackPoll = () => {
+      clearFallbackTimer();
+      if (cancelled || stoppedForAuth || streamStateRef.current === "live") return;
+      fallbackTimer = window.setTimeout(() => {
+        fallbackTimer = null;
+        if (cancelled || stoppedForAuth || streamStateRef.current === "live") return;
+        if (document.visibilityState === "visible") {
+          triggerActiveViewRefresh();
         }
-      };
-      es.addEventListener("connected", () => {
-        if (cancelled) return;
-        const isReconnect = hasConnectedOnce || hadDisconnect;
-        hasConnectedOnce = true;
-        hadDisconnect = false;
-        updateStreamState("live");
-        clearFallbackTimer();
-        if (initialSseTimer !== null) {
-          window.clearTimeout(initialSseTimer);
-          initialSseTimer = null;
-        }
-        if (isReconnect) {
-          // Always reconcile missed updates from the server after an SSE disconnect/reconnect.
-          if (inFlightCtrl) {
-            pendingEventRefresh = true;
-          } else {
-            fetchOnce(false, false, false);
+        scheduleFallbackPoll();
+      }, SSE_FALLBACK_POLL_MS);
+    };
+
+    const maybeProbeAuth = () => {
+      const now = Date.now();
+      if (
+        authProbeInFlightRef.current ||
+        now - lastAuthProbeAt < SSE_AUTH_PROBE_COOLDOWN_MS
+      ) {
+        return;
+      }
+      lastAuthProbeAt = now;
+      authProbeInFlightRef.current = true;
+      probeCtrl?.abort();
+      const currentProbe = new AbortController();
+      probeCtrl = currentProbe;
+      const probeTimer = window.setTimeout(() => currentProbe.abort(), 8_000);
+      fetch("/api/auth/me", {
+        credentials: "same-origin",
+        cache: "no-store",
+        signal: currentProbe.signal,
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((auth: { auth_required?: boolean; authenticated?: boolean } | null) => {
+          if (
+            !cancelled &&
+            auth?.auth_required &&
+            !auth?.authenticated &&
+            !window.location.pathname.startsWith("/login")
+          ) {
+            stoppedForAuth = true;
+            closeStream();
+            clearReconnectTimer();
+            clearFallbackTimer();
+            const next = encodeURIComponent(window.location.pathname + window.location.search);
+            window.location.replace(`/login?next=${next}`);
           }
-        } else if (!initialSnapFresh) {
-          // Skip redundant immediate fetch on initial connect when hydrated from a fresh cache hit;
-          // live SSE `snapshot` / `job.*` events will stream any new updates.
-          fetchOnce(false, false, true);
+        })
+        .catch(() => {
+          // Network/deploy hiccup — backoff reconnect + fallback poll will keep updating.
+        })
+        .finally(() => {
+          window.clearTimeout(probeTimer);
+          if (probeCtrl === currentProbe) probeCtrl = null;
+          authProbeInFlightRef.current = false;
+        });
+    };
+
+    const scheduleReconnect = (immediate = false) => {
+      clearReconnectTimer();
+      if (cancelled || stoppedForAuth) return;
+      const baseDelay = immediate
+        ? 500
+        : Math.min(SSE_RECONNECT_MAX_MS, SSE_RECONNECT_BASE_MS * 2 ** Math.min(reconnectAttempt, 4));
+      const jitter = immediate ? 0 : Math.floor(Math.random() * 1_000);
+      reconnectAttempt += 1;
+      reconnectTimer = window.setTimeout(() => {
+        reconnectTimer = null;
+        if (!cancelled && !stoppedForAuth && document.visibilityState === "visible") {
+          connectStream();
+        }
+      }, baseDelay + jitter);
+    };
+
+    const connectStream = () => {
+      if (cancelled || stoppedForAuth) return;
+      closeStream();
+      clearReconnectTimer();
+      if (typeof window === "undefined" || typeof EventSource === "undefined") {
+        updateStreamState("reconnecting");
+        scheduleFallbackPoll();
+        return;
+      }
+      const streamSp = new URLSearchParams({ limit: "12", offset: "0" });
+      if (activeOrg?.id) {
+        streamSp.set("org_id", String(activeOrg.id));
+      }
+      const nextEs = new EventSource(`/api/pulls/stream?${streamSp.toString()}`, {
+        withCredentials: true,
+      });
+      es = nextEs;
+
+      nextEs.onopen = () => {
+        if (cancelled || es !== nextEs) return;
+        reconnectAttempt = 0;
+        clearReconnectTimer();
+        clearFallbackTimer();
+        updateStreamState("live");
+      };
+      nextEs.addEventListener("connected", () => {
+        if (cancelled || es !== nextEs) return;
+        const isReconnect = hadConnectedEverRef.current || hasConnectedInSession || hadDisconnect;
+        hadConnectedEverRef.current = true;
+        hasConnectedInSession = true;
+        hadDisconnect = false;
+        reconnectAttempt = 0;
+        clearReconnectTimer();
+        clearFallbackTimer();
+        updateStreamState("live");
+        if (isReconnect) {
+          // Reconcile missed updates after returning from idle/hidden or recovering from a drop.
+          scheduleEventRefresh();
         }
       });
       const onCoordinatorJobEvent = () => {
-        if (cancelled) return;
+        if (cancelled || es !== nextEs) return;
+        reconnectAttempt = 0;
         updateStreamState("live");
         clearFallbackTimer();
         scheduleEventRefresh();
@@ -891,79 +1082,82 @@ export default function CodeReviewsPage() {
         "review_job.completed",
         "review_job.failed",
       ] as const) {
-        es.addEventListener(evtName, onCoordinatorJobEvent);
+        nextEs.addEventListener(evtName, onCoordinatorJobEvent);
       }
-      es.addEventListener("snapshot", (event) => {
-        if (cancelled) return;
+      nextEs.addEventListener("snapshot", (event) => {
+        if (cancelled || es !== nextEs) return;
         try {
           const parsed = JSON.parse((event as MessageEvent<string>).data) as PullsSnapshotResponse;
+          reconnectAttempt = 0;
           updateStreamState("live");
           clearFallbackTimer();
-          applySnapshot(parsed);
+          if (Array.isArray(parsed.active_jobs)) setActiveJobs(parsed.active_jobs);
+          if (parsed.active_counts) setActiveCounts(parsed.active_counts);
+          if (parsed.effective_backend) setEffectiveBackend(parsed.effective_backend);
+          if (Array.isArray(parsed.items)) {
+            setFirehoseRuns(parsed.items.slice(0, 12));
+            if (typeof parsed.total === "number") setAllRunsTotal(parsed.total);
+          }
+          const nextSig = computePullsSnapshotSig(parsed);
+          if ((hadConnectedEverRef.current || hasConnectedInSession) && nextSig !== lastSseSnapSig) {
+            lastSseSnapSig = nextSig;
+            scheduleEventRefresh();
+          } else {
+            lastSseSnapSig = nextSig;
+          }
+          hadConnectedEverRef.current = true;
+          hasConnectedInSession = true;
         } catch {
           // Ignore malformed SSE payloads and wait for the next snapshot.
         }
       });
-      es.addEventListener("auth_expired", () => {
-        es?.close();
+      nextEs.addEventListener("auth_expired", () => {
+        stoppedForAuth = true;
+        closeStream();
+        clearReconnectTimer();
+        clearFallbackTimer();
         if (!cancelled && !window.location.pathname.startsWith("/login")) {
           const next = encodeURIComponent(window.location.pathname + window.location.search);
           window.location.replace(`/login?next=${next}`);
         }
       });
-      es.onerror = () => {
-        if (cancelled) return;
+      nextEs.onerror = () => {
+        if (cancelled || stoppedForAuth || es !== nextEs) return;
+        // Explicitly close and drive reconnect with exponential backoff so permanent CLOSED
+        // states (429/502/503) self-heal cleanly and flaky networks don't hammer every 3s.
+        closeStream();
         hadDisconnect = true;
         updateStreamState("reconnecting");
         scheduleFallbackPoll();
-        // EventSource hides HTTP status codes; probe /api/auth/me once to detect 401 session expiry.
-        if (!authProbeInFlightRef.current) {
-          authProbeInFlightRef.current = true;
-          const probeCtrl = new AbortController();
-          const probeTimer = window.setTimeout(() => probeCtrl.abort(), 8_000);
-          fetch("/api/auth/me", {
-            credentials: "same-origin",
-            cache: "no-store",
-            signal: probeCtrl.signal,
-          })
-            .then((r) => (r.ok ? r.json() : null))
-            .then((auth: { auth_required?: boolean; authenticated?: boolean } | null) => {
-              if (
-                !cancelled &&
-                auth?.auth_required &&
-                !auth?.authenticated &&
-                !window.location.pathname.startsWith("/login")
-              ) {
-                es?.close();
-                const next = encodeURIComponent(window.location.pathname + window.location.search);
-                window.location.replace(`/login?next=${next}`);
-              }
-            })
-            .catch(() => {
-              // Network/deploy hiccup — let EventSource reconnect and fallback poll keep updating.
-            })
-            .finally(() => {
-              window.clearTimeout(probeTimer);
-              authProbeInFlightRef.current = false;
-            });
-        }
+        scheduleReconnect(false);
+        maybeProbeAuth();
       };
-    } else {
-      updateStreamState("reconnecting");
-      fetchOnce(false, true);
-    }
+    };
+
+    const onOnline = () => {
+      if (cancelled || stoppedForAuth || document.visibilityState !== "visible") return;
+      // Always recycle the EventSource on `online` because the browser often fires `online`
+      // before an existing half-open SSE socket emits `onerror` after sleep or a Wi-Fi switch.
+      reconnectAttempt = 0;
+      hadDisconnect = true;
+      scheduleReconnect(true);
+      scheduleEventRefresh();
+    };
+
+    updateStreamState("connecting");
+    connectStream();
+    window.addEventListener("online", onOnline);
 
     return () => {
       cancelled = true;
-      refreshSnapshotRef.current = null;
-      if (initialSseTimer !== null) window.clearTimeout(initialSseTimer);
+      window.removeEventListener("online", onOnline);
+      clearReconnectTimer();
       clearEventRefreshTimer();
       clearFallbackTimer();
-      inFlightCtrl?.abort();
-      es?.close();
+      probeCtrl?.abort();
+      closeStream();
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [viewMode, source, debouncedRepo, prFilter, runsPage, runsPageSize, urlReady, liveEnabled, visible, isIdlePaused]);
+  }, [liveEnabled, visible, isIdlePaused, activeOrg?.id, updateStreamState]);
 
   const activeJobByPr = useMemo(() => {
     const map = new Map<string, ActiveReviewJob>();
@@ -1070,7 +1264,7 @@ export default function CodeReviewsPage() {
                     ? "Paused after 20m of inactivity — click or interact to resume"
                     : streamState === "live"
                       ? `Live SSE stream active${lastUpdatedAt ? ` · last updated ${formatLocalDateTimeFull(lastUpdatedAt)}` : ""} (click to pause)`
-                      : `Auto-polling every 15s while stream reconnects${lastUpdatedAt ? ` · last updated ${formatLocalDateTimeFull(lastUpdatedAt)}` : ""} (click to pause)`
+                      : `Auto-polling every 20s while stream reconnects${lastUpdatedAt ? ` · last updated ${formatLocalDateTimeFull(lastUpdatedAt)}` : ""} (click to pause)`
               }
               className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)] transition-colors hover:border-[var(--border-hover)]"
             >
@@ -1094,15 +1288,17 @@ export default function CodeReviewsPage() {
             <button
               type="button"
               onClick={() => {
+                markActive();
                 if (viewMode === "inbox") {
                   setRefreshing(true);
-                  setInboxRefreshToken((t) => t + 1);
+                  setInboxManualRefreshToken((t) => t + 1);
+                } else {
+                  refreshSnapshotRef.current?.();
                 }
-                refreshSnapshotRef.current?.();
               }}
               disabled={refreshing}
               aria-label="Refresh code reviews"
-              title="Refresh now"
+              title="Refresh now (syncs live GitHub check status)"
               className={buttonIconSmCls}
             >
               <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} />
@@ -1177,7 +1373,9 @@ export default function CodeReviewsPage() {
             retriggeringPrKey={retriggeringPrKey}
             activeJobsByPr={activeJobByPr}
             refreshToken={inboxRefreshToken}
+            manualRefreshToken={inboxManualRefreshToken}
             onSyncMeta={handleSyncInboxMeta}
+            onRefreshSettled={handleInboxRefreshSettled}
           />
         </>
       ) : (
@@ -1195,7 +1393,7 @@ export default function CodeReviewsPage() {
                     Active review queue
                   </span>
                 }
-                count={activeJobs.length}
+                count={totalActiveJobs}
                 badge={
                   <span className="tabular text-[12px] text-[var(--ink-secondary)]">
                     {activeCounts.running > 0 && (
@@ -1459,20 +1657,128 @@ export default function CodeReviewsPage() {
               <table className="w-full border-collapse text-left text-[12.5px]">
                 <thead>
                   <tr className={tableHeaderRowCompactCls}>
-                    <th className="whitespace-nowrap py-2.5 pl-6 pr-1.5 xl:pr-2.5">Pull request</th>
-                    <th className="whitespace-nowrap px-1.5 py-2.5 xl:px-2.5">Score</th>
-                    <th className="whitespace-nowrap px-1.5 py-2.5 xl:px-2.5">Round</th>
-                    <th className="whitespace-nowrap px-1.5 py-2.5 xl:px-2.5">Findings</th>
-                    <th className="whitespace-nowrap px-1.5 py-2.5 xl:px-2.5">Author</th>
-                    <th className="whitespace-nowrap px-1.5 py-2.5 xl:px-2.5">Reviewer</th>
-                    <th className="whitespace-nowrap px-1.5 py-2.5 xl:px-2.5">Effort</th>
-                    <th className="whitespace-nowrap px-1.5 py-2.5 xl:px-2.5">Commit</th>
-                    <th className="whitespace-nowrap px-1.5 py-2.5 text-right xl:px-2.5">Cache %</th>
-                    <th className="whitespace-nowrap px-1.5 py-2.5 text-right xl:px-2.5">Duration</th>
-                    <th className="whitespace-nowrap px-1.5 py-2.5 text-right xl:px-2.5">
-                      {agyEnabled ? "Cost / Usage" : "Cost"}
+                    <th
+                      aria-sort={ariaSortValue(runsSortBy === "pr", runsSortDir)}
+                      className="whitespace-nowrap py-2.5 pl-6 pr-1.5 xl:pr-2.5"
+                    >
+                      <SortHeaderButton
+                        label="Pull request"
+                        active={runsSortBy === "pr"}
+                        direction={runsSortDir}
+                        onClick={() => toggleRunsSort("pr")}
+                      />
                     </th>
-                    <th className="whitespace-nowrap py-2.5 pl-1.5 pr-6 text-right xl:pl-2.5">When</th>
+                    <th
+                      aria-sort={ariaSortValue(runsSortBy === "confidence_score", runsSortDir)}
+                      className="whitespace-nowrap px-1.5 py-2.5 xl:px-2.5"
+                    >
+                      <SortHeaderButton
+                        label="Score"
+                        active={runsSortBy === "confidence_score"}
+                        direction={runsSortDir}
+                        onClick={() => toggleRunsSort("confidence_score")}
+                      />
+                    </th>
+                    <th
+                      aria-sort={ariaSortValue(runsSortBy === "round_number", runsSortDir)}
+                      className="whitespace-nowrap px-1.5 py-2.5 xl:px-2.5"
+                    >
+                      <SortHeaderButton
+                        label="Round"
+                        active={runsSortBy === "round_number"}
+                        direction={runsSortDir}
+                        onClick={() => toggleRunsSort("round_number")}
+                      />
+                    </th>
+                    <th
+                      aria-sort={ariaSortValue(runsSortBy === "findings_count", runsSortDir)}
+                      className="whitespace-nowrap px-1.5 py-2.5 xl:px-2.5"
+                    >
+                      <SortHeaderButton
+                        label="Findings"
+                        active={runsSortBy === "findings_count"}
+                        direction={runsSortDir}
+                        onClick={() => toggleRunsSort("findings_count")}
+                      />
+                    </th>
+                    <th
+                      aria-sort={ariaSortValue(runsSortBy === "pr_author", runsSortDir)}
+                      className="whitespace-nowrap px-1.5 py-2.5 xl:px-2.5"
+                    >
+                      <SortHeaderButton
+                        label="Author"
+                        active={runsSortBy === "pr_author"}
+                        direction={runsSortDir}
+                        onClick={() => toggleRunsSort("pr_author")}
+                      />
+                    </th>
+                    <th
+                      aria-sort={ariaSortValue(runsSortBy === "reviewer", runsSortDir)}
+                      className="whitespace-nowrap px-1.5 py-2.5 xl:px-2.5"
+                    >
+                      <SortHeaderButton
+                        label="Reviewer"
+                        active={runsSortBy === "reviewer"}
+                        direction={runsSortDir}
+                        onClick={() => toggleRunsSort("reviewer")}
+                      />
+                    </th>
+                    <th
+                      aria-sort={ariaSortValue(runsSortBy === "effort", runsSortDir)}
+                      className="whitespace-nowrap px-1.5 py-2.5 xl:px-2.5"
+                    >
+                      <SortHeaderButton
+                        label="Effort"
+                        active={runsSortBy === "effort"}
+                        direction={runsSortDir}
+                        onClick={() => toggleRunsSort("effort")}
+                      />
+                    </th>
+                    <th className="whitespace-nowrap px-1.5 py-2.5 xl:px-2.5">Commit</th>
+                    <th
+                      aria-sort={ariaSortValue(runsSortBy === "cache_hit_pct", runsSortDir)}
+                      className="whitespace-nowrap px-1.5 py-2.5 text-right xl:px-2.5"
+                    >
+                      <SortHeaderButton
+                        label="Cache %"
+                        active={runsSortBy === "cache_hit_pct"}
+                        direction={runsSortDir}
+                        onClick={() => toggleRunsSort("cache_hit_pct")}
+                      />
+                    </th>
+                    <th
+                      aria-sort={ariaSortValue(runsSortBy === "latency_ms", runsSortDir)}
+                      className="whitespace-nowrap px-1.5 py-2.5 text-right xl:px-2.5"
+                    >
+                      <SortHeaderButton
+                        label="Duration"
+                        active={runsSortBy === "latency_ms"}
+                        direction={runsSortDir}
+                        onClick={() => toggleRunsSort("latency_ms")}
+                      />
+                    </th>
+                    <th
+                      aria-sort={ariaSortValue(runsSortBy === "cost", runsSortDir)}
+                      className="whitespace-nowrap px-1.5 py-2.5 text-right xl:px-2.5"
+                    >
+                      <SortHeaderButton
+                        label={agyEnabled ? "Cost / Usage" : "Cost"}
+                        active={runsSortBy === "cost"}
+                        direction={runsSortDir}
+                        onClick={() => toggleRunsSort("cost")}
+                      />
+                    </th>
+                    <th
+                      aria-sort={ariaSortValue(runsSortBy === "started_at", runsSortDir)}
+                      className="whitespace-nowrap py-2.5 pl-1.5 pr-6 text-right xl:pl-2.5"
+                    >
+                      <SortHeaderButton
+                        label="When"
+                        active={runsSortBy === "started_at"}
+                        direction={runsSortDir}
+                        onClick={() => toggleRunsSort("started_at")}
+                      />
+                    </th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border-hairline)]">
@@ -1727,10 +2033,41 @@ export default function CodeReviewsPage() {
         </>
       )}
 
-      {detail && (
+      {(detail || detailLoading || detailError) && (
         <div className="fixed inset-0 z-50 flex justify-end">
           <button type="button" aria-label="Close" className="flex-1 bg-black/20" onClick={closeRun} />
           <aside className="h-full w-full max-w-3xl overflow-y-auto border-l border-[var(--border-hairline)] bg-[var(--bg-surface)]">
+            {!detail ? (
+              <div className="p-6">
+                <div className="mb-4 flex items-center justify-between border-b border-[var(--border-hairline)] pb-3">
+                  <h2 className="text-[15px] font-semibold text-[var(--ink-primary)]">
+                    {detailRunId ? `Review run #${detailRunId}` : "Review details"}
+                  </h2>
+                  <button
+                    type="button"
+                    onClick={closeRun}
+                    className="shrink-0 rounded p-1.5 hover:bg-[var(--bg-hover)]"
+                    aria-label="Close panel"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+                {detailError ? (
+                  <ErrorBanner
+                    variant="card"
+                    title="Could not load review run"
+                    message={detailError}
+                    onRetry={detailRunId ? () => openRun(detailRunId, false) : undefined}
+                  />
+                ) : (
+                  <div className="flex items-center justify-center gap-2 py-16 text-[13px] text-[var(--ink-muted)]">
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    Loading review details…
+                  </div>
+                )}
+              </div>
+            ) : (
+            <>
             <div className="sticky top-0 z-10 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] px-6 py-4">
               <div className="flex items-start justify-between gap-3">
               <div className="flex min-w-0 items-start gap-3">
@@ -2562,18 +2899,25 @@ export default function CodeReviewsPage() {
               )}
 
               {Boolean(detail.traces) && (
-                <details className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
+                <details
+                  className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3"
+                  onToggle={(e) => setTraceExpanded((e.currentTarget as HTMLDetailsElement).open)}
+                >
                   <summary className="cursor-pointer text-[12.5px] font-medium text-[var(--ink-secondary)]">
                     Raw agent trace JSON
                   </summary>
-                  <pre className="mt-2 max-h-80 overflow-auto font-mono text-[11px] text-[var(--ink-secondary)]">
-                    {JSON.stringify(detail.traces, null, 2)}
-                  </pre>
+                  {traceExpanded && (
+                    <pre className="mt-2 max-h-80 overflow-auto font-mono text-[11px] text-[var(--ink-secondary)]">
+                      {JSON.stringify(detail.traces, null, 2)}
+                    </pre>
+                  )}
                 </details>
               )}
               </>
               )}
             </div>
+            </>
+            )}
           </aside>
         </div>
       )}

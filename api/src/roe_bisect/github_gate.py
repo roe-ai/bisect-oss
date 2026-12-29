@@ -133,6 +133,7 @@ def sync_repo_github_gate(
     reviews_enabled: bool,
     trigger_mode: str,
     auto_merge_enabled: bool,
+    auto_approve_on_5: bool = False,
     tracked_ruleset_id: int | None = None,
     app_id: str | None = None,
 ) -> GateSyncResult:
@@ -144,6 +145,7 @@ def sync_repo_github_gate(
         reviews_enabled=reviews_enabled,
         trigger_mode=trigger_mode,
         auto_merge_enabled=auto_merge_enabled,
+        auto_approve_on_5=auto_approve_on_5,
     )
     wants_auto_merge = bool(reviews_enabled and auto_merge_enabled)
     if "/" not in full_name:

@@ -31,11 +31,18 @@ import { OrgSwitcher } from "@/components/org-switcher";
 import { RoeLogo } from "@/components/roe-logo";
 import {
   apiFetch,
+  apiFetchCached,
   getActiveOrgHeader,
   invalidateApiCache,
   prefetchRouteData,
+  recoverFromNetworkWake,
   setActiveOrgHeader,
 } from "@/lib/api";
+import {
+  attemptStaleDeployReload,
+  isNextStaticAssetLoadError,
+  isStaleDeployChunkError,
+} from "@/lib/chunk-recovery";
 import type { AuthState, HealthInfo, OrgSummary } from "@/lib/types";
 
 type NavItem = {
@@ -127,15 +134,45 @@ export function AppShell({ children }: { children: ReactNode }) {
   const mountedRef = useRef(true);
   const pathnameRef = useRef(pathname);
   pathnameRef.current = pathname;
+  const authRef = useRef<AuthState | null>(auth);
+  authRef.current = auth;
+  const healthRef = useRef<HealthInfo | null>(health);
+  healthRef.current = health;
   const authCtrlRef = useRef<AbortController | null>(null);
   const authInFlightRef = useRef<Promise<void> | null>(null);
   const lastAuthFetchedAtRef = useRef<number>(0);
+  const lastHealthFetchedAtRef = useRef<number>(0);
+  const lastHealthAttemptAtRef = useRef<number>(0);
+  const healthInFlightRef = useRef<boolean>(false);
+  const lastHiddenAtRef = useRef<number>(0);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       authCtrlRef.current?.abort();
+    };
+  }, []);
+
+  // Automatically recover long-open tabs when a new web deploy rotates /_next/static/* chunks.
+  useEffect(() => {
+    const onError = (event: Event) => {
+      const errDetail =
+        event instanceof ErrorEvent ? (event.error ?? event.message) : undefined;
+      if (isNextStaticAssetLoadError(event) || isStaleDeployChunkError(errDetail)) {
+        attemptStaleDeployReload();
+      }
+    };
+    const onUnhandledRejection = (event: PromiseRejectionEvent) => {
+      if (isStaleDeployChunkError(event.reason)) {
+        attemptStaleDeployReload();
+      }
+    };
+    window.addEventListener("error", onError, true);
+    window.addEventListener("unhandledrejection", onUnhandledRejection);
+    return () => {
+      window.removeEventListener("error", onError, true);
+      window.removeEventListener("unhandledrejection", onUnhandledRejection);
     };
   }, []);
 
@@ -153,7 +190,7 @@ export function AppShell({ children }: { children: ReactNode }) {
 
   const refreshAuth = useCallback(async (opts?: { force?: boolean }) => {
     const force = Boolean(opts?.force);
-    const AUTH_FRESH_MS = 60_000;
+    const AUTH_FRESH_MS = 300_000;
     if (!force) {
       if (authInFlightRef.current) {
         return authInFlightRef.current;
@@ -178,7 +215,32 @@ export function AppShell({ children }: { children: ReactNode }) {
           headers,
           signal: ctrl.signal,
         });
-        const rawState = r.ok ? ((await r.json()) as AuthState) : null;
+        if (!mountedRef.current || ctrl.signal.aborted) return;
+        if (r.status === 401) {
+          invalidateApiCache();
+          const currentPath = pathnameRef.current;
+          const onExemptPath =
+            currentPath === "/login" ||
+            currentPath === "/signup" ||
+            currentPath === "/setup" ||
+            currentPath.startsWith("/setup/");
+          if (!onExemptPath) {
+            const next = encodeURIComponent(window.location.pathname + window.location.search);
+            window.location.replace(`/login?next=${next}`);
+            return;
+          }
+          setActiveOrgHeader(null);
+          setAuth(null);
+          setAuthChecked(true);
+          return;
+        }
+        if (!r.ok) {
+          // Preserve existing auth & active org on transient 5xx/network hiccups so wake
+          // checks never wipe a signed-in user's session state.
+          setAuthChecked(true);
+          return;
+        }
+        const rawState = (await r.json()) as AuthState;
         if (!mountedRef.current || ctrl.signal.aborted) return;
         const state = reconcileActiveOrgState(rawState, getActiveOrgHeader() ?? requestedOrgId);
         setActiveOrgHeader(state?.active_org?.id ?? null);
@@ -209,6 +271,7 @@ export function AppShell({ children }: { children: ReactNode }) {
             return;
           }
           if (state.auth_required && !state.authenticated) {
+            invalidateApiCache();
             const next = encodeURIComponent(window.location.pathname + window.location.search);
             window.location.replace(`/login?next=${next}`);
             return;
@@ -293,25 +356,143 @@ export function AppShell({ children }: { children: ReactNode }) {
     ) {
       setAuthChecked(false);
     }
+    if (!isOnboardingRoute) {
+      // Eliminate the serial /api/auth/me -> page-data boot waterfall: warm the active route's
+      // API payload in parallel with session hydration. 401 redirects are suppressed here so
+      // /api/auth/me remains the single authority for /login and /onboarding navigation.
+      prefetchRouteData(pathnameRef.current, {
+        suppressAuthRedirect: true,
+        search: typeof window !== "undefined" ? window.location.search : "",
+      });
+    }
     void refreshAuth({ force: true });
     // Re-check auth when entering or leaving a chrome-bypass route (/login, /setup, /onboarding).
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isLoginOrSetupRoute, isOnboardingRoute, refreshAuth]);
 
-  useEffect(() => {
-    if (isBypassChromeRoute) return;
-    let active = true;
-    apiFetch<HealthInfo>("/healthz")
+  const refreshHealth = useCallback((opts?: { force?: boolean }) => {
+    const force = Boolean(opts?.force);
+    const HEALTH_FRESH_MS = 120_000;
+    const HEALTH_RETRY_COOLDOWN_MS = 5_000;
+    const now = Date.now();
+    if (healthInFlightRef.current) {
+      return;
+    }
+    if (
+      !force &&
+      healthRef.current !== null &&
+      lastHealthFetchedAtRef.current > 0 &&
+      now - lastHealthFetchedAtRef.current < HEALTH_FRESH_MS
+    ) {
+      return;
+    }
+    if (force && now - lastHealthAttemptAtRef.current < HEALTH_RETRY_COOLDOWN_MS) {
+      return;
+    }
+    healthInFlightRef.current = true;
+    lastHealthAttemptAtRef.current = now;
+    apiFetchCached<HealthInfo>("/healthz", "/healthz", {
+      freshMs: HEALTH_FRESH_MS,
+      force,
+      suppressAuthRedirect: true,
+    })
       .then((h) => {
-        if (active) setHealth(h);
+        if (!mountedRef.current) return;
+        lastHealthFetchedAtRef.current = Date.now();
+        setHealth(h);
       })
       .catch(() => {
-        if (active) setHealth(null);
+        if (mountedRef.current) setHealth(null);
+      })
+      .finally(() => {
+        healthInFlightRef.current = false;
       });
-    return () => {
-      active = false;
+  }, []);
+
+  useEffect(() => {
+    if (isBypassChromeRoute) return;
+    refreshHealth();
+  }, [isBypassChromeRoute, orgEpoch, refreshHealth]);
+
+  // Recover from laptop sleep / long background intervals / Wi-Fi drops without needing a manual refresh.
+  useEffect(() => {
+    const WAKE_RESYNC_MIN_HIDDEN_MS = 30_000;
+    const FOCUS_WAKE_GAP_MS = 60_000;
+    let lastActiveSeenAt = Date.now();
+    const markUserSeen = () => {
+      const now = Date.now();
+      if (now - lastActiveSeenAt >= 10_000) {
+        lastActiveSeenAt = now;
+      }
     };
-  }, [isBypassChromeRoute, orgEpoch]);
+    const handleWake = (opts: { recoverSockets: boolean; fromOnlineEvent: boolean }) => {
+      const wakeAt = Date.now();
+      lastActiveSeenAt = wakeAt;
+      if (opts.recoverSockets) {
+        recoverFromNetworkWake(wakeAt);
+      }
+      if (isBypassChromeRoute) return;
+      const missingAuth = authRef.current === null;
+      const missingHealth = healthRef.current === null;
+      if (missingAuth || opts.fromOnlineEvent) {
+        void refreshAuth({ force: missingAuth });
+      } else {
+        void refreshAuth();
+      }
+      refreshHealth({ force: missingHealth });
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        lastHiddenAtRef.current = Date.now();
+        return;
+      }
+      const now = Date.now();
+      const hiddenForMs =
+        lastHiddenAtRef.current > 0 ? now - lastHiddenAtRef.current : 0;
+      lastHiddenAtRef.current = 0;
+      const isRealWake =
+        hiddenForMs >= WAKE_RESYNC_MIN_HIDDEN_MS ||
+        now - lastActiveSeenAt >= FOCUS_WAKE_GAP_MS;
+      const needsMissingRecovery =
+        !isBypassChromeRoute &&
+        (authRef.current === null || healthRef.current === null);
+      if (isRealWake || needsMissingRecovery) {
+        handleWake({ recoverSockets: isRealWake, fromOnlineEvent: false });
+      } else {
+        lastActiveSeenAt = now;
+      }
+    };
+    const onFocus = () => {
+      if (document.visibilityState !== "visible") return;
+      const now = Date.now();
+      const isRealWake = now - lastActiveSeenAt >= FOCUS_WAKE_GAP_MS;
+      const needsMissingRecovery =
+        !isBypassChromeRoute &&
+        (authRef.current === null || healthRef.current === null);
+      if (isRealWake || needsMissingRecovery) {
+        handleWake({ recoverSockets: isRealWake, fromOnlineEvent: false });
+      } else {
+        lastActiveSeenAt = now;
+      }
+    };
+    const onOnline = () => {
+      if (document.visibilityState === "visible") {
+        handleWake({ recoverSockets: true, fromOnlineEvent: true });
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("focus", onFocus, { passive: true });
+    window.addEventListener("online", onOnline);
+    window.addEventListener("pointerdown", markUserSeen, { passive: true });
+    window.addEventListener("keydown", markUserSeen, { passive: true });
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("pointerdown", markUserSeen);
+      window.removeEventListener("keydown", markUserSeen);
+    };
+  }, [isBypassChromeRoute, refreshAuth, refreshHealth]);
 
   const {
     isAdmin,
@@ -367,6 +548,24 @@ export function AppShell({ children }: { children: ReactNode }) {
       })).filter((group) => group.items.length > 0),
     [agyEnabled]
   );
+  const prefetchTimerRef = useRef<number | null>(null);
+  const cancelPendingPrefetch = useCallback(() => {
+    if (prefetchTimerRef.current !== null) {
+      window.clearTimeout(prefetchTimerRef.current);
+      prefetchTimerRef.current = null;
+    }
+  }, []);
+  const schedulePrefetch = useCallback(
+    (href: string) => {
+      cancelPendingPrefetch();
+      prefetchTimerRef.current = window.setTimeout(() => {
+        prefetchTimerRef.current = null;
+        prefetchRouteData(href);
+      }, 65);
+    },
+    [cancelPendingPrefetch]
+  );
+  useEffect(() => cancelPendingPrefetch, [cancelPendingPrefetch]);
 
   async function handleSignOut() {
     lastAuthFetchedAtRef.current = 0;
@@ -442,8 +641,16 @@ export function AppShell({ children }: { children: ReactNode }) {
                   <li key={item.href}>
                     <Link
                       href={item.href}
-                      onClick={() => setMobileOpen(false)}
-                      onMouseEnter={() => prefetchRouteData(item.href)}
+                      onClick={() => {
+                        cancelPendingPrefetch();
+                        setMobileOpen(false);
+                      }}
+                      onMouseEnter={() => schedulePrefetch(item.href)}
+                      onMouseLeave={cancelPendingPrefetch}
+                      onPointerDown={() => {
+                        cancelPendingPrefetch();
+                        prefetchRouteData(item.href);
+                      }}
                       onFocus={() => prefetchRouteData(item.href)}
                       className={`flex items-center gap-2.5 rounded-md px-2.5 py-1.5 text-[13.5px] transition-colors ${
                         active

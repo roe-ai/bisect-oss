@@ -114,6 +114,15 @@
     ]
   },
 
+  // Optional Cloudflare R2 binding for zero-credential git mirror bundle hydration in Sandbox.
+  // Recommended when R2 is enabled on your account (falls back to ephemeral GIT_CONFIG_* HTTPS auth otherwise):
+  // "r2_buckets": [
+  //   {
+  //     "binding": "MIRROR_R2",
+  //     "bucket_name": "bisect-artifacts"
+  //   }
+  // ],
+
   // Zero manual GitHub App secrets required! Run `./deploy-selfhost.sh` (or set the 4 generated
   // cryptographic secrets below) and finish setup in the browser at https://<your-worker>/setup.
   "vars": {

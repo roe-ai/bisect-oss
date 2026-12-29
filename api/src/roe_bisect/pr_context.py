@@ -8,14 +8,20 @@ from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
+import httpx
+from sqlalchemy import bindparam, select
 from sqlalchemy import update as sql_update
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import set_committed_value
 
 from roe_bisect.config import Settings
-from roe_bisect.github_app import create_github_client
+from roe_bisect.github_app import (
+    create_github_client,
+    has_configured_github_app,
+    resolve_org_installation_id,
+)
 from roe_bisect.github_client import graphql_allow_partial_forbidden
-from roe_bisect.models import PullRequest
+from roe_bisect.models import PullRequest, Repo
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +31,18 @@ _LIVE_PR_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _LIVE_PR_INFLIGHT: dict[str, threading.Event] = {}
 _LIVE_PR_CACHE_MAX = 1_000
 _INFLIGHT_WAIT_SECONDS = 6.5
+_MAX_BATCH_TOKEN_REPOS = 100
+
+
+def _is_token_scope_rejection(exc: Exception) -> bool:
+    """Return True when GitHub rejects a batched multi-repo installation token request (HTTP 422)."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code == 422
+    status_code = getattr(exc, "status_code", None)
+    if status_code == 422:
+        return True
+    resp = getattr(exc, "response", None)
+    return getattr(resp, "status_code", None) == 422
 
 _FAILING_CHECK_CONCLUSIONS: frozenset[str] = frozenset(
     {"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED", "CANCELLED"}
@@ -273,6 +291,31 @@ def _release_clean_read_transaction(db: Session) -> None:
             db.rollback()
 
 
+def apply_cached_pr_context(
+    prs: Sequence[PullRequest],
+    *,
+    ttl_seconds: float = LIVE_PR_CONTEXT_TTL_SECONDS,
+) -> int:
+    """Apply warm in-memory live GitHub PR context hits onto OPEN PR rows with 0 I/O."""
+    if not prs:
+        return 0
+    now_mono = time.monotonic()
+    now_utc = datetime.now(UTC)
+    hits: list[tuple[PullRequest, dict[str, Any]]] = []
+    with _LIVE_PR_CACHE_LOCK:
+        for pr in prs:
+            if pr.state != "OPEN" or not pr.node_id:
+                continue
+            cached = _LIVE_PR_CACHE.get(str(pr.node_id))
+            if cached is not None and (now_mono - cached[0]) < ttl_seconds:
+                hits.append((pr, cached[1]))
+    for pr, ctx in hits:
+        apply_pr_context_to_row(
+            pr, ctx, synced_at=pr.github_context_synced_at or now_utc, mark_committed=True
+        )
+    return len(hits)
+
+
 def refresh_open_prs_live_context(
     db: Session,
     settings: Settings,
@@ -281,14 +324,17 @@ def refresh_open_prs_live_context(
     gh_factory: Callable[[Settings], Any] | None = None,
     max_prs: int = 25,
     ttl_seconds: float = LIVE_PR_CONTEXT_TTL_SECONDS,
+    org_id: int | None = None,
 ) -> int:
     """Refresh stale GitHub mergeability & check counts for visible OPEN PRs in one GraphQL batch.
 
     Uses single-flight deduplication per PR node_id, closes any open read-only DB transaction
-    before outbound GitHub HTTP calls, and commits updates in ascending `PullRequest.id` order
-    to avoid holding pooled DB connections `idle in transaction` or deadlocking across replicas.
+    before outbound GitHub HTTP calls, and commits updates in a single batched `executemany`
+    UPDATE (1 D1 `/batch` round-trip instead of N sequential UPDATEs).
     """
-    can_query = gh_factory is not None or bool(settings.has_github_app or settings.github_token)
+    can_query = gh_factory is not None or bool(
+        settings.has_github_app or settings.github_token or has_configured_github_app(settings, db=db)
+    )
     if not can_query or not prs:
         return 0
 
@@ -336,34 +382,138 @@ def refresh_open_prs_live_context(
             )
         return 0
 
+    inst_id: int | None = None
+    use_db_gh = False
+    repo_names_by_id: dict[int, str] = {}
+    scoped_repo_names: list[str] | None = None
+    if gh_factory is None and to_fetch:
+        inst_id = resolve_org_installation_id(db, org_id=org_id, settings=settings)
+        use_db_gh = inst_id is not None or (
+            not settings.has_github_app
+            and not settings.github_token
+            and has_configured_github_app(settings, db=db)
+        )
+        repo_ids = sorted({int(pr.repo_id) for pr in to_fetch if pr.repo_id is not None})
+        if repo_ids:
+            for start in range(0, len(repo_ids), 80):
+                chunk = repo_ids[start : start + 80]
+                for rid, rname in db.execute(
+                    select(Repo.id, Repo.name).where(Repo.id.in_(chunk))
+                ).all():
+                    cleaned = str(rname or "").strip()
+                    if cleaned:
+                        repo_names_by_id[int(rid)] = cleaned
+            cleaned_names = sorted(set(repo_names_by_id.values()))
+            if cleaned_names:
+                scoped_repo_names = cleaned_names
+
     # Release any implicit read-only transaction before blocking on network or single-flight waits.
     _release_clean_read_transaction(db)
+
+    def _open_live_gh(repo_scope: list[str] | None) -> Any:
+        if gh_factory is not None:
+            return gh_factory(settings)
+        if use_db_gh:
+            try:
+                try:
+                    return create_github_client(
+                        settings,
+                        installation_id=inst_id,
+                        repositories=repo_scope,
+                        db=db,
+                        timeout=6.0,
+                        max_retries=0,
+                    )
+                except TypeError:
+                    return create_github_client(
+                        settings, installation_id=inst_id, db=db, timeout=6.0, max_retries=0
+                    )
+            finally:
+                _release_clean_read_transaction(db)
+        try:
+            return create_github_client(
+                settings,
+                repositories=repo_scope,
+                timeout=6.0,
+                max_retries=0,
+            )
+        except TypeError:
+            return create_github_client(settings, timeout=6.0, max_retries=0)
+
+    def _fetch_graphql_nodes(gh_client: Any, node_ids: list[str]) -> list[dict[str, Any]]:
+        try:
+            data = graphql_allow_partial_forbidden(
+                gh_client,
+                PR_LIVE_CONTEXT_BATCH_QUERY,
+                {"ids": node_ids},
+            )
+        finally:
+            gh_client.close()
+        raw_nodes = data.get("nodes") if isinstance(data, dict) else None
+        if not isinstance(raw_nodes, list):
+            return []
+        return [n for n in raw_nodes if isinstance(n, dict)]
 
     updated = 0
     if to_fetch:
         by_node_id = {str(pr.node_id): pr for pr in to_fetch if pr.node_id}
-        make_gh = gh_factory or (lambda s: create_github_client(s, timeout=6.0, max_retries=0))
         fetched_pairs: list[tuple[PullRequest, dict[str, Any]]] = []
         try:
-            gh = make_gh(settings)
-            try:
-                data = graphql_allow_partial_forbidden(
-                    gh,
-                    PR_LIVE_CONTEXT_BATCH_QUERY,
-                    {"ids": claimed_ids},
-                )
-            finally:
-                gh.close()
+            nodes: list[dict[str, Any]] = []
+            use_per_repo_fallback = False
+            if (
+                gh_factory is not None
+                or not scoped_repo_names
+                or len(scoped_repo_names) <= 1
+            ):
+                gh = _open_live_gh(scoped_repo_names)
+                nodes = _fetch_graphql_nodes(gh, claimed_ids)
+            elif len(scoped_repo_names) <= _MAX_BATCH_TOKEN_REPOS:
+                try:
+                    gh = _open_live_gh(scoped_repo_names)
+                except Exception as batch_exc:
+                    if _is_token_scope_rejection(batch_exc):
+                        logger.debug(
+                            "Batched multi-repo GitHub token rejected (422); falling back per-repo: %s",
+                            batch_exc,
+                        )
+                        use_per_repo_fallback = True
+                    else:
+                        raise
+                else:
+                    nodes = _fetch_graphql_nodes(gh, claimed_ids)
+            else:
+                use_per_repo_fallback = True
 
-            nodes = data.get("nodes") if isinstance(data, dict) else None
-            if isinstance(nodes, list):
+            if use_per_repo_fallback:
+                prs_by_repo: dict[int, list[PullRequest]] = {}
+                for pr in to_fetch:
+                    if pr.repo_id is None or not pr.node_id:
+                        continue
+                    prs_by_repo.setdefault(int(pr.repo_id), []).append(pr)
+                for rid, repo_prs in prs_by_repo.items():
+                    rname = repo_names_by_id.get(rid)
+                    if not rname:
+                        continue
+                    repo_node_ids = [str(pr.node_id) for pr in repo_prs if pr.node_id]
+                    if not repo_node_ids:
+                        continue
+                    try:
+                        repo_gh = _open_live_gh([rname])
+                        nodes.extend(_fetch_graphql_nodes(repo_gh, repo_node_ids))
+                    except Exception as repo_exc:
+                        logger.debug(
+                            "Live GraphQL PR context refresh skipped for repo %s: %s",
+                            rname,
+                            repo_exc,
+                        )
+
+            if nodes:
                 fetched_at = time.monotonic()
                 with _LIVE_PR_CACHE_LOCK:
                     if len(_LIVE_PR_CACHE) > _LIVE_PR_CACHE_MAX:
                         _LIVE_PR_CACHE.clear()
                     for node in nodes:
-                        if not isinstance(node, dict):
-                            continue
                         nid = str(node.get("id") or "").strip()
                         pr = by_node_id.get(nid)
                         if pr is None:
@@ -382,15 +532,59 @@ def refresh_open_prs_live_context(
                 batch_event.set()
 
         if fetched_pairs:
-            # Persist in ascending primary-key order inside a short-lived transaction to prevent deadlocks.
+            # Persist in ascending primary-key order using one batched executemany UPDATE (1 D1 /batch).
             fetched_pairs.sort(key=lambda pair: pair[0].id)
             write_synced_at = datetime.now(UTC)
+            batch_rows: list[dict[str, Any]] = []
+            for pr, ctx in fetched_pairs:
+                values = _build_pr_context_values(pr, ctx, synced_at=write_synced_at)
+                batch_rows.append(
+                    {
+                        "b_pr_id": pr.id,
+                        "b_state": values.get("state", pr.state),
+                        "b_is_draft": values.get("is_draft", pr.is_draft),
+                        "b_head_sha": values.get("head_sha", pr.head_sha),
+                        "b_merged_at": values.get("merged_at", pr.merged_at),
+                        "b_closed_at": values.get("closed_at", pr.closed_at),
+                        "b_mergeable": values.get("mergeable", pr.mergeable),
+                        "b_merge_state_status": values.get(
+                            "merge_state_status", pr.merge_state_status
+                        ),
+                        "b_review_decision": values.get("review_decision", pr.review_decision),
+                        "b_checks_state": values.get("checks_state", pr.checks_state),
+                        "b_checks_blocking_count": values.get(
+                            "checks_blocking_count", pr.checks_blocking_count
+                        ),
+                        "b_checks_pending_count": values.get(
+                            "checks_pending_count", pr.checks_pending_count
+                        ),
+                        "b_requested_reviewers": values.get(
+                            "requested_reviewers", list(pr.requested_reviewers or [])
+                        ),
+                        "b_github_context_synced_at": write_synced_at,
+                    }
+                )
+            batch_stmt = (
+                sql_update(PullRequest)
+                .where(PullRequest.id == bindparam("b_pr_id"))
+                .values(
+                    state=bindparam("b_state"),
+                    is_draft=bindparam("b_is_draft"),
+                    head_sha=bindparam("b_head_sha"),
+                    merged_at=bindparam("b_merged_at"),
+                    closed_at=bindparam("b_closed_at"),
+                    mergeable=bindparam("b_mergeable"),
+                    merge_state_status=bindparam("b_merge_state_status"),
+                    review_decision=bindparam("b_review_decision"),
+                    checks_state=bindparam("b_checks_state"),
+                    checks_blocking_count=bindparam("b_checks_blocking_count"),
+                    checks_pending_count=bindparam("b_checks_pending_count"),
+                    requested_reviewers=bindparam("b_requested_reviewers"),
+                    github_context_synced_at=bindparam("b_github_context_synced_at"),
+                )
+            )
             try:
-                for pr, ctx in fetched_pairs:
-                    values = _build_pr_context_values(pr, ctx, synced_at=write_synced_at)
-                    db.execute(
-                        sql_update(PullRequest).where(PullRequest.id == pr.id).values(**values)
-                    )
+                db.connection().execute(batch_stmt, batch_rows)
                 db.commit()
                 updated = len(fetched_pairs)
             except Exception:

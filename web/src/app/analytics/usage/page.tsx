@@ -40,6 +40,7 @@ import {
   kpiStripCellCls,
   PageTabs,
   type PageTabItem,
+  Pagination,
   SegmentedControl,
   TableSectionHeader,
   tableHeaderRowCls,
@@ -392,6 +393,13 @@ export default function UsageAndSpendPage() {
   const [kbChartMode, setKbChartMode] = useState<KbChartMode>("spend");
   const [drilldownTab, setDrilldownTab] = useState<DrilldownTab>("prs");
   const [modelProviderFilter, setModelProviderFilter] = useState<"all" | LlmProviderKey>("all");
+  const [repoTablePage, setRepoTablePage] = useState(1);
+  const [userTablePage, setUserTablePage] = useState(1);
+  const [kbRepoPage, setKbRepoPage] = useState(1);
+  const [kbSnapPage, setKbSnapPage] = useState(1);
+  const [cliRepoPage, setCliRepoPage] = useState(1);
+  const [cliUserPage, setCliUserPage] = useState(1);
+  const USAGE_TABLE_PAGE_SIZE = 15;
 
   useEffect(() => {
     const view = new URLSearchParams(window.location.search).get("view");
@@ -469,7 +477,7 @@ export default function UsageAndSpendPage() {
       include_agy_quota: effectiveIncludeQuota ? "true" : undefined,
     }).toString();
     apiFetchCached<UsageResponse>(cacheKey, `/api/analytics/usage?${qs}`, {
-      force: effectiveIncludeQuota || Boolean(cached && !cached.fresh),
+      force: effectiveIncludeQuota,
     })
       .then((res) => {
         if (seq !== loadSeqRef.current) return;
@@ -489,6 +497,12 @@ export default function UsageAndSpendPage() {
   };
 
   useEffect(() => {
+    setRepoTablePage(1);
+    setUserTablePage(1);
+    setKbRepoPage(1);
+    setKbSnapPage(1);
+    setCliRepoPage(1);
+    setCliUserPage(1);
     load(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [filters]);
@@ -767,6 +781,36 @@ export default function UsageAndSpendPage() {
     if (cliActiveRuns > 0) return rows.filter((u) => (u.cli_active_runs ?? 0) > 0);
     return rows.filter((u) => (u.cli_runs ?? 0) > 0);
   }, [data?.by_user, cliActiveRuns]);
+
+  const allRepoRows = useMemo(() => data?.by_repository || [], [data?.by_repository]);
+  const allUserRows = useMemo(() => data?.by_user || [], [data?.by_user]);
+  const kbRepoRows = useMemo(() => kb?.by_repository || [], [kb?.by_repository]);
+  const kbSnapshotRows = useMemo(() => kb?.snapshots || [], [kb?.snapshots]);
+
+  const pagedRepoRows = useMemo(() => {
+    const safePage = Math.min(repoTablePage, Math.max(1, Math.ceil(allRepoRows.length / USAGE_TABLE_PAGE_SIZE)));
+    return allRepoRows.slice((safePage - 1) * USAGE_TABLE_PAGE_SIZE, safePage * USAGE_TABLE_PAGE_SIZE);
+  }, [allRepoRows, repoTablePage]);
+  const pagedUserRows = useMemo(() => {
+    const safePage = Math.min(userTablePage, Math.max(1, Math.ceil(allUserRows.length / USAGE_TABLE_PAGE_SIZE)));
+    return allUserRows.slice((safePage - 1) * USAGE_TABLE_PAGE_SIZE, safePage * USAGE_TABLE_PAGE_SIZE);
+  }, [allUserRows, userTablePage]);
+  const pagedKbRepoRows = useMemo(() => {
+    const safePage = Math.min(kbRepoPage, Math.max(1, Math.ceil(kbRepoRows.length / USAGE_TABLE_PAGE_SIZE)));
+    return kbRepoRows.slice((safePage - 1) * USAGE_TABLE_PAGE_SIZE, safePage * USAGE_TABLE_PAGE_SIZE);
+  }, [kbRepoRows, kbRepoPage]);
+  const pagedKbSnapshotRows = useMemo(() => {
+    const safePage = Math.min(kbSnapPage, Math.max(1, Math.ceil(kbSnapshotRows.length / USAGE_TABLE_PAGE_SIZE)));
+    return kbSnapshotRows.slice((safePage - 1) * USAGE_TABLE_PAGE_SIZE, safePage * USAGE_TABLE_PAGE_SIZE);
+  }, [kbSnapshotRows, kbSnapPage]);
+  const pagedCliRepoRows = useMemo(() => {
+    const safePage = Math.min(cliRepoPage, Math.max(1, Math.ceil(cliRepoRows.length / USAGE_TABLE_PAGE_SIZE)));
+    return cliRepoRows.slice((safePage - 1) * USAGE_TABLE_PAGE_SIZE, safePage * USAGE_TABLE_PAGE_SIZE);
+  }, [cliRepoRows, cliRepoPage]);
+  const pagedCliUserRows = useMemo(() => {
+    const safePage = Math.min(cliUserPage, Math.max(1, Math.ceil(cliUserRows.length / USAGE_TABLE_PAGE_SIZE)));
+    return cliUserRows.slice((safePage - 1) * USAGE_TABLE_PAGE_SIZE, safePage * USAGE_TABLE_PAGE_SIZE);
+  }, [cliUserRows, cliUserPage]);
 
   const projectedOverBudget =
     b != null && b.projected_month_review_usd != null && b.monthly_budget_usd > 0
@@ -1706,7 +1750,7 @@ export default function UsageAndSpendPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border-hairline)]">
-                  {(kb?.by_repository || []).map((r) => {
+                  {pagedKbRepoRows.map((r) => {
                     const commitUrl = safeGithubUrl(r.latest_commit_url);
                     return (
                       <tr key={r.repository} className={tableRowHoverCls}>
@@ -1763,14 +1807,27 @@ export default function UsageAndSpendPage() {
                   )}
                 </tbody>
               </table>
+              {kbRepoRows.length > USAGE_TABLE_PAGE_SIZE && (
+                <Pagination
+                  page={kbRepoPage}
+                  pageSize={USAGE_TABLE_PAGE_SIZE}
+                  total={kbRepoRows.length}
+                  itemLabel="repos"
+                  onPageChange={setKbRepoPage}
+                />
+              )}
             </div>
           </div>
 
           <section className="border-b border-[var(--border-hairline)] bg-[var(--bg-surface)]">
             <TableSectionHeader
               title="KB snapshot billing log"
-              count={kb?.snapshots.length}
-              description="Initial builds, incremental refreshes, and imports recorded in the selected window."
+              count={kb?.totals.snapshots ?? kb?.snapshots.length}
+              description={
+                kb && kb.totals.snapshots > kb.snapshots.length
+                  ? `Showing the latest ${formatInt(kb.snapshots.length)} of ${formatInt(kb.totals.snapshots)} snapshots in this window.`
+                  : "Initial builds, incremental refreshes, and imports recorded in the selected window."
+              }
               actions={
                 <span className="text-[11.5px] text-[var(--ink-muted)]">
                   Use &ldquo;Export CSV&rdquo; above to download KB snapshot rows
@@ -1795,7 +1852,7 @@ export default function UsageAndSpendPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border-hairline)]">
-                  {(kb?.snapshots || []).map((s) => {
+                  {pagedKbSnapshotRows.map((s) => {
                     const commitUrl =
                       safeGithubUrl(s.commit_url) ||
                       (s.commit_sha && s.commit_sha !== "unknown"
@@ -1877,6 +1934,15 @@ export default function UsageAndSpendPage() {
                   )}
                 </tbody>
               </table>
+              {kbSnapshotRows.length > USAGE_TABLE_PAGE_SIZE && (
+                <Pagination
+                  page={kbSnapPage}
+                  pageSize={USAGE_TABLE_PAGE_SIZE}
+                  total={kbSnapshotRows.length}
+                  itemLabel="snapshots"
+                  onPageChange={setKbSnapPage}
+                />
+              )}
             </div>
           </section>
         </>
@@ -2739,7 +2805,7 @@ export default function UsageAndSpendPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border-hairline)]">
-                  {cliRepoRows.map((r) => (
+                  {pagedCliRepoRows.map((r) => (
                     <tr key={r.repository} className={tableRowHoverCls}>
                       <td className="whitespace-nowrap py-2.5 pl-6 pr-3 font-mono text-[12px]">
                         <a
@@ -2782,6 +2848,15 @@ export default function UsageAndSpendPage() {
                   )}
                 </tbody>
               </table>
+              {cliRepoRows.length > USAGE_TABLE_PAGE_SIZE && (
+                <Pagination
+                  page={cliRepoPage}
+                  pageSize={USAGE_TABLE_PAGE_SIZE}
+                  total={cliRepoRows.length}
+                  itemLabel="repos"
+                  onPageChange={setCliRepoPage}
+                />
+              )}
             </div>
 
             <div className="overflow-x-auto">
@@ -2799,7 +2874,7 @@ export default function UsageAndSpendPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border-hairline)]">
-                  {cliUserRows.map((u) => (
+                  {pagedCliUserRows.map((u) => (
                     <tr key={u.login} className={tableRowHoverCls}>
                       <td className="whitespace-nowrap py-2.5 pl-6 pr-3 font-medium">
                         {u.login !== "unknown" ? (
@@ -2840,6 +2915,15 @@ export default function UsageAndSpendPage() {
                   )}
                 </tbody>
               </table>
+              {cliUserRows.length > USAGE_TABLE_PAGE_SIZE && (
+                <Pagination
+                  page={cliUserPage}
+                  pageSize={USAGE_TABLE_PAGE_SIZE}
+                  total={cliUserRows.length}
+                  itemLabel="users"
+                  onPageChange={setCliUserPage}
+                />
+              )}
             </div>
           </div>
         </>
@@ -4052,7 +4136,7 @@ export default function UsageAndSpendPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border-hairline)]">
-                  {(data?.by_repository || []).map((r) => (
+                  {pagedRepoRows.map((r) => (
                     <tr key={r.repository} className={tableRowHoverCls}>
                       <td className="whitespace-nowrap py-2.5 pl-6 pr-3 font-mono text-[12px]">
                         <a
@@ -4131,6 +4215,15 @@ export default function UsageAndSpendPage() {
                   )}
                 </tbody>
               </table>
+              {allRepoRows.length > USAGE_TABLE_PAGE_SIZE && (
+                <Pagination
+                  page={repoTablePage}
+                  pageSize={USAGE_TABLE_PAGE_SIZE}
+                  total={allRepoRows.length}
+                  itemLabel="repos"
+                  onPageChange={setRepoTablePage}
+                />
+              )}
             </div>
 
             <div className="overflow-x-auto">
@@ -4149,7 +4242,7 @@ export default function UsageAndSpendPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border-hairline)]">
-                  {(data?.by_user || []).map((u) => (
+                  {pagedUserRows.map((u) => (
                     <tr key={u.login} className={tableRowHoverCls}>
                       <td className="whitespace-nowrap py-2.5 pl-6 pr-3 font-medium">
                         {u.login !== "unknown" ? (
@@ -4205,6 +4298,15 @@ export default function UsageAndSpendPage() {
                   )}
                 </tbody>
               </table>
+              {allUserRows.length > USAGE_TABLE_PAGE_SIZE && (
+                <Pagination
+                  page={userTablePage}
+                  pageSize={USAGE_TABLE_PAGE_SIZE}
+                  total={allUserRows.length}
+                  itemLabel="users"
+                  onPageChange={setUserTablePage}
+                />
+              )}
             </div>
           </div>
         </>

@@ -166,7 +166,7 @@ export function formatRelativeTime(iso: string | null | undefined): string {
 export function AutoMergeActionBadge({ action }: { action: string }) {
   const norm = action.toLowerCase();
   const cls =
-    norm === "enabled"
+    norm === "enabled" || norm === "approved"
       ? "bg-emerald-50 text-emerald-700 ring-emerald-200"
       : norm === "error"
         ? "bg-[var(--p0-soft)] text-[var(--p0)] ring-[#fecdca]"
@@ -358,10 +358,6 @@ export function AutoMergeLogTab({ repos }: { repos: RepoSetting[] }) {
   );
 
   useEffect(() => {
-    setPage(1);
-  }, [repoFilter, actionFilter, pageSize]);
-
-  useEffect(() => {
     void load(page, pageSize);
     return () => {
       ctrlRef.current?.abort();
@@ -402,7 +398,10 @@ export function AutoMergeLogTab({ repos }: { repos: RepoSetting[] }) {
             aria-label="Filter auto-merge events by repository"
             value={repoFilter}
             wrapperClassName="w-[210px]"
-            onChange={(e) => setRepoFilter(e.target.value)}
+            onChange={(e) => {
+              setRepoFilter(e.target.value);
+              setPage(1);
+            }}
           >
             <option value="all">All repositories</option>
             {repos.map((r) => (
@@ -418,10 +417,14 @@ export function AutoMergeLogTab({ repos }: { repos: RepoSetting[] }) {
             options={[
               { value: "all", label: "All" },
               { value: "enabled", label: "Enabled" },
+              { value: "approved", label: "Approved" },
               { value: "blocked", label: "Blocked" },
               { value: "error", label: "Error" },
             ]}
-            onChange={setActionFilter}
+            onChange={(next) => {
+              setActionFilter(next);
+              setPage(1);
+            }}
           />
         </div>
 
@@ -505,7 +508,7 @@ export function AutoMergeLogTab({ repos }: { repos: RepoSetting[] }) {
                   <td colSpan={5}>
                     <EmptyState
                       title="No auto-merge decisions yet"
-                      description="Decisions appear here whenever Bisect evaluates a 5/5 PR on a repository with Auto-merge enabled."
+                      description="Decisions appear here whenever Bisect evaluates a 5/5 PR on a repository with Approve 5/5 or Auto-merge 5/5 enabled."
                     />
                   </td>
                 </tr>
@@ -543,6 +546,7 @@ export function AuditLogTab({ refreshKey }: { refreshKey: number }) {
   const [resourceType, setResourceType] = useState("all");
   const [search, setSearch] = useState("");
   const debouncedSearch = useDebouncedValue(search.trim(), 250);
+  const prevDebouncedSearchRef = useRef(debouncedSearch);
   const reqIdRef = useRef(0);
   const ctrlRef = useRef<AbortController | null>(null);
 
@@ -587,15 +591,18 @@ export function AuditLogTab({ refreshKey }: { refreshKey: number }) {
   );
 
   useEffect(() => {
-    setPage(1);
-  }, [resourceType, debouncedSearch, pageSize]);
-
-  useEffect(() => {
+    if (prevDebouncedSearchRef.current !== debouncedSearch) {
+      prevDebouncedSearchRef.current = debouncedSearch;
+      if (page !== 1) {
+        setPage(1);
+        return;
+      }
+    }
     void load(page, pageSize);
     return () => {
       ctrlRef.current?.abort();
     };
-  }, [load, page, pageSize, refreshKey]);
+  }, [load, page, pageSize, refreshKey, debouncedSearch]);
 
   return (
     <div>
@@ -638,7 +645,10 @@ export function AuditLogTab({ refreshKey }: { refreshKey: number }) {
             value={resourceType}
             options={AUDIT_RESOURCE_OPTIONS}
             wrapperClassName="w-[180px]"
-            onChange={(e) => setResourceType(e.target.value)}
+            onChange={(e) => {
+              setResourceType(e.target.value);
+              setPage(1);
+            }}
           />
         </div>
 
@@ -872,29 +882,80 @@ export function RepoDefaultsDrawer({
             </div>
           </section>
 
-          {/* Section 2: Auto-merge & guardrails */}
+          {/* Section 2: 5/5 approval & auto-merge */}
           <section className="space-y-3 border-t border-[var(--border-hairline)] pt-5">
             <div>
               <h3 className="text-[13px] font-semibold text-[var(--ink-primary)]">
-                Auto-merge &amp; guardrails
+                5/5 approval &amp; auto-merge
               </h3>
               <p className="text-[11.5px] text-[var(--ink-muted)]">
-                Strict 5/5 approval, merge method, and safety gates. Turning on Auto-merge 5/5 or Every push enforces a strict 5/5 Bisect Review gate.
+                Strict 5/5 approval, merge method, and safety gates. Turning on Every push, Approve on 5/5, or Auto-merge 5/5 enforces a strict 5/5 Bisect Review gate.
               </p>
             </div>
-            <div className="flex items-center justify-between gap-3 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2.5">
-              <div className="min-w-0">
-                <div className="text-[12.5px] font-medium text-[var(--ink-primary)]">Auto-merge 5/5</div>
-                <p className="text-[11px] text-[var(--ink-muted)]">
-                  Auto-approves and enables GitHub auto-merge on a clean 5/5 passing all guards.
-                </p>
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-3 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2.5">
+                <div className="min-w-0">
+                  <div className="text-[12.5px] font-medium text-[var(--ink-primary)]">Approve on 5/5</div>
+                  <p className="text-[11px] text-[var(--ink-muted)]">
+                    Posts a GitHub approval on a clean 5/5 passing all guards so engineers can merge manually.
+                  </p>
+                </div>
+                <Switch
+                  ariaLabel="Default approve on 5/5 enabled"
+                  checked={Boolean(draft.auto_approve_on_5 || draft.auto_merge_enabled)}
+                  disabled={!canEdit}
+                  onChange={(checked) =>
+                    setDraft((d) => ({
+                      ...d,
+                      auto_approve_on_5: checked,
+                      ...(checked ? {} : { auto_merge_enabled: false }),
+                    }))
+                  }
+                />
               </div>
-              <Switch
-                ariaLabel="Default auto-merge 5/5 enabled"
-                checked={draft.auto_merge_enabled}
-                disabled={!canEdit}
-                onChange={(checked) => setDraft((d) => ({ ...d, auto_merge_enabled: checked }))}
-              />
+              <div className="flex items-center justify-between gap-3 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2.5">
+                <div className="min-w-0">
+                  <div className="text-[12.5px] font-medium text-[var(--ink-primary)]">
+                    Repo admins only
+                  </div>
+                  <p className="text-[11px] text-[var(--ink-muted)]">
+                    Restrict 5/5 approvals (and auto-merge) to PRs authored by GitHub repository admins; non-admin PRs always require human review.
+                  </p>
+                </div>
+                <Switch
+                  ariaLabel="Default restrict 5/5 approval to repository admins only"
+                  checked={Boolean(draft.auto_approve_admins_only)}
+                  disabled={!canEdit}
+                  onChange={(checked) =>
+                    setDraft((d) => ({
+                      ...d,
+                      auto_approve_admins_only: checked,
+                    }))
+                  }
+                />
+              </div>
+              <div className="flex items-center justify-between gap-3 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2.5">
+                <div className="min-w-0">
+                  <div className="text-[12.5px] font-medium text-[var(--ink-primary)]">Auto-merge 5/5</div>
+                  <p className="text-[11px] text-[var(--ink-muted)]">
+                    Auto-approves and enables GitHub auto-merge on a clean 5/5 passing all guards.
+                  </p>
+                </div>
+                <Switch
+                  ariaLabel="Default auto-merge 5/5 enabled"
+                  checked={draft.auto_merge_enabled}
+                  disabled={!canEdit}
+                  onChange={(checked) =>
+                    setDraft((d) => ({
+                      ...d,
+                      auto_merge_enabled: checked,
+                      auto_approve_on_5: checked
+                        ? true
+                        : Boolean(d.auto_approve_on_5 || d.auto_merge_enabled),
+                    }))
+                  }
+                />
+              </div>
             </div>
             <div>
               <label htmlFor="def-merge-method" className="mb-1.5 block text-[12px] font-medium text-[var(--ink-primary)]">
@@ -2678,6 +2739,7 @@ export function ApiProviderSelectorCard({
     try {
       const res = await apiFetch<ProviderKeyTestResponse>("/api/settings/provider-key/test", {
         method: "POST",
+        skipCacheInvalidation: true,
         body: JSON.stringify({
           provider: selectedProvider,
           ...(trimmed ? { api_key: trimmed } : {}),
@@ -3660,6 +3722,7 @@ export function NotificationsTab({
         "/api/settings/notifications/test",
         {
           method: "POST",
+          skipCacheInvalidation: true,
           body: JSON.stringify(payload),
         }
       );

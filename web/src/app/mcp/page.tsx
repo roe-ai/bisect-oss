@@ -28,6 +28,7 @@ import {
   PageContainer,
   PageHeader,
   PageTabs,
+  Pagination,
   SectionCard,
   SegmentedControl,
   Select,
@@ -213,6 +214,10 @@ export default function McpSetupPage() {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [tokensPage, setTokensPage] = useState(1);
+  const [tokensPageSize, setTokensPageSize] = useState(25);
+  const [prereviewsPage, setPrereviewsPage] = useState(1);
+  const [prereviewsPageSize, setPrereviewsPageSize] = useState(10);
 
   const [client, setClient] = useState<ClientId>("antigravity");
   const [mode, setMode] = useState<TransportMode>("stdio");
@@ -260,8 +265,10 @@ export default function McpSetupPage() {
     return raw.replace(/\/+$/, "");
   }, [status?.server_url]);
 
+  const statusReqIdRef = useRef(0);
   const loadStatus = useCallback(
     async (opts?: { mode?: "initial" | "refresh" | "background"; signal?: AbortSignal }) => {
+      const reqId = ++statusReqIdRef.current;
       const fetchMode = opts?.mode ?? "refresh";
       if (fetchMode === "refresh") {
         setRefreshing(true);
@@ -273,16 +280,22 @@ export default function McpSetupPage() {
         setLoadError(null);
       }
       try {
-        const data = await apiFetch<McpStatusResponse>("/api/mcp/status", {
+        const sp = new URLSearchParams({
+          tokens_limit: String(tokensPageSize),
+          tokens_offset: String(Math.max(0, tokensPage - 1) * tokensPageSize),
+          prereviews_limit: String(prereviewsPageSize),
+          prereviews_offset: String(Math.max(0, prereviewsPage - 1) * prereviewsPageSize),
+        });
+        const data = await apiFetch<McpStatusResponse>(`/api/mcp/status?${sp.toString()}`, {
           signal: opts?.signal,
           timeoutMs: fetchMode === "background" ? 10_000 : 20_000,
         });
-        if (opts?.signal?.aborted) return null;
+        if (opts?.signal?.aborted || reqId !== statusReqIdRef.current) return null;
         setStatus(data);
         setLoadError(null);
         return data;
       } catch (err) {
-        if (opts?.signal?.aborted) return null;
+        if (opts?.signal?.aborted || reqId !== statusReqIdRef.current) return null;
         const msg =
           err instanceof Error ? err.message : "Could not load MCP connection status.";
         if (fetchMode !== "background") {
@@ -290,18 +303,21 @@ export default function McpSetupPage() {
         }
         return null;
       } finally {
-        if (!opts?.signal?.aborted) {
+        if (!opts?.signal?.aborted && reqId === statusReqIdRef.current) {
           setLoading(false);
           if (fetchMode === "refresh") setRefreshing(false);
         }
       }
     },
-    []
+    [tokensPage, tokensPageSize, prereviewsPage, prereviewsPageSize]
   );
 
+  const hasLoadedStatusRef = useRef(false);
   useEffect(() => {
     const ctrl = new AbortController();
-    void loadStatus({ mode: "initial", signal: ctrl.signal });
+    const mode = hasLoadedStatusRef.current ? "refresh" : "initial";
+    hasLoadedStatusRef.current = true;
+    void loadStatus({ mode, signal: ctrl.signal });
     return () => ctrl.abort();
   }, [loadStatus]);
 
@@ -496,10 +512,12 @@ export default function McpSetupPage() {
     [client, mode, serverUrl, displayToken]
   );
 
-  const activeTokenCount = useMemo(
-    () => (status ? status.tokens.filter((t) => t.active).length : 0),
-    [status]
-  );
+  const activeTokenCount = useMemo(() => {
+    if (!status) return 0;
+    if (typeof status.active_token_count === "number") return status.active_token_count;
+    return status.tokens.filter((t) => t.active).length;
+  }, [status]);
+  const tokensTotal = status?.tokens_total ?? status?.tokens.length ?? 0;
 
   const mcpTabs = useMemo(
     () => [
@@ -1156,6 +1174,21 @@ export default function McpSetupPage() {
                   </table>
                 </div>
               )}
+
+              {tokensTotal > 0 && (
+                <Pagination
+                  page={tokensPage}
+                  pageSize={tokensPageSize}
+                  total={tokensTotal}
+                  pageSizeOptions={[10, 25, 50]}
+                  disabled={refreshing}
+                  onPageChange={setTokensPage}
+                  onPageSizeChange={(nextSize) => {
+                    setTokensPageSize(nextSize);
+                    setTokensPage(1);
+                  }}
+                />
+              )}
             </div>
           )}
 
@@ -1280,6 +1313,21 @@ export default function McpSetupPage() {
                     </tbody>
                   </table>
                 </div>
+              )}
+
+              {status.prereview_count > 0 && (
+                <Pagination
+                  page={prereviewsPage}
+                  pageSize={prereviewsPageSize}
+                  total={status.prereview_count}
+                  pageSizeOptions={[10, 25, 50]}
+                  disabled={refreshing}
+                  onPageChange={setPrereviewsPage}
+                  onPageSizeChange={(nextSize) => {
+                    setPrereviewsPageSize(nextSize);
+                    setPrereviewsPage(1);
+                  }}
+                />
               )}
             </div>
           )}

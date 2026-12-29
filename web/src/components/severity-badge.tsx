@@ -170,6 +170,45 @@ export function ReachabilityBadge({ reachability }: { reachability: string | nul
   );
 }
 
+export function VerificationBadge({ status }: { status: string | null | undefined }) {
+  if (!status) return null;
+  const map: Record<string, { label: string; cls: string }> = {
+    reproduced_in_test: {
+      label: "Reproduced",
+      cls: "border-[#fecdca] bg-[var(--p0-soft)] text-[var(--p0)]",
+    },
+    code_verified: {
+      label: "Code verified",
+      cls: "border-[#c7d7fe] bg-[#eef4ff] text-[#3538cd]",
+    },
+    static_only: {
+      label: "Static",
+      cls: "border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--ink-secondary)]",
+    },
+    refuted: {
+      label: "Refuted",
+      cls: "border-[#abefc6] bg-[#ecfdf3] text-[#067647]",
+    },
+  };
+  const style = map[status] || {
+    label: status,
+    cls: "border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--ink-secondary)]",
+  };
+  return (
+    <span className={`inline-flex items-center rounded border px-1.5 py-0.5 text-[11px] font-medium ${style.cls}`}>
+      {style.label}
+    </span>
+  );
+}
+
+export function RestrictedBadge() {
+  return (
+    <span className="inline-flex items-center rounded border border-[#fecdca] bg-[var(--p0-soft)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--p0)]">
+      Restricted
+    </span>
+  );
+}
+
 export function RiskBadge({ risk }: { risk: string }) {
   const map: Record<string, { label: string; cls: string }> = {
     low: {

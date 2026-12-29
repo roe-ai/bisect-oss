@@ -7,7 +7,7 @@ import importlib.util
 import logging
 import time
 import weakref
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -17,7 +17,7 @@ import jwt
 from sqlalchemy.orm import Session
 
 from roe_bisect.config import Settings
-from roe_bisect.github_app import has_configured_github_app
+from roe_bisect.github_app import has_configured_github_app, normalize_token_repositories
 from roe_bisect.github_client import (
     is_nested_forbidden_graphql_error,
     resolve_github_token,
@@ -29,6 +29,7 @@ logger = logging.getLogger(__name__)
 REST_BASE = "https://api.github.com"
 GRAPHQL_URL = "https://api.github.com/graphql"
 REFRESH_SKEW_SECONDS = 300
+_MAX_CACHED_TOKENS = 256
 
 _HTTP2_AVAILABLE = importlib.util.find_spec("h2") is not None
 
@@ -87,7 +88,7 @@ class AsyncGitHubAppAuth:
         self._installation_id = installation_id
         self._timeout = timeout
         self._http_client = http_client
-        self._cached_tokens: dict[int, tuple[str, float]] = {}
+        self._cached_tokens: dict[tuple[int, tuple[str, ...] | None], tuple[str, float]] = {}
         self._locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
             weakref.WeakKeyDictionary()
         )
@@ -207,20 +208,28 @@ class AsyncGitHubAppAuth:
         self,
         *,
         installation_id: int | None = None,
+        repositories: Sequence[str] | None = None,
         force_refresh: bool = False,
     ) -> str:
+        repo_scope = normalize_token_repositories(repositories)
         async with self._lock():
             inst_id = installation_id or await self.resolve_installation_id()
-            cached = self._cached_tokens.get(inst_id)
+            cache_key = (inst_id, repo_scope)
+            cached = self._cached_tokens.get(cache_key)
             now = time.time()
             if not force_refresh and cached and cached[1] - REFRESH_SKEW_SECONDS > now:
                 return cached[0]
 
             http = self._client()
+            post_kwargs: dict[str, Any] = {
+                "headers": self._app_headers(),
+                "timeout": self._timeout,
+            }
+            if repo_scope is not None:
+                post_kwargs["json"] = {"repositories": list(repo_scope)}
             resp = await http.post(
                 f"{REST_BASE}/app/installations/{inst_id}/access_tokens",
-                headers=self._app_headers(),
-                timeout=self._timeout,
+                **post_kwargs,
             )
             resp.raise_for_status()
             body = resp.json()
@@ -231,7 +240,15 @@ class AsyncGitHubAppAuth:
                 if expires_raw
                 else now + 3000
             )
-            self._cached_tokens[inst_id] = (token, expires_at)
+            if len(self._cached_tokens) >= _MAX_CACHED_TOKENS:
+                expired_keys = [
+                    k for k, (_, exp) in self._cached_tokens.items() if exp - REFRESH_SKEW_SECONDS <= now
+                ]
+                for k in expired_keys:
+                    self._cached_tokens.pop(k, None)
+                if len(self._cached_tokens) >= _MAX_CACHED_TOKENS:
+                    self._cached_tokens.clear()
+            self._cached_tokens[cache_key] = (token, expires_at)
             return token
 
 
@@ -1008,18 +1025,25 @@ def create_async_github_client(
     settings: Settings,
     *,
     installation_id: int | None = None,
+    repositories: Sequence[str] | None = None,
     db: Session | None = None,
     timeout: float = 60.0,
     max_retries: int = 5,
     http_client: httpx.AsyncClient | None = None,
 ) -> AsyncGitHubClient:
     """Build an `AsyncGitHubClient` using async GitHub App installation tokens when configured."""
+    repo_scope = normalize_token_repositories(repositories)
     if has_configured_github_app(settings, db=db):
         auth = get_async_github_app_auth(settings, db=db)
         return AsyncGitHubClient(
-            token_provider=lambda: auth.get_installation_token(installation_id=installation_id),
+            token_provider=lambda: auth.get_installation_token(
+                installation_id=installation_id,
+                repositories=repo_scope,
+            ),
             token_refresher=lambda: auth.get_installation_token(
-                installation_id=installation_id, force_refresh=True
+                installation_id=installation_id,
+                repositories=repo_scope,
+                force_refresh=True,
             ),
             http_client=http_client,
             timeout=timeout,

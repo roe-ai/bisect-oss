@@ -1,12 +1,14 @@
 # syntax=docker/dockerfile:1.7
 
-FROM node:22-alpine AS deps
+FROM --platform=$BUILDPLATFORM node:22-alpine AS deps
 RUN apk add --no-cache libc6-compat
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --no-audit --no-fund
 
-FROM node:22-alpine AS builder
+FROM --platform=$BUILDPLATFORM node:22-alpine AS builder
+ARG BUILDARCH
+ARG TARGETARCH
 WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
@@ -15,7 +17,11 @@ ENV BISECT_API_INTERNAL_URL=${BISECT_API_INTERNAL_URL} \
     NEXT_TELEMETRY_DISABLED=1
 RUN npm run build \
     && test -f .next/standalone/node_modules/mermaid/dist/mermaid.core.mjs \
-    && test -f .next/standalone/node_modules/dompurify/dist/purify.es.mjs
+    && test -f .next/standalone/node_modules/mermaid/dist/index.js \
+    && test -f .next/standalone/node_modules/mermaid/dist/generated/registry.gen.js \
+    && if [ "$BUILDARCH" != "$TARGETARCH" ]; then \
+         rm -rf .next/standalone/node_modules/@img/sharp-* .next/standalone/node_modules/@img/sharp-libvips-*; \
+       fi
 
 FROM node:22-alpine AS runner
 WORKDIR /app

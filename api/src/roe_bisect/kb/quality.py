@@ -10,6 +10,7 @@ import shutil
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
@@ -478,12 +479,18 @@ def _validate_mermaid_via_http(
         )
         return None
     timeout = min(_MERMAID_HTTP_TIMEOUT_SECONDS, max(0.1, float(timeout_seconds)))
+    post_kwargs: dict[str, Any] = {
+        "json": {"diagrams": codes},
+        "timeout": timeout,
+        "follow_redirects": False,
+    }
+    internal_secret = (os.environ.get("BISECT_INTERNAL_DISPATCH_SECRET") or "").strip()
+    if internal_secret:
+        post_kwargs["headers"] = {"X-Bisect-Internal-Secret": internal_secret}
     try:
         response = httpx.post(
             validator_url,
-            json={"diagrams": codes},
-            timeout=timeout,
-            follow_redirects=False,
+            **post_kwargs,
         )
         if response.status_code != 200:
             logger.warning(

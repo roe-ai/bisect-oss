@@ -107,6 +107,8 @@ def test_run_serve_all_starts_threads_and_drains_cleanly(monkeypatch: pytest.Mon
     assert captured["worker_stop_event"].is_set()
     assert captured["uvicorn"]["host"] == "0.0.0.0"
     assert captured["uvicorn"]["port"] == 8123
+    assert captured["uvicorn"]["proxy_headers"] is False
+    assert captured["uvicorn"]["forwarded_allow_ips"] != "*"
     assert "uvicorn_exited" in events
 
 
@@ -407,6 +409,8 @@ def test_byovm_caddyfile_routing_and_hygiene() -> None:
     readme_oss = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     assert "/api/mcp*" in readme_oss
     assert " /mcp*" not in readme_oss
+
+
 
 
 def test_dockerfiles_next_config_and_dockerignores() -> None:

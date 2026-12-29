@@ -1,9 +1,12 @@
-"""Runtime Slack OnCall notification settings stored in `app_settings`.
+"""Runtime Slack OnCall notification settings stored in `org_settings` / `app_settings`.
 
 Supports an org-admin-managed Slack Incoming Webhook (or Slack Workflow webhook)
-stored encrypted at rest using a Fernet key derived from `BISECT_SESSION_SECRET`,
-falling back cleanly to deployment environment variables (`BISECT_ONCALL_SLACK_WEBHOOK_URL`,
+stored encrypted at rest using a Fernet key derived from `BISECT_SESSION_SECRET`.
+In single-org `self_hosted` mode, falls back cleanly to legacy `app_settings` and
+deployment environment variables (`BISECT_ONCALL_SLACK_WEBHOOK_URL`,
 `BISECT_SLACK_WEBHOOK_URL`, or `BISECT_SLACK_BOT_TOKEN` + `BISECT_ONCALL_SLACK_CHANNEL`).
+In multi-org / `saas` mode, settings are strictly isolated per organization in
+`org_settings` with zero global `app_settings` or host-environment fallback.
 """
 from __future__ import annotations
 
@@ -20,7 +23,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from sqlalchemy.orm import Session
 
 from roe_bisect.config import Settings
-from roe_bisect.models import AppSetting
+from roe_bisect.models import AppSetting, OrgSetting
 
 logger = logging.getLogger(__name__)
 
@@ -148,17 +151,41 @@ def _decrypt_webhook(
     return None, False
 
 
+def _load_notification_data(
+    session: Session,
+    *,
+    org_id: int | None = None,
+    allow_app_fallback: bool = True,
+) -> dict[str, Any]:
+    """Load raw notification JSON from `org_settings`, falling back to `app_settings` if allowed."""
+    if org_id is not None:
+        org_row = session.get(OrgSetting, (org_id, NOTIFICATION_SETTINGS_KEY))
+        if org_row is not None and isinstance(org_row.value_json, dict):
+            return dict(org_row.value_json)
+    if allow_app_fallback:
+        app_row = session.get(AppSetting, NOTIFICATION_SETTINGS_KEY)
+        if app_row is not None and isinstance(app_row.value_json, dict):
+            return dict(app_row.value_json)
+    return {}
+
+
 def resolve_notification_config(
-    session: Session, settings: Settings
+    session: Session,
+    settings: Settings,
+    *,
+    org_id: int | None = None,
+    allow_app_fallback: bool = True,
+    allow_env_fallback: bool = True,
 ) -> ResolvedNotificationConfig:
-    """Resolve effective Slack OnCall alert settings from DB overrides + environment defaults."""
-    row = session.get(AppSetting, NOTIFICATION_SETTINGS_KEY)
-    data = row.value_json if (row is not None and isinstance(row.value_json, dict)) else {}
+    """Resolve effective Slack OnCall alert settings from DB overrides + optional env defaults."""
+    data = _load_notification_data(
+        session, org_id=org_id, allow_app_fallback=allow_app_fallback
+    )
 
     enabled = (
         bool(data["enabled"])
         if isinstance(data.get("enabled"), bool)
-        else bool(settings.audit_slack_enabled)
+        else (bool(settings.audit_slack_enabled) if allow_env_fallback else False)
     )
     weekly_digest_enabled = bool(data.get("weekly_digest_enabled", False))
     has_stored_entry = bool(
@@ -172,7 +199,11 @@ def resolve_notification_config(
         else mask_slack_webhook_url(saved_url)
     )
 
-    env_webhook_raw = settings.oncall_slack_webhook_url or settings.slack_webhook_url
+    env_webhook_raw = (
+        (settings.oncall_slack_webhook_url or settings.slack_webhook_url)
+        if allow_env_fallback
+        else None
+    )
     env_webhook: str | None = None
     if env_webhook_raw:
         try:
@@ -180,8 +211,8 @@ def resolve_notification_config(
         except ValueError:
             logger.warning("Ignoring invalid Slack webhook URL from environment configuration.")
 
-    bot_token = settings.slack_bot_token
-    bot_channel = settings.oncall_slack_channel
+    bot_token = settings.slack_bot_token if allow_env_fallback else None
+    bot_channel = settings.oncall_slack_channel if allow_env_fallback else None
 
     if saved_url:
         effective_webhook: str | None = saved_url
@@ -212,20 +243,48 @@ def resolve_notification_config(
     )
 
 
-def effective_notification_settings(session: Session, settings: Settings) -> Settings:
+def effective_notification_settings(
+    session: Session,
+    settings: Settings,
+    *,
+    org_id: int | None = None,
+    allow_app_fallback: bool = True,
+    allow_env_fallback: bool = True,
+) -> Settings:
     """Return a shallow `Settings` copy carrying the DB-resolved OnCall Slack configuration."""
-    resolved = resolve_notification_config(session, settings)
+    resolved = resolve_notification_config(
+        session,
+        settings,
+        org_id=org_id,
+        allow_app_fallback=allow_app_fallback,
+        allow_env_fallback=allow_env_fallback,
+    )
     updates: dict[str, Any] = {
         "audit_slack_enabled": resolved.enabled,
         "oncall_slack_webhook_url": resolved.webhook_url,
         "slack_webhook_url": None,
+        "slack_bot_token": resolved.bot_token,
+        "oncall_slack_channel": resolved.bot_channel,
     }
     return settings.model_copy(update=updates)
 
 
-def serialize_notification_settings(session: Session, settings: Settings) -> dict[str, Any]:
+def serialize_notification_settings(
+    session: Session,
+    settings: Settings,
+    *,
+    org_id: int | None = None,
+    allow_app_fallback: bool = True,
+    allow_env_fallback: bool = True,
+) -> dict[str, Any]:
     """Return a secret-free status payload safe to render in the dashboard Settings UI."""
-    resolved = resolve_notification_config(session, settings)
+    resolved = resolve_notification_config(
+        session,
+        settings,
+        org_id=org_id,
+        allow_app_fallback=allow_app_fallback,
+        allow_env_fallback=allow_env_fallback,
+    )
     active_mask: str | None = None
     if resolved.effective_source == "settings_webhook":
         active_mask = resolved.saved_webhook_masked or mask_slack_webhook_url(resolved.webhook_url)
@@ -262,6 +321,46 @@ def _audit_snapshot(resolved: ResolvedNotificationConfig) -> dict[str, Any]:
     }
 
 
+def _persist_notification_data(
+    session: Session,
+    payload: dict[str, Any],
+    *,
+    org_id: int | None,
+    allow_app_fallback: bool,
+) -> None:
+    now = datetime.now(UTC)
+    if not allow_app_fallback:
+        if org_id is None:
+            raise ValueError("An active organization is required to save notification settings.")
+        org_row = session.get(OrgSetting, (org_id, NOTIFICATION_SETTINGS_KEY))
+        if org_row is None:
+            session.add(
+                OrgSetting(
+                    org_id=org_id,
+                    key=NOTIFICATION_SETTINGS_KEY,
+                    value_json=dict(payload),
+                    updated_at=now,
+                )
+            )
+        else:
+            org_row.value_json = dict(payload)
+            org_row.updated_at = now
+        session.flush()
+        return
+
+    row = session.get(AppSetting, NOTIFICATION_SETTINGS_KEY)
+    if row is None:
+        session.add(AppSetting(key=NOTIFICATION_SETTINGS_KEY, value_json=dict(payload)))
+    else:
+        row.value_json = dict(payload)
+    if org_id is not None:
+        org_row = session.get(OrgSetting, (org_id, NOTIFICATION_SETTINGS_KEY))
+        if org_row is not None:
+            org_row.value_json = dict(payload)
+            org_row.updated_at = now
+    session.flush()
+
+
 def save_notification_settings(
     session: Session,
     settings: Settings,
@@ -270,13 +369,25 @@ def save_notification_settings(
     enabled: bool | None = None,
     webhook_url: str | None = None,
     weekly_digest_enabled: bool | None = None,
+    org_id: int | None = None,
+    allow_app_fallback: bool = True,
+    allow_env_fallback: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Persist Slack alert enablement and/or encrypted webhook URL; return masked audit before/after."""
-    before_resolved = resolve_notification_config(session, settings)
+    if not allow_app_fallback and org_id is None:
+        raise ValueError("An active organization is required to save notification settings.")
+    before_resolved = resolve_notification_config(
+        session,
+        settings,
+        org_id=org_id,
+        allow_app_fallback=allow_app_fallback,
+        allow_env_fallback=allow_env_fallback,
+    )
     before_audit = _audit_snapshot(before_resolved)
 
-    row = session.get(AppSetting, NOTIFICATION_SETTINGS_KEY)
-    current = dict(row.value_json) if (row is not None and isinstance(row.value_json, dict)) else {}
+    current = _load_notification_data(
+        session, org_id=org_id, allow_app_fallback=allow_app_fallback
+    )
 
     if enabled is not None:
         current["enabled"] = bool(enabled)
@@ -300,13 +411,20 @@ def save_notification_settings(
     current["updated_by"] = (actor or "local").strip()[:128] or "local"
     current["updated_at"] = datetime.now(UTC).isoformat()
 
-    if row is None:
-        session.add(AppSetting(key=NOTIFICATION_SETTINGS_KEY, value_json=current))
-    else:
-        row.value_json = current
-    session.flush()
+    _persist_notification_data(
+        session,
+        current,
+        org_id=org_id,
+        allow_app_fallback=allow_app_fallback,
+    )
 
-    after_resolved = resolve_notification_config(session, settings)
+    after_resolved = resolve_notification_config(
+        session,
+        settings,
+        org_id=org_id,
+        allow_app_fallback=allow_app_fallback,
+        allow_env_fallback=allow_env_fallback,
+    )
     return before_audit, _audit_snapshot(after_resolved)
 
 
@@ -315,21 +433,43 @@ def clear_saved_webhook(
     settings: Settings,
     *,
     actor: str,
+    org_id: int | None = None,
+    allow_app_fallback: bool = True,
+    allow_env_fallback: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Remove the DB-stored Slack webhook override while preserving the enabled toggle."""
-    before_resolved = resolve_notification_config(session, settings)
+    if not allow_app_fallback and org_id is None:
+        raise ValueError("An active organization is required to clear notification settings.")
+    before_resolved = resolve_notification_config(
+        session,
+        settings,
+        org_id=org_id,
+        allow_app_fallback=allow_app_fallback,
+        allow_env_fallback=allow_env_fallback,
+    )
     before_audit = _audit_snapshot(before_resolved)
 
-    row = session.get(AppSetting, NOTIFICATION_SETTINGS_KEY)
-    if row is not None and isinstance(row.value_json, dict):
-        current = dict(row.value_json)
+    current = _load_notification_data(
+        session, org_id=org_id, allow_app_fallback=allow_app_fallback
+    )
+    if current:
         current.pop("webhook_url_enc", None)
         current.pop("webhook_url_plain", None)
         current.pop("webhook_masked", None)
         current["updated_by"] = (actor or "local").strip()[:128] or "local"
         current["updated_at"] = datetime.now(UTC).isoformat()
-        row.value_json = current
-        session.flush()
+        _persist_notification_data(
+            session,
+            current,
+            org_id=org_id,
+            allow_app_fallback=allow_app_fallback,
+        )
 
-    after_resolved = resolve_notification_config(session, settings)
+    after_resolved = resolve_notification_config(
+        session,
+        settings,
+        org_id=org_id,
+        allow_app_fallback=allow_app_fallback,
+        allow_env_fallback=allow_env_fallback,
+    )
     return before_audit, _audit_snapshot(after_resolved)

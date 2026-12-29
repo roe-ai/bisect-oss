@@ -7,6 +7,7 @@ import time
 from collections.abc import Callable
 from datetime import datetime
 from typing import Any, Literal
+from urllib.parse import quote
 
 import httpx
 
@@ -137,7 +138,6 @@ class GitHubClient:
             if not refreshed:
                 return None
             self.token = refreshed
-            self._client.headers["Authorization"] = f"Bearer {refreshed}"
             return refreshed
 
     def _request_with_retry(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
@@ -536,8 +536,12 @@ class GitHubClient:
             payload["output"] = output
         return self.rest_patch(f"repos/{owner}/{repo}/check-runs/{check_run_id}", payload)
 
-    def list_pull_request_files(self, owner: str, repo: str, number: int) -> list[dict[str, Any]]:
-        return self.rest_paginate(f"repos/{owner}/{repo}/pulls/{number}/files")
+    def list_pull_request_files(
+        self, owner: str, repo: str, number: int, *, max_pages: int = 100
+    ) -> list[dict[str, Any]]:
+        return self.rest_paginate(
+            f"repos/{owner}/{repo}/pulls/{number}/files", max_pages=max_pages
+        )
 
     def list_pull_request_commits(
         self, owner: str, repo: str, number: int, *, max_pages: int = 5
@@ -634,8 +638,18 @@ class GitHubClient:
         """
         return self.graphql(mutation, {"pullRequestId": pr_node_id})
 
-    def get_commit_check_runs(self, owner: str, repo: str, ref: str) -> list[dict[str, Any]]:
-        data = self.rest_get(f"repos/{owner}/{repo}/commits/{ref}/check-runs", {"per_page": 100})
+    def get_commit_check_runs(
+        self,
+        owner: str,
+        repo: str,
+        ref: str,
+        check_name: str | None = None,
+    ) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {"per_page": 100}
+        cleaned_name = (check_name or "").strip()
+        if cleaned_name:
+            params["check_name"] = cleaned_name
+        data = self.rest_get(f"repos/{owner}/{repo}/commits/{ref}/check-runs", params)
         runs = data.get("check_runs") if isinstance(data, dict) else None
         return [r for r in runs if isinstance(r, dict)] if isinstance(runs, list) else []
 
@@ -688,6 +702,38 @@ class GitHubClient:
         url = f"{self.REST_BASE}/orgs/{org}/members/{username}"
         resp = self._client.get(url)
         return resp.status_code == 204
+
+    def get_collaborator_permission(self, owner: str, repo: str, username: str) -> str | None:
+        """Return a user's GitHub repository permission ('admin', 'write', 'read', 'none'), or None."""
+        cleaned_owner = (owner or "").strip()
+        cleaned_repo = (repo or "").strip()
+        cleaned_user = (username or "").strip()
+        if (
+            not cleaned_owner
+            or not cleaned_repo
+            or not cleaned_user
+            or any(seg in (".", "..") for seg in (cleaned_owner, cleaned_repo, cleaned_user))
+        ):
+            return None
+        path = (
+            f"repos/{quote(cleaned_owner, safe='')}/{quote(cleaned_repo, safe='')}"
+            f"/collaborators/{quote(cleaned_user, safe='')}/permission"
+        )
+        try:
+            data = self.rest_get(path)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code in (403, 404):
+                return None
+            raise
+        if not isinstance(data, dict):
+            return None
+        user_obj = data.get("user")
+        if isinstance(user_obj, dict):
+            resp_login = str(user_obj.get("login") or "").strip()
+            if resp_login and resp_login.lower() != cleaned_user.lower():
+                return None
+        perm = str(data.get("permission") or "").strip().lower()
+        return perm or None
 
     def get_repository(self, owner: str, repo: str) -> dict[str, Any]:
         data = self.rest_get(f"repos/{owner}/{repo}")

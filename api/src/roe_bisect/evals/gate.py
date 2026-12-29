@@ -86,6 +86,16 @@ def _check_auto_merge_safety_matrix() -> tuple[bool, str]:
             {"changed_files": ["api/auth/login.py"], "has_human_approval": True},
             True,
         ),
+        (
+            "admins_only_blocks_non_admin",
+            {"require_admin_author": True, "author_is_repo_admin": False},
+            False,
+        ),
+        (
+            "admins_only_allows_repo_admin",
+            {"require_admin_author": True, "author_is_repo_admin": True},
+            True,
+        ),
     ]
     failures: list[str] = []
     for name, overrides, expected in cases:

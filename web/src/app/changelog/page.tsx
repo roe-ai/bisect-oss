@@ -23,6 +23,7 @@ import {
   PageContainer,
   PageHeader,
   PageTabs,
+  Pagination,
   SearchInput,
   SectionCard,
   Select,
@@ -37,6 +38,7 @@ import {
   ApiError,
   apiFetch,
   apiFetchCached,
+  getCachedApiEntry,
   githubUserUrl,
   invalidateApiCache,
   isAbortError,
@@ -195,8 +197,9 @@ interface FlatPrRow extends ChangelogEntryItem {
 }
 
 export default function ChangelogPage() {
-  const [data, setData] = useState<ChangelogPayload | null>(null);
-  const [loading, setLoading] = useState(true);
+  const initialCached = getCachedApiEntry<ChangelogPayload>("/api/changelog");
+  const [data, setData] = useState<ChangelogPayload | null>(() => initialCached?.data ?? null);
+  const [loading, setLoading] = useState(() => !initialCached);
   const [syncing, setSyncing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ kind: "success" | "error"; text: string } | null>(null);
@@ -204,9 +207,11 @@ export default function ChangelogPage() {
   const [viewMode, setViewMode] = useState<ViewMode>("versions");
   const [category, setCategory] = useState<CategoryFilter>("all");
   const [search, setSearch] = useState("");
+  const [prsPage, setPrsPage] = useState(1);
+  const [prsPageSize, setPrsPageSize] = useState(25);
   const [collapsedReleases, setCollapsedReleases] = useState<Record<string, boolean>>({});
   const ctrlRef = useRef<AbortController | null>(null);
-  const hasDataRef = useRef(false);
+  const hasDataRef = useRef(Boolean(initialCached));
 
   const load = useCallback(async (opts?: { forceRefresh?: boolean }) => {
     ctrlRef.current?.abort();
@@ -325,6 +330,17 @@ export default function ChangelogPage() {
     }
     return rows;
   }, [data, filteredUnreleased, filteredReleases]);
+
+  useEffect(() => {
+    setPrsPage(1);
+  }, [normQuery, category, prsPageSize]);
+
+  const prsTotalPages = Math.max(1, Math.ceil(flatPrRows.length / prsPageSize));
+  const safePrsPage = Math.min(prsPage, prsTotalPages);
+  const pagedPrRows = useMemo(
+    () => flatPrRows.slice((safePrsPage - 1) * prsPageSize, safePrsPage * prsPageSize),
+    [flatPrRows, safePrsPage, prsPageSize]
+  );
 
   const toggleReleasePrs = (version: string) => {
     setCollapsedReleases((prev) => ({ ...prev, [version]: !prev[version] }));
@@ -786,7 +802,7 @@ export default function ChangelogPage() {
                     </td>
                   </tr>
                 ) : (
-                  flatPrRows.map((row) => (
+                  pagedPrRows.map((row) => (
                     <tr
                       key={`${row.version}-${row.pr_number ?? "init"}`}
                       className={tableRowHoverCls}
@@ -837,6 +853,20 @@ export default function ChangelogPage() {
                 )}
               </tbody>
             </table>
+            {flatPrRows.length > prsPageSize && (
+              <Pagination
+                page={safePrsPage}
+                pageSize={prsPageSize}
+                total={flatPrRows.length}
+                pageSizeOptions={[25, 50, 100]}
+                itemLabel="PRs"
+                onPageChange={setPrsPage}
+                onPageSizeChange={(next) => {
+                  setPrsPageSize(next);
+                  setPrsPage(1);
+                }}
+              />
+            )}
           </div>
         </>
       )}

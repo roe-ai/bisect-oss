@@ -1,6 +1,8 @@
 "use client";
 
 import {
+  ArrowDown,
+  ArrowUp,
   Bell,
   Cpu,
   CreditCard,
@@ -43,6 +45,7 @@ import {
   TRIGGER_OPTIONS,
 } from "@/components/settings-tabs";
 import {
+  ariaSortValue,
   buttonIconCls,
   buttonIconSmCls,
   buttonPrimaryCls,
@@ -59,6 +62,7 @@ import {
   SearchInput,
   SegmentedControl,
   Select,
+  SortHeaderButton,
   StatusPill,
   Switch,
   tableHeaderRowCls,
@@ -66,6 +70,7 @@ import {
   TableSectionHeader,
   textareaCls,
   toolbarCls,
+  type SortDirection,
 } from "@/components/ui";
 import {
   ApiError,
@@ -77,7 +82,12 @@ import {
   setCachedApiData,
   shortRepo,
 } from "@/lib/api";
-import { formatLocalDailyHour } from "@/lib/time";
+import {
+  formatLocalDailyHour,
+  formatLocalDateTimeFull,
+  formatRelativeTime,
+  parseTimestamp,
+} from "@/lib/time";
 import { useAdaptivePoll } from "@/lib/use-live-poll";
 import type {
   AuditCadence,
@@ -104,6 +114,239 @@ type SettingsSection =
 type RepoFilterTab = "all" | "reviews" | "kb";
 type RepoColumnView = "reviews" | "kb" | "all";
 type TriBool = "" | "true" | "false";
+type RepoSortKey =
+  | "activity"
+  | "pushed_at"
+  | "last_reviewed_at"
+  | "name"
+  | "reviews_enabled"
+  | "trigger_mode"
+  | "review_drafts"
+  | "thinking_level"
+  | "auto_approve_on_5"
+  | "auto_merge_enabled"
+  | "merge_method"
+  | "kb_enabled"
+  | "security_audit_cadence"
+  | "test_audit_cadence"
+  | "guards_count";
+type RepoActivityDisplayMode = "activity" | "pushed_at" | "last_reviewed_at";
+
+const REPO_SORT_OPTIONS: Array<{ value: RepoSortKey; label: string }> = [
+  { value: "activity", label: "Sort: Last pushed / reviewed" },
+  { value: "pushed_at", label: "Sort: Last pushed" },
+  { value: "last_reviewed_at", label: "Sort: Last reviewed" },
+  { value: "name", label: "Sort: Repository name" },
+  { value: "reviews_enabled", label: "Sort: Reviews enabled" },
+  { value: "trigger_mode", label: "Sort: Trigger mode" },
+  { value: "review_drafts", label: "Sort: Review drafts" },
+  { value: "thinking_level", label: "Sort: Reasoning effort" },
+  { value: "auto_approve_on_5", label: "Sort: Approve 5/5" },
+  { value: "auto_merge_enabled", label: "Sort: Auto-merge 5/5" },
+  { value: "merge_method", label: "Sort: Merge method" },
+  { value: "kb_enabled", label: "Sort: Knowledge base" },
+  { value: "security_audit_cadence", label: "Sort: Security audit" },
+  { value: "test_audit_cadence", label: "Sort: CI / Test audit" },
+  { value: "guards_count", label: "Sort: Guards" },
+];
+
+const EFFORT_RANK: Record<string, number> = {
+  auto: 1,
+  low: 2,
+  medium: 3,
+  high: 4,
+  xhigh: 5,
+};
+
+const KB_TIER_RANK: Record<string, number> = {
+  micro: 1,
+  standard: 2,
+  monorepo: 3,
+  full: 3,
+};
+
+const AUDIT_CADENCE_RANK: Record<string, number> = {
+  off: 0,
+  weekly: 1,
+  daily: 2,
+};
+
+const AUTOFIX_MODE_RANK: Record<string, number> = {
+  off: 0,
+  manual: 1,
+  auto: 2,
+};
+
+function defaultRepoSortDir(key: RepoSortKey): SortDirection {
+  return key === "name" || key === "merge_method" ? "asc" : "desc";
+}
+
+function repoTimestampMs(iso: string | null | undefined): number | null {
+  const dt = parseTimestamp(iso);
+  return dt ? dt.getTime() : null;
+}
+
+function repoGuardCount(r: RepoSetting): number {
+  return (
+    (r.require_human_paths?.length || 0) +
+    (r.auto_merge_opt_in_label ? 1 : 0) +
+    (r.auto_approve_admins_only ? 1 : 0)
+  );
+}
+
+interface RepoActivityInfo {
+  activityIso: string | null;
+  activityMs: number | null;
+  kind: "Reviewed" | "Pushed" | null;
+  pushedMs: number | null;
+  reviewedMs: number | null;
+}
+
+function repoActivityInfo(r: RepoSetting): RepoActivityInfo {
+  const pushedMs = repoTimestampMs(r.pushed_at);
+  const reviewedMs = repoTimestampMs(r.last_reviewed_at);
+  const explicitActMs = repoTimestampMs(r.last_activity_at);
+  let activityMs: number | null = null;
+  let activityIso: string | null = null;
+  let kind: "Reviewed" | "Pushed" | null = null;
+  if (pushedMs !== null && reviewedMs !== null) {
+    if (reviewedMs >= pushedMs) {
+      activityMs = reviewedMs;
+      activityIso = r.last_reviewed_at ?? r.last_activity_at ?? null;
+      kind = "Reviewed";
+    } else {
+      activityMs = pushedMs;
+      activityIso = r.pushed_at ?? r.last_activity_at ?? null;
+      kind = "Pushed";
+    }
+  } else if (reviewedMs !== null) {
+    activityMs = reviewedMs;
+    activityIso = r.last_reviewed_at ?? null;
+    kind = "Reviewed";
+  } else if (pushedMs !== null) {
+    activityMs = pushedMs;
+    activityIso = r.pushed_at ?? null;
+    kind = "Pushed";
+  } else if (explicitActMs !== null) {
+    activityMs = explicitActMs;
+    activityIso = r.last_activity_at ?? null;
+  }
+  return { activityIso, activityMs, kind, pushedMs, reviewedMs };
+}
+
+function compareNullableNum(
+  a: number | null,
+  b: number | null,
+  dir: SortDirection
+): number {
+  if (a === null && b === null) return 0;
+  if (a === null) return 1;
+  if (b === null) return -1;
+  return dir === "asc" ? a - b : b - a;
+}
+
+function compareRepoRows(
+  a: RepoSetting,
+  b: RepoSetting,
+  sortKey: RepoSortKey,
+  sortDir: SortDirection,
+  activityById: ReadonlyMap<number, RepoActivityInfo>
+): number {
+  const dirMult = sortDir === "asc" ? 1 : -1;
+  const actA = activityById.get(a.id) ?? repoActivityInfo(a);
+  const actB = activityById.get(b.id) ?? repoActivityInfo(b);
+  let cmp = 0;
+
+  switch (sortKey) {
+    case "activity":
+      cmp = compareNullableNum(actA.activityMs, actB.activityMs, sortDir);
+      break;
+    case "pushed_at":
+      cmp = compareNullableNum(actA.pushedMs, actB.pushedMs, sortDir);
+      break;
+    case "last_reviewed_at":
+      cmp = compareNullableNum(actA.reviewedMs, actB.reviewedMs, sortDir);
+      break;
+    case "name":
+      cmp =
+        shortRepo(a.full_name)
+          .toLowerCase()
+          .localeCompare(shortRepo(b.full_name).toLowerCase()) * dirMult;
+      break;
+    case "reviews_enabled":
+      cmp = ((a.reviews_enabled ? 1 : 0) - (b.reviews_enabled ? 1 : 0)) * dirMult;
+      break;
+    case "trigger_mode":
+      cmp =
+        ((a.trigger_mode === "push" ? 1 : 0) - (b.trigger_mode === "push" ? 1 : 0)) * dirMult;
+      break;
+    case "review_drafts":
+      cmp = ((a.review_drafts ? 1 : 0) - (b.review_drafts ? 1 : 0)) * dirMult;
+      break;
+    case "thinking_level":
+      cmp =
+        ((EFFORT_RANK[a.thinking_level] ?? 0) - (EFFORT_RANK[b.thinking_level] ?? 0)) * dirMult;
+      break;
+    case "auto_approve_on_5":
+      cmp =
+        ((a.auto_approve_on_5 || a.auto_merge_enabled ? 1 : 0) -
+          (b.auto_approve_on_5 || b.auto_merge_enabled ? 1 : 0)) *
+        dirMult;
+      break;
+    case "auto_merge_enabled":
+      cmp = ((a.auto_merge_enabled ? 1 : 0) - (b.auto_merge_enabled ? 1 : 0)) * dirMult;
+      break;
+    case "merge_method":
+      cmp = a.merge_method.localeCompare(b.merge_method) * dirMult;
+      break;
+    case "kb_enabled": {
+      const rankA =
+        (a.kb_enabled ? 20 : 0) +
+        (a.kb_indexed ? 10 : 0) +
+        (KB_TIER_RANK[normalizeKbTier(a.kb_tier)] ?? 0);
+      const rankB =
+        (b.kb_enabled ? 20 : 0) +
+        (b.kb_indexed ? 10 : 0) +
+        (KB_TIER_RANK[normalizeKbTier(b.kb_tier)] ?? 0);
+      cmp = (rankA - rankB) * dirMult;
+      break;
+    }
+    case "security_audit_cadence": {
+      const rankA =
+        (AUDIT_CADENCE_RANK[a.security_audit_cadence || "off"] ?? 0) * 10 +
+        (AUTOFIX_MODE_RANK[a.security_autofix_mode || "manual"] ?? 0);
+      const rankB =
+        (AUDIT_CADENCE_RANK[b.security_audit_cadence || "off"] ?? 0) * 10 +
+        (AUTOFIX_MODE_RANK[b.security_autofix_mode || "manual"] ?? 0);
+      cmp = (rankA - rankB) * dirMult;
+      break;
+    }
+    case "test_audit_cadence": {
+      const rankA =
+        (AUDIT_CADENCE_RANK[a.test_audit_cadence || "off"] ?? 0) * 10 +
+        (AUTOFIX_MODE_RANK[a.test_autofix_mode || "manual"] ?? 0);
+      const rankB =
+        (AUDIT_CADENCE_RANK[b.test_audit_cadence || "off"] ?? 0) * 10 +
+        (AUTOFIX_MODE_RANK[b.test_autofix_mode || "manual"] ?? 0);
+      cmp = (rankA - rankB) * dirMult;
+      break;
+    }
+    case "guards_count":
+      cmp = (repoGuardCount(a) - repoGuardCount(b)) * dirMult;
+      break;
+  }
+
+  if (cmp !== 0) return cmp;
+  if (sortKey !== "activity") {
+    const actTie = compareNullableNum(actA.activityMs, actB.activityMs, "desc");
+    if (actTie !== 0) return actTie;
+  }
+  const shortCmp = shortRepo(a.full_name)
+    .toLowerCase()
+    .localeCompare(shortRepo(b.full_name).toLowerCase());
+  if (shortCmp !== 0) return shortCmp;
+  return a.full_name.toLowerCase().localeCompare(b.full_name.toLowerCase());
+}
 
 const VALID_SECTIONS: ReadonlySet<string> = new Set([
   "repos",
@@ -136,6 +379,8 @@ interface BulkDraft {
   trigger_mode: "" | RepoSetting["trigger_mode"];
   review_drafts: TriBool;
   thinking_level: "" | RepoSetting["thinking_level"];
+  auto_approve_on_5: TriBool;
+  auto_approve_admins_only: TriBool;
   auto_merge_enabled: TriBool;
   merge_method: "" | MergeMethodSetting;
 }
@@ -151,6 +396,8 @@ const EMPTY_BULK_DRAFT: BulkDraft = {
   trigger_mode: "",
   review_drafts: "",
   thinking_level: "",
+  auto_approve_on_5: "",
+  auto_approve_admins_only: "",
   auto_merge_enabled: "",
   merge_method: "",
 };
@@ -179,6 +426,9 @@ function buildBulkPatch(draft: BulkDraft): Partial<RepoSetting> {
   if (draft.trigger_mode !== "") patch.trigger_mode = draft.trigger_mode;
   if (draft.review_drafts !== "") patch.review_drafts = draft.review_drafts === "true";
   if (draft.thinking_level !== "") patch.thinking_level = draft.thinking_level;
+  if (draft.auto_approve_on_5 !== "") patch.auto_approve_on_5 = draft.auto_approve_on_5 === "true";
+  if (draft.auto_approve_admins_only !== "")
+    patch.auto_approve_admins_only = draft.auto_approve_admins_only === "true";
   if (draft.auto_merge_enabled !== "") patch.auto_merge_enabled = draft.auto_merge_enabled === "true";
   if (draft.merge_method !== "") patch.merge_method = draft.merge_method;
   return patch;
@@ -199,6 +449,7 @@ interface RepoSettingsRowProps {
   isSaving: boolean;
   isSelected: boolean;
   colView: RepoColumnView;
+  activityDisplayMode: RepoActivityDisplayMode;
   showReviewCols: boolean;
   showKbCols: boolean;
   kbSchedule: ScheduleDisplay;
@@ -219,6 +470,7 @@ const RepoSettingsRow = memo(function RepoSettingsRow({
   isSaving,
   isSelected,
   colView,
+  activityDisplayMode,
   showReviewCols,
   showKbCols,
   kbSchedule,
@@ -231,8 +483,33 @@ const RepoSettingsRow = memo(function RepoSettingsRow({
   onOpenGuards,
   onOpenKbRefresh,
 }: RepoSettingsRowProps) {
-  const guardCount =
-    (r.require_human_paths?.length || 0) + (r.auto_merge_opt_in_label ? 1 : 0);
+  const guardCount = repoGuardCount(r);
+  const actInfo = repoActivityInfo(r);
+  const displayIso =
+    activityDisplayMode === "pushed_at"
+      ? (r.pushed_at ?? null)
+      : activityDisplayMode === "last_reviewed_at"
+        ? (r.last_reviewed_at ?? null)
+        : actInfo.activityIso;
+  const displayKind =
+    activityDisplayMode === "pushed_at"
+      ? r.pushed_at
+        ? "Pushed"
+        : null
+      : activityDisplayMode === "last_reviewed_at"
+        ? r.last_reviewed_at
+          ? "Reviewed"
+          : null
+        : actInfo.kind;
+  const activityTooltipParts: string[] = [];
+  if (r.pushed_at) activityTooltipParts.push(`Last pushed: ${formatLocalDateTimeFull(r.pushed_at)}`);
+  if (r.last_reviewed_at) {
+    activityTooltipParts.push(`Last reviewed: ${formatLocalDateTimeFull(r.last_reviewed_at)}`);
+  }
+  const activityTooltip =
+    activityTooltipParts.length > 0
+      ? activityTooltipParts.join(" · ")
+      : "No push or review activity recorded yet";
   const tierValue = normalizeKbTier(r.kb_tier);
   const job = r.latest_kb_job;
   const jobActive = job?.status === "queued" || job?.status === "running";
@@ -282,7 +559,8 @@ const RepoSettingsRow = memo(function RepoSettingsRow({
   const hasSecAudit = (r.security_audit_cadence || "off") !== "off";
   const hasTestAudit = (r.test_audit_cadence || "off") !== "off";
   const isStrictGated =
-    r.reviews_enabled && (r.trigger_mode === "push" || r.auto_merge_enabled);
+    r.reviews_enabled &&
+    (r.trigger_mode === "push" || r.auto_merge_enabled || Boolean(r.auto_approve_on_5));
 
   return (
     <tr
@@ -401,6 +679,24 @@ const RepoSettingsRow = memo(function RepoSettingsRow({
         )}
       </td>
 
+      <td
+        className="whitespace-nowrap px-3 py-3"
+        title={activityTooltip}
+      >
+        {displayIso ? (
+          <div>
+            <div className="tabular text-[12px] font-medium text-[var(--ink-primary)]">
+              {formatRelativeTime(displayIso, "—")}
+            </div>
+            {displayKind && (
+              <div className="text-[10.5px] text-[var(--ink-muted)]">{displayKind}</div>
+            )}
+          </div>
+        ) : (
+          <span className="text-[12px] text-[var(--ink-muted)]">—</span>
+        )}
+      </td>
+
       {showReviewCols && (
         <>
           <td className="px-3 py-3 text-center">
@@ -454,6 +750,39 @@ const RepoSettingsRow = memo(function RepoSettingsRow({
             />
           </td>
           <td className="px-3 py-3 text-center">
+            <div className="inline-flex flex-col items-center">
+              <Switch
+                checked={Boolean(r.auto_approve_on_5 || r.auto_merge_enabled)}
+                disabled={controlsDisabled}
+                title={
+                  !canEditSettings
+                    ? adminOnlyTitle
+                    : r.auto_approve_admins_only
+                      ? "Strict 5/5 (Repo admins only): posts a GitHub approval on a clean 5/5 only for repository admin PR authors so they can merge manually"
+                      : "Strict 5/5: posts a GitHub approval on a clean 5/5 passing all guards so engineers can merge manually"
+                }
+                ariaLabel={`Enable 5/5 approval for ${r.full_name}`}
+                onChange={(checked) =>
+                  void onUpdateRepo(
+                    r.id,
+                    checked
+                      ? { auto_approve_on_5: true }
+                      : {
+                          auto_approve_on_5: false,
+                          ...(r.auto_merge_enabled ? { auto_merge_enabled: false } : {}),
+                        }
+                  )
+                }
+              />
+              {Boolean(r.auto_approve_on_5 || r.auto_merge_enabled) &&
+                Boolean(r.auto_approve_admins_only) && (
+                  <span className="mt-1 text-[10px] font-medium leading-none text-[var(--ink-muted)]">
+                    Admins only
+                  </span>
+                )}
+            </div>
+          </td>
+          <td className="px-3 py-3 text-center">
             <Switch
               checked={r.auto_merge_enabled}
               disabled={controlsDisabled}
@@ -463,7 +792,14 @@ const RepoSettingsRow = memo(function RepoSettingsRow({
                   : "Strict 5/5: auto-approves and enables GitHub auto-merge on a clean 5/5 passing all guards"
               }
               ariaLabel={`Enable 5/5 auto-merge for ${r.full_name}`}
-              onChange={(checked) => void onUpdateRepo(r.id, { auto_merge_enabled: checked })}
+              onChange={(checked) =>
+                void onUpdateRepo(
+                  r.id,
+                  checked
+                    ? { auto_merge_enabled: true, auto_approve_on_5: true }
+                    : { auto_merge_enabled: false }
+                )
+              }
             />
           </td>
           <td className="whitespace-nowrap px-3 py-2.5">
@@ -674,6 +1010,8 @@ export default function SettingsPage() {
   const autofixPermitted =
     !activeCapabilities?.permissions_known || Boolean(activeCapabilities.autofix_prs);
   const [section, setSection] = useState<SettingsSection>("repos");
+  const [sectionReady, setSectionReady] = useState(false);
+  const userSelectedSectionRef = useRef(false);
   const [mounted, setMounted] = useState(false);
   useEffect(() => {
     setMounted(true);
@@ -710,11 +1048,18 @@ export default function SettingsPage() {
   const deferredQuery = useDeferredValue(query);
   const [tab, setTab] = useState<RepoFilterTab>("all");
   const [colView, setColView] = useState<RepoColumnView>("reviews");
+  const [sortState, setSortState] = useState<{ key: RepoSortKey; dir: SortDirection }>({
+    key: "activity",
+    dir: "desc",
+  });
+  const sortKey = sortState.key;
+  const sortDir = sortState.dir;
   const [repoPage, setRepoPage] = useState(1);
   const [repoPageSize, setRepoPageSize] = useState(REPOS_PAGE_SIZE);
   const [savingIds, setSavingIds] = useState<Set<number>>(new Set());
   const [notice, setNotice] = useState<{ kind: "success" | "error"; text: string } | null>(null);
   const [editing, setEditing] = useState<RepoSetting | null>(null);
+  const [draftAdminsOnly, setDraftAdminsOnly] = useState(false);
   const [draftPaths, setDraftPaths] = useState("");
   const [draftOptIn, setDraftOptIn] = useState("");
   const [draftOptOut, setDraftOptOut] = useState("");
@@ -757,6 +1102,7 @@ export default function SettingsPage() {
   }, []);
 
   const selectSection = useCallback((next: SettingsSection) => {
+    userSelectedSectionRef.current = true;
     setSection(next);
     setNotice(null);
     if (typeof window !== "undefined") {
@@ -770,75 +1116,93 @@ export default function SettingsPage() {
     }
   }, []);
 
-  const loadRepos = useCallback(async (opts?: { signal?: AbortSignal; silent?: boolean }) => {
-    const startEpoch = mutationEpochRef.current;
-    let ctrl: AbortController | null = null;
-    const signal = opts?.signal;
-    if (!signal) {
-      reposCtrlRef.current?.abort();
-      ctrl = new AbortController();
-      reposCtrlRef.current = ctrl;
-    }
-    const effectiveSignal = signal ?? ctrl!.signal;
-    try {
-      const res =
-        !opts?.silent && !opts?.signal
-          ? await apiFetchCached<{ kb_spend_summary?: KbSpendSummary; items: RepoSetting[] }>(
-              "/api/settings/repos",
-              "/api/settings/repos",
-              { freshMs: 30_000 }
-            )
-          : await apiFetch<{ kb_spend_summary?: KbSpendSummary; items: RepoSetting[] }>(
-              "/api/settings/repos",
-              {
+  const loadRepos = useCallback(
+    async (opts?: { signal?: AbortSignal; silent?: boolean; includeKbCosts?: boolean }) => {
+      const includeKbCosts = opts?.includeKbCosts ?? true;
+      const endpoint = includeKbCosts
+        ? "/api/settings/repos"
+        : "/api/settings/repos?include_kb_costs=false";
+      const startEpoch = mutationEpochRef.current;
+      let ctrl: AbortController | null = null;
+      const signal = opts?.signal;
+      if (!signal) {
+        reposCtrlRef.current?.abort();
+        ctrl = new AbortController();
+        reposCtrlRef.current = ctrl;
+      }
+      const effectiveSignal = signal ?? ctrl!.signal;
+      try {
+        const res =
+          !opts?.silent && !opts?.signal
+            ? await apiFetchCached<{ kb_spend_summary?: KbSpendSummary; items: RepoSetting[] }>(
+                endpoint,
+                endpoint,
+                { freshMs: 30_000 }
+              )
+            : await apiFetch<{ kb_spend_summary?: KbSpendSummary; items: RepoSetting[] }>(endpoint, {
                 signal: effectiveSignal,
                 timeoutMs: opts?.silent ? 12_000 : 20_000,
-              }
-            );
-      if (effectiveSignal.aborted) return;
-      // Drop stale background poll responses if an admin edit occurred while the poll was in flight.
-      if (opts?.silent && startEpoch !== mutationEpochRef.current) return;
-      if (opts?.silent || opts?.signal) {
-        setCachedApiData("/api/settings/repos", res);
+              });
+        if (effectiveSignal.aborted) return;
+        // Drop stale background poll responses if an admin edit occurred while the poll was in flight.
+        if (opts?.silent && startEpoch !== mutationEpochRef.current) return;
+        if (opts?.silent || opts?.signal) {
+          setCachedApiData(endpoint, res);
+        }
+        setRepos(res.items);
+        setReposError(null);
+        if (res.kb_spend_summary) {
+          setKbSpend(res.kb_spend_summary);
+        }
+      } catch (err) {
+        if (isAbortError(err) || effectiveSignal.aborted) return;
+        if (!opts?.silent && reposRef.current.length === 0) {
+          setReposError(
+            err instanceof ApiError ? err.detail : "Could not load repositories from the server."
+          );
+        }
+      } finally {
+        if (ctrl && reposCtrlRef.current === ctrl) {
+          reposCtrlRef.current = null;
+        }
+        if (!effectiveSignal.aborted) {
+          setLoadingRepos(false);
+        }
       }
-      setRepos(res.items);
-      setReposError(null);
-      if (res.kb_spend_summary) {
-        setKbSpend(res.kb_spend_summary);
-      }
-    } catch (err) {
-      if (isAbortError(err) || effectiveSignal.aborted) return;
-      if (!opts?.silent && reposRef.current.length === 0) {
-        setReposError(
-          err instanceof ApiError ? err.detail : "Could not load repositories from the server."
-        );
-      }
-    } finally {
-      if (ctrl && reposCtrlRef.current === ctrl) {
-        reposCtrlRef.current = null;
-      }
-      if (!effectiveSignal.aborted) {
-        setLoadingRepos(false);
-      }
-    }
-  }, []);
+    },
+    []
+  );
 
   useEffect(() => {
-    const param = new URLSearchParams(window.location.search).get("tab");
-    if (
-      param &&
-      VALID_SECTIONS.has(param) &&
-      (param !== "billing" || showUsageTab) &&
-      (param !== "domain" || isSaas)
-    ) {
-      setSection(param as SettingsSection);
-    }
     void refreshAuth();
-    void loadRepos();
+  }, [refreshAuth]);
+
+  useEffect(() => {
+    if (!userSelectedSectionRef.current) {
+      const param = new URLSearchParams(window.location.search).get("tab");
+      if (
+        param &&
+        VALID_SECTIONS.has(param) &&
+        (param !== "billing" || showUsageTab) &&
+        (param !== "domain" || isSaas)
+      ) {
+        setSection(param as SettingsSection);
+      }
+    }
+    setSectionReady(true);
+  }, [isSaas, showUsageTab]);
+
+  useEffect(() => {
+    if (!sectionReady) return;
+    if (section === "repos") {
+      void loadRepos({ includeKbCosts: true });
+    } else if (section === "automerge" && reposRef.current.length === 0) {
+      void loadRepos({ includeKbCosts: false });
+    }
     return () => {
       reposCtrlRef.current?.abort();
     };
-  }, [refreshAuth, loadRepos, isSaas, showUsageTab]);
+  }, [sectionReady, section, loadRepos]);
 
   useEffect(() => {
     if ((section === "billing" && !showUsageTab) || (section === "domain" && !isSaas)) {
@@ -848,7 +1212,7 @@ export default function SettingsPage() {
 
   useEffect(() => {
     setRepoPage(1);
-  }, [deferredQuery, tab, repoPageSize]);
+  }, [deferredQuery, tab, repoPageSize, sortKey, sortDir]);
 
   useEffect(() => {
     if (!canEditSettings) {
@@ -917,6 +1281,8 @@ export default function SettingsPage() {
           reviews_enabled?: boolean;
           trigger_mode?: RepoSetting["trigger_mode"];
           auto_merge_enabled?: boolean;
+          auto_approve_on_5?: boolean;
+          auto_approve_admins_only?: boolean;
           strict_5_gated?: boolean;
           github_ruleset_id?: number | null;
           github_gate_sync_error?: string | null;
@@ -950,6 +1316,12 @@ export default function SettingsPage() {
                   ...(res.trigger_mode ? { trigger_mode: res.trigger_mode } : {}),
                   ...(typeof res.auto_merge_enabled === "boolean"
                     ? { auto_merge_enabled: res.auto_merge_enabled }
+                    : {}),
+                  ...(typeof res.auto_approve_on_5 === "boolean"
+                    ? { auto_approve_on_5: res.auto_approve_on_5 }
+                    : {}),
+                  ...(typeof res.auto_approve_admins_only === "boolean"
+                    ? { auto_approve_admins_only: res.auto_approve_admins_only }
                     : {}),
                   ...(typeof res.strict_5_gated === "boolean"
                     ? { strict_5_gated: res.strict_5_gated }
@@ -1205,6 +1577,7 @@ export default function SettingsPage() {
 
   const openGuards = useCallback((r: RepoSetting) => {
     setEditing(r);
+    setDraftAdminsOnly(Boolean(r.auto_approve_admins_only));
     setDraftPaths((r.require_human_paths || []).join("\n"));
     setDraftOptIn(r.auto_merge_opt_in_label || "");
     setDraftOptOut((r.opt_out_labels || []).join(", "));
@@ -1230,6 +1603,7 @@ export default function SettingsPage() {
   const saveGuards = async () => {
     if (!editing || !canEditSettings) return;
     const patch: Partial<RepoSetting> = {
+      auto_approve_admins_only: draftAdminsOnly,
       require_human_paths: splitList(draftPaths),
       auto_merge_opt_in_label: draftOptIn.trim() || null,
       opt_out_labels: splitList(draftOptOut),
@@ -1253,17 +1627,54 @@ export default function SettingsPage() {
 
   const reviewCount = useMemo(() => repos.filter((r) => r.reviews_enabled).length, [repos]);
   const kbCount = useMemo(() => repos.filter((r) => r.kb_enabled).length, [repos]);
+  const autoApproveCount = useMemo(
+    () => repos.filter((r) => Boolean(r.auto_approve_on_5 || r.auto_merge_enabled)).length,
+    [repos]
+  );
   const autoMergeCount = useMemo(() => repos.filter((r) => r.auto_merge_enabled).length, [repos]);
+
+  const activityByRepoId = useMemo(() => {
+    const map = new Map<number, RepoActivityInfo>();
+    for (const r of repos) {
+      map.set(r.id, repoActivityInfo(r));
+    }
+    return map;
+  }, [repos]);
 
   const filtered = useMemo(() => {
     const q = deferredQuery.trim().toLowerCase();
-    return repos.filter((r) => {
+    const list = repos.filter((r) => {
       if (tab === "reviews" && !r.reviews_enabled) return false;
       if (tab === "kb" && !r.kb_enabled) return false;
       if (q && !r.full_name.toLowerCase().includes(q)) return false;
       return true;
     });
-  }, [repos, deferredQuery, tab]);
+    list.sort((a, b) => compareRepoRows(a, b, sortKey, sortDir, activityByRepoId));
+    return list;
+  }, [repos, deferredQuery, tab, sortKey, sortDir, activityByRepoId]);
+
+  const toggleSort = useCallback((key: RepoSortKey) => {
+    setSortState((prev) =>
+      prev.key === key
+        ? { key, dir: prev.dir === "desc" ? "asc" : "desc" }
+        : { key, dir: defaultRepoSortDir(key) }
+    );
+  }, []);
+
+  const activitySortKey: RepoActivityDisplayMode =
+    sortKey === "pushed_at"
+      ? "pushed_at"
+      : sortKey === "last_reviewed_at"
+        ? "last_reviewed_at"
+        : "activity";
+  const isActivityColSorted =
+    sortKey === "activity" || sortKey === "pushed_at" || sortKey === "last_reviewed_at";
+  const activityColLabel =
+    sortKey === "pushed_at"
+      ? "Last pushed"
+      : sortKey === "last_reviewed_at"
+        ? "Last reviewed"
+        : "Last active";
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / repoPageSize));
   const clampedPage = Math.min(Math.max(1, repoPage), totalPages);
@@ -1314,8 +1725,8 @@ export default function SettingsPage() {
   const showKbCols = colView === "kb" || colView === "all";
   const visibleColCount =
     (canEditSettings ? 1 : 0) +
-    1 + // Repository
-    (showReviewCols ? 7 : 0) +
+    2 + // Repository + Last active
+    (showReviewCols ? 8 : 0) +
     (showKbCols ? 3 : 0);
 
   const adminTeams = auth?.admin_teams || [];
@@ -1399,7 +1810,6 @@ export default function SettingsPage() {
             onNotice={setNotice}
             onMutated={() => {
               setAuditRefreshKey((k) => k + 1);
-              void loadRepos({ silent: true });
             }}
             onForbidden={handleForbidden}
           />
@@ -1409,7 +1819,6 @@ export default function SettingsPage() {
             onNotice={setNotice}
             onMutated={() => {
               setAuditRefreshKey((k) => k + 1);
-              void loadRepos({ silent: true });
             }}
             onForbidden={handleForbidden}
           />
@@ -1460,7 +1869,7 @@ export default function SettingsPage() {
           <TableSectionHeader
             title="Repositories"
             count={repos.length > 0 ? repos.length : undefined}
-            description="Configure per-repository PR review triggers, reasoning effort, strict 5/5 auto-merge, knowledge base, and scheduled audits."
+            description="Configure per-repository PR review triggers, reasoning effort, strict 5/5 approval & auto-merge, knowledge base, and scheduled audits."
             actions={
               <button type="button" onClick={() => void openDefaults()} className={buttonSecondaryCls}>
                 <SlidersHorizontal className="h-3.5 w-3.5" />
@@ -1493,11 +1902,50 @@ export default function SettingsPage() {
                 options={filterTabs}
                 onChange={setTab}
               />
+
+              <div className="flex items-center gap-1.5">
+                <Select
+                  aria-label="Sort repositories"
+                  value={sortKey}
+                  options={REPO_SORT_OPTIONS}
+                  wrapperClassName="w-[210px]"
+                  onChange={(e) => {
+                    const nextKey = e.target.value as RepoSortKey;
+                    setSortState({ key: nextKey, dir: defaultRepoSortDir(nextKey) });
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={() =>
+                    setSortState((prev) => ({
+                      ...prev,
+                      dir: prev.dir === "desc" ? "asc" : "desc",
+                    }))
+                  }
+                  aria-label={
+                    sortDir === "desc"
+                      ? "Sort descending — click to switch to ascending"
+                      : "Sort ascending — click to switch to descending"
+                  }
+                  title={
+                    sortDir === "desc"
+                      ? "Sorted descending — click for ascending"
+                      : "Sorted ascending — click for descending"
+                  }
+                  className={buttonIconCls}
+                >
+                  {sortDir === "desc" ? (
+                    <ArrowDown className="h-3.5 w-3.5" />
+                  ) : (
+                    <ArrowUp className="h-3.5 w-3.5" />
+                  )}
+                </button>
+              </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-3">
               <span className="tabular hidden text-[12px] text-[var(--ink-muted)] xl:inline">
-                {reviewCount} reviews · {kbCount} KB · {autoMergeCount} auto-merge
+                {reviewCount} reviews · {kbCount} KB · {autoApproveCount} approve · {autoMergeCount} auto-merge
               </span>
               <SegmentedControl
                 ariaLabel="Repository table columns"
@@ -1618,6 +2066,35 @@ export default function SettingsPage() {
                           </option>
                         ))}
                       </Select>
+                    </label>
+                    <label className="text-[11px] text-[var(--ink-secondary)]">
+                      <span className="mb-1 block font-medium">Approve 5/5</span>
+                      <Select
+                        size="sm"
+                        aria-label="Bulk set approve on 5/5"
+                        value={bulkDraft.auto_approve_on_5}
+                        options={TRI_BOOL_OPTIONS}
+                        wrapperClassName="w-[96px]"
+                        onChange={(e) =>
+                          setBulkDraft((d) => ({ ...d, auto_approve_on_5: e.target.value as TriBool }))
+                        }
+                      />
+                    </label>
+                    <label className="text-[11px] text-[var(--ink-secondary)]">
+                      <span className="mb-1 block font-medium">Admins only</span>
+                      <Select
+                        size="sm"
+                        aria-label="Bulk set repo admins only for 5/5 approval"
+                        value={bulkDraft.auto_approve_admins_only}
+                        options={TRI_BOOL_OPTIONS}
+                        wrapperClassName="w-[96px]"
+                        onChange={(e) =>
+                          setBulkDraft((d) => ({
+                            ...d,
+                            auto_approve_admins_only: e.target.value as TriBool,
+                          }))
+                        }
+                      />
                     </label>
                     <label className="text-[11px] text-[var(--ink-secondary)]">
                       <span className="mb-1 block font-medium">Auto-merge 5/5</span>
@@ -1801,30 +2278,162 @@ export default function SettingsPage() {
                         />
                       </th>
                     )}
-                    <th className={canEditSettings ? "px-3 py-2.5" : "py-2.5 pl-6 pr-3"}>Repository</th>
+                    <th
+                      aria-sort={ariaSortValue(sortKey === "name", sortDir)}
+                      className={canEditSettings ? "px-3 py-2.5" : "py-2.5 pl-6 pr-3"}
+                    >
+                      <SortHeaderButton
+                        label="Repository"
+                        active={sortKey === "name"}
+                        direction={sortDir}
+                        onClick={() => toggleSort("name")}
+                      />
+                    </th>
+                    <th
+                      aria-sort={ariaSortValue(isActivityColSorted, sortDir)}
+                      className="whitespace-nowrap px-3 py-2.5"
+                      title="Most recent git push or Bisect review activity"
+                    >
+                      <SortHeaderButton
+                        label={activityColLabel}
+                        active={isActivityColSorted}
+                        direction={sortDir}
+                        onClick={() => toggleSort(activitySortKey)}
+                      />
+                    </th>
                     {showReviewCols && (
                       <>
-                        <th className="px-3 py-2.5 text-center">Reviews</th>
-                        <th className="px-3 py-2.5">Trigger</th>
-                        <th className="px-3 py-2.5 text-center">Drafts</th>
-                        <th className="px-3 py-2.5">Effort</th>
                         <th
+                          aria-sort={ariaSortValue(sortKey === "reviews_enabled", sortDir)}
+                          className="px-3 py-2.5 text-center"
+                        >
+                          <SortHeaderButton
+                            label="Reviews"
+                            active={sortKey === "reviews_enabled"}
+                            direction={sortDir}
+                            onClick={() => toggleSort("reviews_enabled")}
+                          />
+                        </th>
+                        <th
+                          aria-sort={ariaSortValue(sortKey === "trigger_mode", sortDir)}
+                          className="px-3 py-2.5"
+                        >
+                          <SortHeaderButton
+                            label="Trigger"
+                            active={sortKey === "trigger_mode"}
+                            direction={sortDir}
+                            onClick={() => toggleSort("trigger_mode")}
+                          />
+                        </th>
+                        <th
+                          aria-sort={ariaSortValue(sortKey === "review_drafts", sortDir)}
+                          className="px-3 py-2.5 text-center"
+                        >
+                          <SortHeaderButton
+                            label="Drafts"
+                            active={sortKey === "review_drafts"}
+                            direction={sortDir}
+                            onClick={() => toggleSort("review_drafts")}
+                          />
+                        </th>
+                        <th
+                          aria-sort={ariaSortValue(sortKey === "thinking_level", sortDir)}
+                          className="px-3 py-2.5"
+                        >
+                          <SortHeaderButton
+                            label="Effort"
+                            active={sortKey === "thinking_level"}
+                            direction={sortDir}
+                            onClick={() => toggleSort("thinking_level")}
+                          />
+                        </th>
+                        <th
+                          aria-sort={ariaSortValue(sortKey === "auto_approve_on_5", sortDir)}
+                          className="px-3 py-2.5 text-center"
+                          title="Strict 5/5 required: posts a GitHub approval on a clean 5/5 passing all guards so engineers can merge manually (syncs the Bisect 5/5 Gate ruleset)"
+                        >
+                          <SortHeaderButton
+                            label="Approve 5/5"
+                            active={sortKey === "auto_approve_on_5"}
+                            direction={sortDir}
+                            onClick={() => toggleSort("auto_approve_on_5")}
+                          />
+                        </th>
+                        <th
+                          aria-sort={ariaSortValue(sortKey === "auto_merge_enabled", sortDir)}
                           className="px-3 py-2.5 text-center"
                           title="Strict 5/5 required: auto-approves, enables GitHub auto-merge, and syncs the Bisect 5/5 Gate ruleset"
                         >
-                          Auto-merge 5/5
+                          <SortHeaderButton
+                            label="Auto-merge 5/5"
+                            active={sortKey === "auto_merge_enabled"}
+                            direction={sortDir}
+                            onClick={() => toggleSort("auto_merge_enabled")}
+                          />
                         </th>
-                        <th className="px-3 py-2.5">Merge method</th>
+                        <th
+                          aria-sort={ariaSortValue(sortKey === "merge_method", sortDir)}
+                          className="px-3 py-2.5"
+                        >
+                          <SortHeaderButton
+                            label="Merge method"
+                            active={sortKey === "merge_method"}
+                            direction={sortDir}
+                            onClick={() => toggleSort("merge_method")}
+                          />
+                        </th>
                       </>
                     )}
                     {showKbCols && (
                       <>
-                        <th className="px-3 py-2.5">Knowledge base</th>
-                        <th className="px-3 py-2.5">Security audit</th>
-                        <th className={showReviewCols ? "px-3 py-2.5" : "py-2.5 pl-3 pr-6"}>CI / Test audit</th>
+                        <th
+                          aria-sort={ariaSortValue(sortKey === "kb_enabled", sortDir)}
+                          className="px-3 py-2.5"
+                        >
+                          <SortHeaderButton
+                            label="Knowledge base"
+                            active={sortKey === "kb_enabled"}
+                            direction={sortDir}
+                            onClick={() => toggleSort("kb_enabled")}
+                          />
+                        </th>
+                        <th
+                          aria-sort={ariaSortValue(sortKey === "security_audit_cadence", sortDir)}
+                          className="px-3 py-2.5"
+                        >
+                          <SortHeaderButton
+                            label="Security audit"
+                            active={sortKey === "security_audit_cadence"}
+                            direction={sortDir}
+                            onClick={() => toggleSort("security_audit_cadence")}
+                          />
+                        </th>
+                        <th
+                          aria-sort={ariaSortValue(sortKey === "test_audit_cadence", sortDir)}
+                          className={showReviewCols ? "px-3 py-2.5" : "py-2.5 pl-3 pr-6"}
+                        >
+                          <SortHeaderButton
+                            label="CI / Test audit"
+                            active={sortKey === "test_audit_cadence"}
+                            direction={sortDir}
+                            onClick={() => toggleSort("test_audit_cadence")}
+                          />
+                        </th>
                       </>
                     )}
-                    {showReviewCols && <th className="py-2.5 pl-3 pr-6 text-right">Guards</th>}
+                    {showReviewCols && (
+                      <th
+                        aria-sort={ariaSortValue(sortKey === "guards_count", sortDir)}
+                        className="py-2.5 pl-3 pr-6 text-right"
+                      >
+                        <SortHeaderButton
+                          label="Guards"
+                          active={sortKey === "guards_count"}
+                          direction={sortDir}
+                          onClick={() => toggleSort("guards_count")}
+                        />
+                      </th>
+                    )}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border-hairline)]">
@@ -1837,6 +2446,7 @@ export default function SettingsPage() {
                       isSaving={savingIds.has(r.id)}
                       isSelected={selectedIds.has(r.id)}
                       colView={colView}
+                      activityDisplayMode={activitySortKey}
                       showReviewCols={showReviewCols}
                       showKbCols={showKbCols}
                       kbSchedule={kbSchedule}
@@ -1895,12 +2505,15 @@ export default function SettingsPage() {
             )}
             {showReviewCols && (
               <span>
-                <strong className="font-medium text-[var(--ink-secondary)]">Strict 5/5 &amp; Auto-merge:</strong>{" "}
-                Enabling <span className="font-mono text-[11.5px]">Every push</span> or{" "}
+                <strong className="font-medium text-[var(--ink-secondary)]">Strict 5/5, Approve &amp; Auto-merge:</strong>{" "}
+                Enabling <span className="font-mono text-[11.5px]">Every push</span>,{" "}
+                <span className="font-mono text-[11.5px]">Approve 5/5</span>, or{" "}
                 <span className="font-mono text-[11.5px]">Auto-merge 5/5</span> syncs the{" "}
                 <span className="font-mono text-[11.5px]">Bisect 5/5 Gate</span> ruleset (requiring a clean 5/5{" "}
                 <span className="font-mono text-[11.5px]">Bisect Review</span> check).{" "}
-                <span className="font-mono text-[11.5px]">Auto-merge 5/5</span> auto-approves and enables GitHub
+                <span className="font-mono text-[11.5px]">Approve 5/5</span> posts a GitHub approval on a clean 5/5
+                passing all guards so engineers can merge manually;{" "}
+                <span className="font-mono text-[11.5px]">Auto-merge 5/5</span> also enables GitHub
                 auto-merge (choosing <span className="font-mono text-[11.5px]">SQUASH</span>,{" "}
                 <span className="font-mono text-[11.5px]">MERGE</span>, or{" "}
                 <span className="font-mono text-[11.5px]">REBASE</span> from the PR&apos;s commits within GitHub-enabled
@@ -1955,16 +2568,36 @@ export default function SettingsPage() {
               <section className="space-y-4">
                 <div>
                   <h3 className="text-[13px] font-semibold text-[var(--ink-primary)]">
-                    Auto-merge safety gates
+                    5/5 approval &amp; auto-merge safety gates
                   </h3>
                   <p className="mt-0.5 text-[12px] text-[var(--ink-muted)]">
-                    <span className="font-medium text-[var(--ink-secondary)]">Auto-merge 5/5</span> auto-approves and
-                    enables GitHub auto-merge on a clean 5/5, and dismisses prior{" "}
+                    <span className="font-medium text-[var(--ink-secondary)]">Approve 5/5</span> posts a GitHub approval
+                    on a clean 5/5 passing these gates so engineers can merge manually;{" "}
+                    <span className="font-medium text-[var(--ink-secondary)]">Auto-merge 5/5</span> also enables GitHub
+                    auto-merge. Bisect dismisses its own prior{" "}
                     <code className="font-mono text-[11px]">bisect</code> approvals on new commits while keeping human
-                    approvals intact. Requires <code className="font-mono text-[11px]">Contents: Read and write</code>{" "}
+                    approvals intact. <span className="font-medium text-[var(--ink-secondary)]">Auto-merge 5/5</span>{" "}
+                    requires <code className="font-mono text-[11px]">Contents: Read and write</code>{" "}
                     (plus <code className="font-mono text-[11px]">Administration: Read and write</code> to auto-sync the{" "}
                     <code className="font-mono text-[11px]">Bisect 5/5 Gate</code> ruleset).
                   </p>
+                </div>
+
+                <div className="flex items-center justify-between gap-3 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3.5 py-2.5">
+                  <div>
+                    <div className="text-[12.5px] font-medium text-[var(--ink-primary)]">
+                      Repo admins only
+                    </div>
+                    <p className="text-[11.5px] text-[var(--ink-muted)]">
+                      Only post a 5/5 GitHub approval (or auto-merge) when the PR author is a verified GitHub repository admin. Non-admin PRs always require human review.
+                    </p>
+                  </div>
+                  <Switch
+                    ariaLabel="Restrict 5/5 approval to repository admins only"
+                    checked={draftAdminsOnly}
+                    disabled={!canEditSettings}
+                    onChange={setDraftAdminsOnly}
+                  />
                 </div>
 
                 <div>
@@ -2012,7 +2645,7 @@ export default function SettingsPage() {
                       className={`w-full font-mono ${inputCls} ${!canEditSettings ? "bg-[var(--bg-canvas)] text-[var(--ink-secondary)]" : ""}`}
                     />
                     <p className="mt-1 text-[11.5px] text-[var(--ink-muted)]">
-                      If set, only PRs with this label can auto-merge on 5/5.
+                      If set, only PRs with this label can be auto-approved or auto-merged on 5/5.
                     </p>
                   </div>
 
@@ -2030,7 +2663,7 @@ export default function SettingsPage() {
                       className={`w-full font-mono ${inputCls} ${!canEditSettings ? "bg-[var(--bg-canvas)] text-[var(--ink-secondary)]" : ""}`}
                     />
                     <p className="mt-1 text-[11.5px] text-[var(--ink-muted)]">
-                      Comma-separated labels that always block auto-merge.
+                      Comma-separated labels that always block auto-approval and auto-merge.
                     </p>
                   </div>
                 </div>

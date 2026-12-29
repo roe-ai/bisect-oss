@@ -87,10 +87,30 @@ def is_cf_saas_configured(settings: Settings) -> bool:
     )
 
 
-def normalize_host_header(raw: str | None) -> str:
-    """Extract a bare lowercase hostname (no port, no trailing dot) from a Host header."""
-    text = (raw or "").split(",")[0].strip().lower()
+def normalize_host_header(raw: str | None, *, trusted_hops: int | None = None) -> str:
+    """Extract a bare lowercase hostname (no port, no trailing dot) from a Host header.
+
+    When `raw` contains comma-separated values (e.g. from an appending reverse proxy's
+    `X-Forwarded-Host`), NEVER trust the client-controlled leftmost entry (`[0]`).
+    - By default (`trusted_hops is None`), multi-value comma headers are rejected (`""`).
+    - When `trusted_hops` is given (>= 1), selects the rightmost trusted hop (`entries[-hops]`).
+    """
+    raw_text = (raw or "").strip()
+    if not raw_text:
+        return ""
+    if "," in raw_text:
+        if trusted_hops is None:
+            return ""
+        parts = [p.strip() for p in raw_text.split(",") if p.strip()]
+        if not parts:
+            return ""
+        idx = max(0, len(parts) - max(1, int(trusted_hops)))
+        text = parts[idx].lower()
+    else:
+        text = raw_text.lower()
     if not text:
+        return ""
+    if "@" in text or "/" in text or "\\" in text or any(ch.isspace() for ch in text):
         return ""
     if text.startswith("["):
         # IPv6 bracketed literal — never a valid custom domain

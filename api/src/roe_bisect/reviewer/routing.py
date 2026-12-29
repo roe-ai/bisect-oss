@@ -13,7 +13,11 @@ from roe_bisect.rules_service import _path_matches_rule_glob
 REQUIRED_REVIEW_LENSES: frozenset[str] = frozenset({"A", "B", "C", "D"})
 
 TEST_OR_DOC_PATH_RE = re.compile(
-    r"(?:^|/)(?:tests?|__tests__|docs?)/|(?:^|/)test_[^/]+\.py$|\.(?:test|spec)\.[jt]sx?$|\.(?:md|mdx|txt|rst|lock)$",
+    r"(?:^|/)(?:tests?|__tests__|docs?)/"
+    r"|(?:^|/)test_[^/]+\.py$"
+    r"|_test\.(?:py|go)$"
+    r"|\.(?:test|spec)\.(?:[jt]sx?|[cm][jt]s)$"
+    r"|\.(?:md|mdx|txt|rst|lock)$",
     re.IGNORECASE,
 )
 

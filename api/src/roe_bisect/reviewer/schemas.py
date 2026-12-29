@@ -177,6 +177,8 @@ class ReviewResult(BaseModel):
     injection_evidence: str | None = None
     recommended_merge_method: MergeMethod | None = None
     merge_method_reason: str | None = None
+    specialist_status: str | None = None
+    specialist_error: str | None = None
     kb_docs_loaded: list[str] = Field(default_factory=list)
     rule_files_loaded: list[str] = Field(default_factory=list)
     traces: list[TurnTrace] = Field(default_factory=list)

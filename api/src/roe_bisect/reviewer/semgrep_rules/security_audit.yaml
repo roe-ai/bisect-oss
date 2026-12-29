@@ -2,9 +2,10 @@ rules:
   - id: bisect.audit.python.weak-hash-for-security
     languages: [python]
     severity: WARNING
-    message: "Weak cryptographic hash (`md5` or `sha1`) called without `usedforsecurity=False`; confirm it is not used for auth, tokens, or signatures (CWE-328)."
+    message: "Weak cryptographic hash (`md5` or `sha1`) called without `usedforsecurity=False`; confirm it is not used for auth, tokens, or signatures (CWE-328, ASVS-V11.4.1)."
     metadata:
       cwe: "CWE-328"
+      asvs: "V11.4.1"
       category: security
     pattern-either:
       - patterns:
@@ -17,9 +18,10 @@ rules:
   - id: bisect.audit.python.flask-or-uvicorn-debug-all-interfaces
     languages: [python]
     severity: ERROR
-    message: "Web server started with `debug=True`; ensure debug mode is never enabled in production (CWE-489)."
+    message: "Web server started with `debug=True`; ensure debug mode is never enabled in production (CWE-489, ASVS-V13.4.1)."
     metadata:
       cwe: "CWE-489"
+      asvs: "V13.4.1"
       category: security
     pattern-either:
       - pattern: $APP.run(..., debug=True, ...)
@@ -28,9 +30,10 @@ rules:
   - id: bisect.audit.python.cors-wildcard-with-credentials
     languages: [python]
     severity: ERROR
-    message: "CORS configured with wildcard origin alongside `allow_credentials=True`, allowing arbitrary origins to make credentialed requests (CWE-942)."
+    message: "CORS configured with wildcard origin alongside `allow_credentials=True`, allowing arbitrary origins to make credentialed requests (CWE-942, ASVS-V3.4.2)."
     metadata:
       cwe: "CWE-942"
+      asvs: "V3.4.2"
       category: security
     patterns:
       - pattern: $APP.add_middleware(CORSMiddleware, ..., allow_origins=["*"], ..., allow_credentials=True, ...)
@@ -47,29 +50,99 @@ rules:
   - id: bisect.audit.python.tarfile-extractall-unsafe
     languages: [python]
     severity: ERROR
-    message: "`tarfile.extractall()` without `filter=` risks path traversal (TarSlip) on untrusted archives (CWE-22)."
+    message: "`tarfile.extractall()` without `filter=` risks path traversal (TarSlip) on untrusted archives (CWE-22, ASVS-V5.2.3)."
     metadata:
       cwe: "CWE-22"
+      asvs: "V5.2.3"
       category: security
     patterns:
       - pattern: $TAR.extractall(...)
       - pattern-not: $TAR.extractall(..., filter=$F, ...)
 
+  - id: bisect.audit.python.drf-allow-any-permission
+    languages: [python]
+    severity: WARNING
+    message: "DRF view explicitly grants `AllowAny`; confirm this endpoint is intentionally public and cannot access private tenant data or internal services (CWE-306, ASVS-V8.1.1)."
+    metadata:
+      cwe: "CWE-306"
+      asvs: "V8.1.1"
+      category: security
+      appsec_category: auth_sso
+    pattern-either:
+      - pattern: permission_classes = [AllowAny]
+      - pattern: permission_classes = (AllowAny,)
+      - pattern: "@permission_classes([AllowAny])"
+
+  - id: bisect.audit.python.jwt-verify-aud-disabled
+    languages: [python]
+    severity: ERROR
+    message: "JWT audience (`verify_aud`) validation disabled; tokens issued for another application or tenant could be replayed (CWE-287, ASVS-V10.1.1)."
+    metadata:
+      cwe: "CWE-287"
+      asvs: "V10.1.1"
+      category: security
+      appsec_category: auth_sso
+    pattern: 'jwt.decode(..., options={..., "verify_aud": False, ...}, ...)'
+
+  - id: bisect.audit.python.clickhouse-default-user
+    languages: [python]
+    severity: ERROR
+    message: "ClickHouse client connects using privileged `default` user; use a tenant-scoped least-privilege database role for user or agent SQL (CWE-250, ASVS-V8.4.1)."
+    metadata:
+      cwe: "CWE-250"
+      asvs: "V8.4.1"
+      category: security
+      appsec_category: query_sandbox
+    pattern-either:
+      - pattern: clickhouse_connect.get_client(..., username="default", ...)
+      - pattern: clickhouse_connect.get_client(..., user="default", ...)
+      - pattern: Client(..., user="default", ...)
+
+  - id: bisect.audit.python.qdrant-delete-collection
+    languages: [python]
+    severity: ERROR
+    message: "Vector store `delete_collection()` deletes the entire collection across all tenants; use org-scoped point deletion instead (CWE-639, ASVS-V8.4.1)."
+    metadata:
+      cwe: "CWE-639"
+      asvs: "V8.4.1"
+      category: security
+      appsec_category: authz_idor
+    pattern: $CLIENT.delete_collection(...)
+
+  - id: bisect.audit.python.ssrf-redirect-follow-dynamic-url
+    languages: [python]
+    severity: WARNING
+    message: "Outbound HTTP request with dynamic URL follows redirects (`follow_redirects=True` or `allow_redirects=True`); validate every redirect hop against private/link-local IPs to prevent SSRF bypasses (CWE-918, ASVS-V1.3.1)."
+    metadata:
+      cwe: "CWE-918"
+      asvs: "V1.3.1"
+      category: security
+      appsec_category: ssrf_proxy
+    pattern-either:
+      - patterns:
+          - pattern: httpx.$METHOD($URL, ..., follow_redirects=True, ...)
+          - pattern-not: httpx.$METHOD("...", ...)
+      - patterns:
+          - pattern: requests.$METHOD($URL, ..., allow_redirects=True, ...)
+          - pattern-not: requests.$METHOD("...", ...)
+
   - id: bisect.audit.ts.reject-unauthorized-false
     languages: [typescript, javascript]
     severity: ERROR
-    message: "TLS certificate verification disabled via `rejectUnauthorized: false` (CWE-295)."
+    message: "TLS certificate verification disabled via `rejectUnauthorized: false` (CWE-295, ASVS-V12.2.1)."
     metadata:
       cwe: "CWE-295"
+      asvs: "V12.2.1"
       category: security
     pattern: "{..., rejectUnauthorized: false, ...}"
 
   - id: bisect.audit.ts.innerhtml-assignment
     languages: [typescript, javascript]
     severity: ERROR
-    message: "Direct `.innerHTML` assignment risks DOM XSS if value is not strictly sanitized (CWE-79)."
+    message: "Direct `.innerHTML` assignment risks DOM XSS if value is not strictly sanitized (CWE-79, ASVS-V1.2.4)."
     metadata:
       cwe: "CWE-79"
+      asvs: "V1.2.4"
       category: security
     patterns:
       - pattern: $EL.innerHTML = $VAL
@@ -78,8 +151,9 @@ rules:
   - id: bisect.audit.go.tls-insecure-skip-verify
     languages: [go]
     severity: ERROR
-    message: "`InsecureSkipVerify: true` disables TLS certificate validation (CWE-295)."
+    message: "`InsecureSkipVerify: true` disables TLS certificate validation (CWE-295, ASVS-V12.2.1)."
     metadata:
       cwe: "CWE-295"
+      asvs: "V12.2.1"
       category: security
     pattern: "tls.Config{..., InsecureSkipVerify: true, ...}"

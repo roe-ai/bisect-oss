@@ -32,6 +32,7 @@ const textEncoder = new TextEncoder();
 
 interface SseClient {
   controller: ReadableStreamDefaultController<Uint8Array>;
+  connectedAtMs: number;
 }
 
 interface QuotaRow extends Record<string, SqlStorageValue> {
@@ -121,8 +122,15 @@ function sanitizeKinds(raw: unknown): ScheduledMaintenanceKind[] {
  * 3. In-flight org concurrency guard with stale-entry reaping (default 25m TTL).
  * 4. Staggered per-org Alarms (`orgId % 45` minute jitter) replacing `scheduler.py`.
  */
+const SSE_KEEPALIVE_INTERVAL_MS = 25_000;
+const MAX_SSE_CLIENTS = 200;
+const MAX_SSE_BACKLOG_CHUNKS = 4;
+const MAX_SSE_CLIENT_AGE_MS = 4 * 60 * 60 * 1000;
+const SSE_KEEPALIVE_CHUNK = textEncoder.encode(": keepalive\n\n");
+
 export class OrgCoordinator extends DurableObject<BisectCloudEnv> {
   private readonly sseClients = new Set<SseClient>();
+  private sseKeepaliveTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(ctx: DurableObjectState, env: BisectCloudEnv) {
     super(ctx, env);
@@ -446,6 +454,7 @@ export class OrgCoordinator extends DurableObject<BisectCloudEnv> {
             // Stream already closed.
           }
         }
+        this.maybeStopSseKeepalive();
       }
 
       return { deliveredWebSockets, deliveredSse };
@@ -475,6 +484,7 @@ export class OrgCoordinator extends DurableObject<BisectCloudEnv> {
 
     let deliveredSse = 0;
     if (this.sseClients.size > 0) {
+      this.pruneStaleSseClients();
       const safeEventName = event.eventType.replace(/[\r\n]/g, "_");
       const chunk = textEncoder.encode(`event: ${safeEventName}\ndata: ${frame}\n\n`);
       for (const client of Array.from(this.sseClients)) {
@@ -485,6 +495,7 @@ export class OrgCoordinator extends DurableObject<BisectCloudEnv> {
           this.sseClients.delete(client);
         }
       }
+      this.maybeStopSseKeepalive();
     }
 
     return { deliveredWebSockets, deliveredSse };
@@ -636,32 +647,121 @@ export class OrgCoordinator extends DurableObject<BisectCloudEnv> {
     return new Response(null, { status: 101, webSocket: client });
   }
 
+  private pruneStaleSseClients(nowMs: number = Date.now()): void {
+    for (const client of Array.from(this.sseClients)) {
+      const backpressured =
+        client.controller.desiredSize !== null &&
+        client.controller.desiredSize <= -MAX_SSE_BACKLOG_CHUNKS;
+      const expired = nowMs - client.connectedAtMs >= MAX_SSE_CLIENT_AGE_MS;
+      if (backpressured || expired) {
+        this.sseClients.delete(client);
+        try {
+          client.controller.close();
+        } catch {
+          // Stream already closed.
+        }
+      }
+    }
+    this.maybeStopSseKeepalive();
+  }
+
+  private ensureSseKeepalive(): void {
+    if (this.sseKeepaliveTimer !== null || this.sseClients.size === 0) {
+      return;
+    }
+    this.sseKeepaliveTimer = setInterval(() => {
+      if (this.sseClients.size === 0) {
+        this.maybeStopSseKeepalive();
+        return;
+      }
+      this.pruneStaleSseClients();
+      for (const client of Array.from(this.sseClients)) {
+        try {
+          client.controller.enqueue(SSE_KEEPALIVE_CHUNK);
+        } catch {
+          this.sseClients.delete(client);
+        }
+      }
+      this.maybeStopSseKeepalive();
+    }, SSE_KEEPALIVE_INTERVAL_MS);
+    if (
+      this.sseKeepaliveTimer &&
+      typeof this.sseKeepaliveTimer === "object" &&
+      "unref" in this.sseKeepaliveTimer &&
+      typeof (this.sseKeepaliveTimer as { unref?: () => void }).unref === "function"
+    ) {
+      (this.sseKeepaliveTimer as { unref: () => void }).unref();
+    }
+  }
+
+  private maybeStopSseKeepalive(): void {
+    if (this.sseClients.size === 0 && this.sseKeepaliveTimer !== null) {
+      clearInterval(this.sseKeepaliveTimer);
+      this.sseKeepaliveTimer = null;
+    }
+  }
+
   private handleSseStream(request: Request): Response {
+    if (request.signal.aborted) {
+      return new Response(null, { status: 499 });
+    }
+    if (this.sseClients.size >= MAX_SSE_CLIENTS) {
+      this.pruneStaleSseClients();
+    }
+    if (this.sseClients.size >= MAX_SSE_CLIENTS) {
+      return Response.json(
+        { error: "Too many concurrent event stream connections for this workspace." },
+        { status: 429 },
+      );
+    }
     let registeredClient: SseClient | null = null;
+    let onAbort: (() => void) | null = null;
+    const cleanup = () => {
+      if (onAbort) {
+        request.signal.removeEventListener("abort", onAbort);
+        onAbort = null;
+      }
+      if (registeredClient) {
+        this.sseClients.delete(registeredClient);
+        registeredClient = null;
+      }
+      this.maybeStopSseKeepalive();
+    };
     const stream = new ReadableStream<Uint8Array>({
       start: (controller) => {
-        registeredClient = { controller };
-        this.sseClients.add(registeredClient);
-        const initFrame = `retry: 3000\n\nevent: connected\ndata: ${JSON.stringify({
-          status: "connected",
-          timestamp: new Date().toISOString(),
-        })}\n\n`;
-        controller.enqueue(textEncoder.encode(initFrame));
-        request.signal.addEventListener("abort", () => {
-          if (registeredClient) {
-            this.sseClients.delete(registeredClient);
-          }
+        if (request.signal.aborted) {
           try {
             controller.close();
           } catch {
             // Stream already closed.
           }
-        });
+          return;
+        }
+        const initFrame = `retry: 5000\n\nevent: connected\ndata: ${JSON.stringify({
+          status: "connected",
+          timestamp: new Date().toISOString(),
+        })}\n\n`;
+        try {
+          controller.enqueue(textEncoder.encode(initFrame));
+        } catch {
+          cleanup();
+          return;
+        }
+        registeredClient = { controller, connectedAtMs: Date.now() };
+        this.sseClients.add(registeredClient);
+        this.ensureSseKeepalive();
+        onAbort = () => {
+          cleanup();
+          try {
+            controller.close();
+          } catch {
+            // Stream already closed.
+          }
+        };
+        request.signal.addEventListener("abort", onAbort, { once: true });
       },
       cancel: () => {
-        if (registeredClient) {
-          this.sseClients.delete(registeredClient);
-        }
+        cleanup();
       },
     });
 

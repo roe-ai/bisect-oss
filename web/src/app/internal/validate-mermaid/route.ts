@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { Worker } from "node:worker_threads";
@@ -9,7 +10,96 @@ export const dynamic = "force-dynamic";
 
 const MAX_DIAGRAMS = 100;
 const MAX_DIAGRAM_CHARS = 100_000;
+const MAX_REQUEST_BYTES = 1_048_576; // 1 MiB cap before JSON parsing
 const WORKER_TIMEOUT_MS = 4_000;
+const DEFAULT_MAX_CONCURRENT_WORKERS = 2;
+const HARD_MAX_CONCURRENT_WORKERS = 8;
+
+let activeWorkers = 0;
+
+function getMaxConcurrentWorkers(): number {
+  const raw = Number.parseInt(process.env.BISECT_MERMAID_MAX_WORKERS || "", 10);
+  if (Number.isFinite(raw) && raw >= 1) {
+    return Math.min(HARD_MAX_CONCURRENT_WORKERS, raw);
+  }
+  return DEFAULT_MAX_CONCURRENT_WORKERS;
+}
+
+function verifyInternalSecret(request: Request): NextResponse | null {
+  const expected = (process.env.BISECT_INTERNAL_DISPATCH_SECRET || "").trim();
+  if (!expected) {
+    return NextResponse.json(
+      { detail: "Internal Mermaid validator is disabled (BISECT_INTERNAL_DISPATCH_SECRET not configured)." },
+      { status: 503, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+  const provided = (request.headers.get("x-bisect-internal-secret") || "").trim();
+  if (!provided) {
+    return NextResponse.json(
+      { detail: "Unauthorized." },
+      { status: 401, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+  const expectedDigest = crypto.createHash("sha256").update(expected, "utf8").digest();
+  const providedDigest = crypto.createHash("sha256").update(provided, "utf8").digest();
+  if (!crypto.timingSafeEqual(expectedDigest, providedDigest)) {
+    return NextResponse.json(
+      { detail: "Unauthorized." },
+      { status: 401, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+  return null;
+}
+
+async function readBoundedRequestText(
+  request: Request,
+  maxBytes: number
+): Promise<{ ok: true; text: string } | { ok: false; status: number; detail: string }> {
+  const contentLengthHeader = request.headers.get("content-length");
+  if (contentLengthHeader) {
+    const declared = Number.parseInt(contentLengthHeader, 10);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      return {
+        ok: false,
+        status: 413,
+        detail: `Request body exceeds maximum supported size (${maxBytes} bytes).`,
+      };
+    }
+  }
+  if (!request.body) {
+    return { ok: true, text: "" };
+  }
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          return {
+            ok: false,
+            status: 413,
+            detail: `Request body exceeds maximum supported size (${maxBytes} bytes).`,
+          };
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { ok: true, text: new TextDecoder("utf-8").decode(combined) };
+}
 
 interface ValidationResult {
   ok: boolean;
@@ -148,13 +238,36 @@ const { pathToFileURL } = require("node:url");
 function validateWithMermaidWorker(
   bundle: MermaidBundlePaths,
   diagrams: unknown[]
-): Promise<ValidationResult[] | null> {
+): Promise<{ status: "ok"; results: ValidationResult[] } | { status: "busy" } | { status: "fallback" }> {
+  const maxWorkers = getMaxConcurrentWorkers();
+  if (activeWorkers >= maxWorkers) {
+    return Promise.resolve({ status: "busy" });
+  }
+  activeWorkers += 1;
+
   return new Promise((resolve) => {
     let settled = false;
     let worker: Worker;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const releaseOnce = () => {
+      if (settled) return false;
+      settled = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      activeWorkers = Math.max(0, activeWorkers - 1);
+      return true;
+    };
+
     try {
       worker = new Worker(MERMAID_WORKER_SCRIPT, {
         eval: true,
+        resourceLimits: {
+          maxOldGenerationSizeMb: 128,
+          maxYoungGenerationSizeMb: 32,
+        },
         workerData: {
           mermaidEntry: bundle.mermaidEntry,
           dompurifyEntry: bundle.dompurifyEntry,
@@ -162,19 +275,22 @@ function validateWithMermaidWorker(
         },
       });
     } catch {
-      resolve(null);
+      releaseOnce();
+      resolve({ status: "fallback" });
       return;
     }
 
     const finish = (results: ValidationResult[] | null) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
+      if (!releaseOnce()) return;
       void worker.terminate().catch(() => {});
-      resolve(results);
+      if (results) {
+        resolve({ status: "ok", results });
+      } else {
+        resolve({ status: "fallback" });
+      }
     };
 
-    const timer = setTimeout(() => {
+    timer = setTimeout(() => {
       finish(null);
     }, WORKER_TIMEOUT_MS);
 
@@ -395,9 +511,22 @@ function validateMermaidDeterministic(rawCode: string): ValidationResult {
 }
 
 export async function POST(request: Request) {
+  const authError = verifyInternalSecret(request);
+  if (authError) {
+    return authError;
+  }
+
+  const rawRead = await readBoundedRequestText(request, MAX_REQUEST_BYTES);
+  if (!rawRead.ok) {
+    return NextResponse.json(
+      { detail: rawRead.detail },
+      { status: rawRead.status, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+
   let body: unknown;
   try {
-    body = await request.json();
+    body = JSON.parse(rawRead.text);
   } catch {
     return NextResponse.json(
       { detail: "Invalid JSON payload." },
@@ -437,7 +566,19 @@ export async function POST(request: Request) {
   const bundle = locateMermaidBundle();
   let results: ValidationResult[] | null = null;
   if (bundle && rawDiagrams.length > 0) {
-    results = await validateWithMermaidWorker(bundle, sanitizedInputs);
+    const workerRes = await validateWithMermaidWorker(bundle, sanitizedInputs);
+    if (workerRes.status === "busy") {
+      return NextResponse.json(
+        { detail: "Mermaid validator concurrency limit reached; retry shortly." },
+        {
+          status: 429,
+          headers: { "Cache-Control": "no-store", "Retry-After": "1" },
+        }
+      );
+    }
+    if (workerRes.status === "ok") {
+      results = workerRes.results;
+    }
   }
 
   if (!results) {

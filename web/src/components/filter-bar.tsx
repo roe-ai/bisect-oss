@@ -67,13 +67,16 @@ export function FilterBar({
     };
   }, []);
 
-  const exportUrl = exportDataset
-    ? `/api/analytics/export?${filtersToSearchParams(filters, {
-        dataset: exportDataset,
-        fmt: "csv",
-        ...exportExtra,
-      }).toString()}`
-    : null;
+  const buildExportUrl = () =>
+    exportDataset
+      ? `/api/analytics/export?${filtersToSearchParams(filters, {
+          dataset: exportDataset,
+          fmt: "csv",
+          ...exportExtra,
+        }).toString()}`
+      : null;
+
+  const exportUrl = buildExportUrl();
 
   return (
     <PageHeader
@@ -164,7 +167,16 @@ export function FilterBar({
           </label>
 
           {exportUrl && (
-            <a href={exportUrl} className={buttonSecondaryCls}>
+            <a
+              href={exportUrl}
+              onClick={(e) => {
+                const fresh = buildExportUrl();
+                if (fresh) {
+                  e.currentTarget.href = fresh;
+                }
+              }}
+              className={buttonSecondaryCls}
+            >
               <Download className="h-3.5 w-3.5 text-[var(--ink-muted)]" />
               Export CSV
             </a>

@@ -7,6 +7,7 @@ import math
 from pathlib import Path
 from typing import Any
 
+from roe_bisect.audits import APPSEC_CATEGORY_SET
 from roe_bisect.audits.schemas import (
     AuditCandidate,
     CiTestScanBundle,
@@ -17,6 +18,7 @@ from roe_bisect.audits.schemas import (
     TestFileMetrics,
     make_audit_fingerprint,
 )
+from roe_bisect.audits.security_scanner import is_version_only_outdated_candidate
 from roe_bisect.config import Settings
 from roe_bisect.kb.mcp_server import UNTRUSTED_NOTICE
 from roe_bisect.kb.pipeline import _resolve_billed_cost, _run_structured_llm
@@ -182,7 +184,7 @@ def triage_security_findings(
 
 Your job is to evaluate the newly discovered security and major-version dependency findings below:
 1. Determine realistic **reachability** (`reachable`, `needs_review`, `unlikely`, `dev_only`) based on how the repo actually uses each package or code path.
-2. Adjust `severity` (`P0`, `P1`, `P2`) and `risk_level` (`low`, `medium`, `high`). Only set `keep=false` for indisputable false positives (e.g. test fixtures, already-sanitized SAST hits). NEVER drop confirmed live CVEs or committed secrets — downgrade unreachable transitive CVEs to `P2` + `unlikely` or `dev_only` instead.
+2. Adjust `severity` (`P0`, `P1`, `P2`) and `risk_level` (`low`, `medium`, `high`). Only set `keep=false` for indisputable false positives (e.g. test fixtures, already-sanitized SAST hits). NEVER drop confirmed live CVEs or committed secrets — downgrade unreachable transitive CVEs to `P2` + `unlikely` or `dev_only` instead. NEVER escalate version-only outdated package findings (`category="dep_outdated"`, `source="registry"` with no CVE/`advisory_ids`) to `P0` or `P1`; cap them at `P2`.
 3. Group related package upgrades into concise kebab-case `bundle_key` Fix Packs (e.g. `fastapi-stack`, `nextjs-runtime`) so engineers can upgrade related libraries together cleanly via MCP.
 4. Provide concise, actionable `breaking_change_notes`, `upgrade_commands`, and `verify_commands` (default local test commands: {json.dumps(bundle.verify_commands)}).
 
@@ -246,11 +248,21 @@ Return valid JSON matching the schema with one decision per input fingerprint.
         if dec is None:
             enriched.append(cand)
             continue
-        # Never allow LLM to drop committed secrets or critical Dependabot alerts silently.
-        if not dec.keep and cand.category not in ("secret", "dep_vuln"):
+        # Never allow LLM triage to silently drop committed secrets, critical CVEs, or restricted AppSec findings.
+        if (
+            not dec.keep
+            and cand.category not in ("secret", "dep_vuln")
+            and cand.category not in APPSEC_CATEGORY_SET
+            and cand.sensitivity != "restricted"
+        ):
             continue
-        cand.severity = dec.severity
-        cand.risk_level = dec.risk_level
+        if is_version_only_outdated_candidate(cand):
+            # Version-only major lag without a CVE/advisory is strictly capped at P2.
+            cand.severity = "P2"
+            cand.risk_level = "medium" if dec.risk_level == "high" else dec.risk_level
+        else:
+            cand.severity = dec.severity
+            cand.risk_level = dec.risk_level
         cand.reachability = dec.reachability
         if dec.bundle_key.strip():
             cand.bundle_key = dec.bundle_key.strip()[:120]

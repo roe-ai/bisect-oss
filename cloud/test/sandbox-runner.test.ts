@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  Sandbox,
   buildSandboxExecEnv,
   redactCredentials,
   runSandboxVerification,
@@ -253,14 +254,18 @@ describe("sandbox-runner", () => {
     expect(destroyMock).toHaveBeenCalledTimes(1);
   });
 
-  it("omits --branch when baseRef is HEAD, enforces safe git config flags, scrubs .git/config & bundles before test commands, and respects subdir", async () => {
-    const execCalls: Array<{ cmd: string; cwd?: string }> = [];
+  it("omits --branch when baseRef is HEAD, passes cloneToken via ephemeral GIT_CONFIG env (never argv/URL), scrubs .git/config & bundles before test commands, and respects subdir", async () => {
+    const execCalls: Array<{ cmd: string; cwd?: string; env?: Record<string, string> }> = [];
     const destroyMock = vi.fn(async () => undefined);
     const fakeSandbox: SandboxHandle = {
       mkdir: vi.fn(async () => undefined),
       writeFile: vi.fn(async () => undefined),
       exec: vi.fn(async (cmd: string, options) => {
-        execCalls.push({ cmd, cwd: options?.cwd });
+        execCalls.push({
+          cmd,
+          cwd: options?.cwd,
+          env: options?.env as Record<string, string> | undefined,
+        });
         return {
           success: true,
           exitCode: 0,
@@ -277,7 +282,8 @@ describe("sandbox-runner", () => {
     const res = await runSandboxVerification(
       {
         jobId: "head-scrub-1",
-        cloneUrl: "https://x-access-token:ghs_SECRETTOKEN@github.com/acme/private-repo.git",
+        cloneUrl: "https://github.com/acme/private-repo.git",
+        cloneToken: "ghs_SECRETTOKEN",
         baseRef: "HEAD",
         subdir: "api",
         commands: ["pytest -q"],
@@ -289,15 +295,22 @@ describe("sandbox-runner", () => {
     expect(res.ok).toBe(true);
     expect(execCalls).toHaveLength(3);
 
-    // Step 1: shallow clone omits --branch when baseRef === "HEAD" and hardens git config.
+    // Step 1: shallow clone omits --branch when baseRef === "HEAD", passes token ONLY via GIT_CONFIG_* env (never in argv).
     const cloneCall = execCalls[0]!;
     expect(cloneCall.cmd).toContain("clone --depth=1");
     expect(cloneCall.cmd).not.toContain("--branch");
+    expect(cloneCall.cmd).not.toContain("ghs_SECRETTOKEN");
+    expect(cloneCall.cmd).toContain("https://github.com/acme/private-repo.git");
     expect(cloneCall.cmd).toContain("-c core.hooksPath=/dev/null");
     expect(cloneCall.cmd).toContain("-c core.symlinks=false");
     expect(cloneCall.cmd).toContain("-c submodule.recurse=false");
+    expect(cloneCall.env?.GIT_CONFIG_COUNT).toBe("1");
+    expect(cloneCall.env?.GIT_CONFIG_KEY_0).toBe("http.https://github.com/.extraheader");
+    expect(cloneCall.env?.GIT_CONFIG_VALUE_0).toBe(
+      `AUTHORIZATION: basic ${btoa("x-access-token:ghs_SECRETTOKEN")}`,
+    );
 
-    // Step 2b: unconditional credential scrub & bundle deletion runs BEFORE step 3 commands.
+    // Step 2b: unconditional credential scrub & bundle deletion runs BEFORE step 3 commands without GIT_CONFIG_* env.
     const scrubCall = execCalls[1]!;
     expect(scrubCall.cmd).toContain("git -C /workspace/repo remote remove origin");
     expect(scrubCall.cmd).toContain(
@@ -305,12 +318,39 @@ describe("sandbox-runner", () => {
     );
     expect(scrubCall.cmd).toContain("/tmp/repo.bundle");
     expect(scrubCall.cmd).toContain("/tmp/repo.bundle.gz");
+    expect(scrubCall.env?.GIT_CONFIG_COUNT).toBeUndefined();
+    expect(scrubCall.env?.GIT_CONFIG_VALUE_0).toBeUndefined();
 
-    // Step 3: user command runs AFTER scrub inside `/workspace/repo/api`.
+    // Step 3: user command runs AFTER scrub inside `/workspace/repo/api` with zero git credentials in env.
     const testCall = execCalls[2]!;
     expect(testCall.cmd).toBe("pytest -q");
     expect(testCall.cwd).toBe("/workspace/repo/api");
+    expect(testCall.env?.GIT_CONFIG_COUNT).toBeUndefined();
+    expect(testCall.env?.GIT_CONFIG_VALUE_0).toBeUndefined();
     expect(destroyMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects credentials embedded in cloneUrl and cloneToken pointing to non-GitHub hosts", () => {
+    const embedded = validateSandboxRequest({
+      jobId: "embedded-cred",
+      cloneUrl: "https://x-access-token:ghs_LEAK@github.com/acme/private.git",
+      commands: ["pytest -q"],
+    });
+    expect(embedded.ok).toBe(false);
+    if (!embedded.ok) {
+      expect(embedded.error).toContain("cloneUrl must not embed credentials");
+    }
+
+    const wrongHost = validateSandboxRequest({
+      jobId: "wrong-host-token",
+      cloneUrl: "https://evil.example.com/acme/private.git",
+      cloneToken: "ghs_LEAK",
+      commands: ["pytest -q"],
+    });
+    expect(wrongHost.ok).toBe(false);
+    if (!wrongHost.ok) {
+      expect(wrongHost.error).toContain("https://github.com/");
+    }
   });
 
   it("hardens commit-SHA fetch/checkout and fails closed if credential scrubbing fails", async () => {
@@ -338,7 +378,8 @@ describe("sandbox-runner", () => {
     const res = await runSandboxVerification(
       {
         jobId: "sha-scrub-fail",
-        cloneUrl: "https://x-access-token:ghs_SECRET@github.com/acme/private-repo.git",
+        cloneUrl: "https://github.com/acme/private-repo.git",
+        cloneToken: "ghs_SECRET",
         baseRef: "deadbeef1234567890abcdef1234567890abcdef",
         commands: ["pytest -q"],
       },
@@ -352,6 +393,7 @@ describe("sandbox-runner", () => {
     // Untrusted verification command must NEVER execute if scrubbing failed.
     expect(execCalls).toHaveLength(2);
     expect(execCalls[0]).toContain("-c core.hooksPath=/dev/null -c core.symlinks=false -c submodule.recurse=false");
+    expect(execCalls[0]).not.toContain("ghs_SECRET");
     expect(execCalls[0]).toContain("fetch --depth=1 origin 'deadbeef1234567890abcdef1234567890abcdef'");
     expect(execCalls[1]).toContain("remote remove origin");
     expect(destroyMock).toHaveBeenCalledTimes(1);
@@ -406,5 +448,93 @@ describe("sandbox-runner", () => {
     expect(errorRes.ok).toBe(false);
     expect(errorRes.error).toBe("r2_not_configured");
     expect(destroyMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("rejects non-ASCII cloneToken before calling btoa()", () => {
+    const res = validateSandboxRequest({
+      jobId: "non-ascii-tok",
+      cloneUrl: "https://github.com/acme/repo.git",
+      cloneToken: "ghs_bad_€_token",
+      commands: ["pytest -q"],
+    });
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.error).toContain("Invalid cloneToken");
+    }
+  });
+
+  it("Sandbox DurableObject starts container via native ctx.container, executes via /bin/sh -c, handles timeouts, and destroys cleanly", async () => {
+    let running = false;
+    const startMock = vi.fn(() => {
+      running = true;
+    });
+    const setInactivityTimeoutMock = vi.fn(async () => undefined);
+    const destroyMock = vi.fn(async () => {
+      running = false;
+    });
+    const killMock = vi.fn();
+    const execCalls: Array<{ cmd: string[]; options?: ContainerExecOptions }> = [];
+
+    const mockContainer = {
+      get running() {
+        return running;
+      },
+      images: { sandbox: "cloudflare/sandbox:1.0.3" },
+      start: startMock,
+      setInactivityTimeout: setInactivityTimeoutMock,
+      destroy: destroyMock,
+      exec: vi.fn(async (cmd: string[], options?: ContainerExecOptions) => {
+        execCalls.push({ cmd, options });
+        if (cmd[2] === "sleep 10") {
+          return {
+            kill: killMock,
+            output: () =>
+              new Promise((_resolve, reject) => {
+                options?.signal?.addEventListener("abort", () => {
+                  reject(new Error("aborted"));
+                });
+              }),
+          };
+        }
+        return {
+          kill: killMock,
+          output: async () => ({
+            exitCode: 0,
+            stdout: new TextEncoder().encode("hello\n").buffer,
+            stderr: new Uint8Array().buffer,
+          }),
+        };
+      }),
+    };
+
+    const ctx = { container: mockContainer } as unknown as DurableObjectState;
+    const sandbox = new Sandbox(ctx, {} as BisectCloudEnv);
+
+    const okRes = await sandbox.exec("echo hello", {
+      cwd: "/workspace/repo",
+      env: { CI: "true" },
+      timeout: 5_000,
+    });
+    expect(okRes.success).toBe(true);
+    expect(okRes.exitCode).toBe(0);
+    expect(okRes.stdout).toBe("hello\n");
+    expect(startMock).toHaveBeenCalledTimes(1);
+    expect(startMock).toHaveBeenCalledWith({
+      image: "cloudflare/sandbox:1.0.3",
+      enableInternet: true,
+    });
+    expect(setInactivityTimeoutMock).toHaveBeenCalledTimes(1);
+    expect(execCalls[0]!.cmd).toEqual(["/bin/sh", "-c", "echo hello"]);
+    expect(execCalls[0]!.options?.cwd).toBe("/workspace/repo");
+    expect(execCalls[0]!.options?.env).toEqual({ CI: "true" });
+
+    // Timeout aborts wait, kills process with SIGKILL (9), and returns exitCode 124.
+    const timeoutRes = await sandbox.exec("sleep 10", { timeout: 20 });
+    expect(timeoutRes.success).toBe(false);
+    expect(timeoutRes.exitCode).toBe(124);
+    expect(killMock).toHaveBeenCalledWith(9);
+
+    await sandbox.destroy();
+    expect(destroyMock).toHaveBeenCalledTimes(1);
   });
 });

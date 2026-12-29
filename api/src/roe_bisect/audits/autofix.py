@@ -14,6 +14,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 from google import genai as genai  # noqa: F401 (re-exported for test monkeypatching)
@@ -56,8 +57,23 @@ from roe_bisect.r2_storage import is_r2_configured, upload_mirror_bundle
 from roe_bisect.reviewer.agent import _strip_json_fences
 
 try:
-    from roe_bisect.reviewer.agy_cli import format_agy_model_slug, run_agy_structured
+    from roe_bisect.reviewer.agy_cli import (
+        AgyLocationUnsupportedError,
+        format_agy_model_slug,
+        is_agy_location_unsupported_error,
+        record_agy_egress_recycle,
+        run_agy_structured,
+    )
 except ImportError:
+
+    class AgyLocationUnsupportedError(RuntimeError):  # type: ignore[no-redef]
+        pass
+
+    def is_agy_location_unsupported_error(_detail: str | None) -> bool:  # type: ignore[misc]
+        return False
+
+    def record_agy_egress_recycle(_reason: str = "location_unsupported") -> None:  # type: ignore[misc]
+        return None
 
     def format_agy_model_slug(model: str, *_args: Any, **_kwargs: Any) -> str:  # type: ignore[misc]
         return str(model)
@@ -333,11 +349,29 @@ def _redact_url_credentials(text: str, *, extra_secrets: tuple[str, ...] = ()) -
     return redacted
 
 
+def split_clone_url_credentials(raw_url: str) -> tuple[str, str]:
+    """Strip any embedded userinfo from an HTTPS clone URL, returning `(clean_url, token)`."""
+    cleaned = (raw_url or "").strip()
+    if not cleaned:
+        return "", ""
+    parsed = urlsplit(cleaned)
+    if not parsed.username and not parsed.password:
+        return cleaned, ""
+    token = (parsed.password or parsed.username or "").strip()
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"{host}:{parsed.port}" if parsed.port is not None else host
+    clean_url = urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment))
+    return clean_url, token
+
+
 def run_sandbox_verification(
     settings: Settings,
     *,
     job_id: str,
     clone_url: str = "",
+    clone_token: str = "",
     base_ref: str,
     patch_diff: str,
     commands: list[str],
@@ -348,7 +382,8 @@ def run_sandbox_verification(
 ) -> dict[str, Any]:
     """Delegate untrusted customer repo verification to Cloudflare Sandbox (`/internal/sandbox/verify`).
 
-    NEVER sends database URLs, GitHub App PEMs, Stripe keys, or encryption keys.
+    NEVER sends database URLs, GitHub App PEMs, Stripe keys, or encryption keys, and NEVER
+    embeds GitHub tokens inside `cloneUrl` (passes ephemeral `cloneToken` separately instead).
     """
     base_url = (settings.sandbox_runner_url or "").strip().rstrip("/")
     if not base_url:
@@ -359,6 +394,9 @@ def run_sandbox_verification(
     if secret:
         headers["X-Bisect-Internal-Secret"] = secret
 
+    clean_clone_url, embedded_token = split_clone_url_credentials(clone_url)
+    effective_token = (clone_token or "").strip() or embedded_token
+
     payload: dict[str, Any] = {
         "jobId": str(job_id),
         "baseRef": base_ref,
@@ -368,11 +406,14 @@ def run_sandbox_verification(
     }
     if r2_mirror_key:
         payload["r2MirrorKey"] = r2_mirror_key
-    elif clone_url:
-        payload["cloneUrl"] = clone_url
+    elif clean_clone_url:
+        payload["cloneUrl"] = clean_clone_url
+        if effective_token:
+            payload["cloneToken"] = effective_token
     if subdir:
         payload["workDir"] = subdir
 
+    extra_secrets = (effective_token,) if effective_token else ()
     own_client = client is None
     http = client or httpx.Client(timeout=float(timeout_seconds) + 15.0)
     try:
@@ -383,7 +424,9 @@ def run_sandbox_verification(
             raise RuntimeError("Unexpected non-object response from sandbox verification runner.")
         return data
     except Exception as exc:
-        raise RuntimeError(_redact_url_credentials(str(exc))) from None
+        raise RuntimeError(
+            _redact_url_credentials(str(exc), extra_secrets=extra_secrets)
+        ) from None
     finally:
         if own_client:
             http.close()
@@ -773,7 +816,8 @@ class AutofixWorktreeEditor:
             return "", r2_key, effective_ref, ""
 
         if self._clone_url:
-            return self._clone_url, "", base_ref, ""
+            clean_url, embedded_tok = split_clone_url_credentials(self._clone_url)
+            return clean_url, "", base_ref, embedded_tok or self._github_token
 
         if not self._repo_full_name:
             return "", "", base_ref, ""
@@ -781,9 +825,11 @@ class AutofixWorktreeEditor:
         token = self._github_token
         if not token and self._settings is not None and has_configured_github_app(self._settings):
             try:
+                repo_short = self._repo_full_name.rsplit("/", 1)[-1]
                 token = (
                     get_github_app_auth(self._settings).get_installation_token(
-                        installation_id=self._installation_id
+                        installation_id=self._installation_id,
+                        repositories=[repo_short],
                     )
                     or ""
                 ).strip()
@@ -794,14 +840,7 @@ class AutofixWorktreeEditor:
                     _redact_url_credentials(str(exc)),
                 )
                 token = ""
-        if token:
-            return (
-                f"https://x-access-token:{token}@github.com/{self._repo_full_name}.git",
-                "",
-                base_ref,
-                token,
-            )
-        return f"https://github.com/{self._repo_full_name}.git", "", base_ref, ""
+        return f"https://github.com/{self._repo_full_name}.git", "", base_ref, token
 
     def run_command(self, command: str, subdir: str = "") -> str:
         argv, reason = parse_allowed_command(command)
@@ -830,6 +869,7 @@ class AutofixWorktreeEditor:
                         self._settings,
                         job_id=self._job_id,
                         clone_url=clone_url,
+                        clone_token=secret_token,
                         r2_mirror_key=r2_mirror_key,
                         base_ref=effective_base_ref,
                         patch_diff=self._worktree_patch_diff(),
@@ -1196,11 +1236,24 @@ def run_autofix_agent(
                 usage.merge(inv.usage)
                 return parsed, usage, 0.0, model, editor.local_checks
             except Exception as agy_exc:
+                location_blocked = isinstance(
+                    agy_exc, AgyLocationUnsupportedError
+                ) or is_agy_location_unsupported_error(str(agy_exc))
+                if location_blocked:
+                    record_agy_egress_recycle("location_unsupported")
                 if not settings.agy_fallback_to_api:
                     raise
                 llm = LlmClient(settings)
                 api_model = llm.resolve_preferred_model(model, fallback=settings.review_model)
                 if not llm.has_api_key_for_model(api_model):
+                    raise
+                if location_blocked and llm.resolve_provider(api_model) == "gemini":
+                    logger.warning(
+                        "Auto-PR Antigravity CLI run hit host egress geo-block for %s (%s); "
+                        "skipping same-host Gemini API fallback.",
+                        repo_full_name,
+                        str(agy_exc)[:300],
+                    )
                     raise
                 model = api_model
                 logger.warning(
@@ -1334,7 +1387,105 @@ def _autofix_pr_url(repo_full_name: str, pr_number: int | None) -> str | None:
     return f"https://github.com/{repo_full_name}/pull/{pr_number}"
 
 
-def serialize_autofix_job(job: AuditAutofixJob, repo_full_name: str) -> dict[str, Any]:
+def autofix_job_has_restricted_findings(session: Session, job: AuditAutofixJob) -> bool:
+    """Return True if any finding referenced by `job` carries `sensitivity == 'restricted'`."""
+    fids = [int(x) for x in (job.finding_ids_json or []) if isinstance(x, int | str) and str(x).isdigit()]
+    if not fids:
+        return False
+    for i in range(0, len(fids), 80):
+        chunk = fids[i : i + 80]
+        hit = session.scalar(
+            select(RepoAuditFinding.id)
+            .where(
+                RepoAuditFinding.id.in_(chunk),
+                RepoAuditFinding.sensitivity == "restricted",
+            )
+            .limit(1)
+        )
+        if hit is not None:
+            return True
+    return False
+
+
+def restricted_autofix_job_ids(session: Session, jobs: list[AuditAutofixJob]) -> set[int]:
+    """Batch-identify autofix jobs targeting any `restricted` finding (D1-safe chunks of 80)."""
+    job_fids: dict[int, set[int]] = {}
+    all_fids: set[int] = set()
+    for job in jobs:
+        fids = {
+            int(x)
+            for x in (job.finding_ids_json or [])
+            if isinstance(x, int | str) and str(x).isdigit()
+        }
+        if fids:
+            job_fids[job.id] = fids
+            all_fids.update(fids)
+    if not all_fids:
+        return set()
+    sorted_fids = sorted(all_fids)
+    restricted_fids: set[int] = set()
+    for i in range(0, len(sorted_fids), 80):
+        chunk = sorted_fids[i : i + 80]
+        restricted_fids.update(
+            int(fid)
+            for fid in session.scalars(
+                select(RepoAuditFinding.id).where(
+                    RepoAuditFinding.id.in_(chunk),
+                    RepoAuditFinding.sensitivity == "restricted",
+                )
+            ).all()
+        )
+    if not restricted_fids:
+        return set()
+    return {jid for jid, fids in job_fids.items() if fids & restricted_fids}
+
+
+def serialize_autofix_job(
+    job: AuditAutofixJob,
+    repo_full_name: str,
+    *,
+    compact: bool = False,
+    redacted: bool = False,
+) -> dict[str, Any]:
+    if redacted:
+        return {
+            "id": job.id,
+            "repo_id": job.repo_id,
+            "repository": repo_full_name,
+            "audit_kind": job.audit_kind,
+            "trigger_type": job.trigger_type,
+            "requested_by": job.requested_by,
+            "status": job.status,
+            "finding_ids": list(job.finding_ids_json or []),
+            "bundle_key": None,
+            "title": "Restricted security Auto-PR (org admins only)",
+            "branch_name": None,
+            "base_branch": job.base_branch,
+            "base_sha": None,
+            "head_sha": None,
+            "pr_number": None,
+            "pr_url": None,
+            "is_draft": bool(job.is_draft),
+            "iteration": int(job.iteration or 0),
+            "max_iterations": int(job.max_iterations or 3),
+            "ci_status": job.ci_status,
+            "bisect_status": job.bisect_status,
+            "bisect_score": job.bisect_score,
+            "bisect_review_run_id": None,
+            "local_checks_passed": bool(job.local_checks_passed),
+            "local_checks": [],
+            "ci_checks": [],
+            "summary_markdown": None,
+            "error_message": None,
+            "model": job.model,
+            "backend": job.backend,
+            "cost_usd": round(float(job.cost_usd or 0.0), 4),
+            "started_at": job.started_at.isoformat() if job.started_at else None,
+            "completed_at": job.completed_at.isoformat() if job.completed_at else None,
+            "created_at": job.created_at.isoformat() if job.created_at else None,
+            "updated_at": job.updated_at.isoformat() if job.updated_at else None,
+            "redacted": True,
+        }
     return {
         "id": job.id,
         "repo_id": job.repo_id,
@@ -1362,7 +1513,7 @@ def serialize_autofix_job(job: AuditAutofixJob, repo_full_name: str) -> dict[str
         "local_checks_passed": bool(job.local_checks_passed),
         "local_checks": list(job.local_checks_json or []),
         "ci_checks": list(job.ci_checks_json or []),
-        "summary_markdown": job.summary_markdown,
+        "summary_markdown": None if compact else job.summary_markdown,
         "error_message": job.error_message,
         "model": job.model,
         "backend": job.backend,
@@ -1371,6 +1522,7 @@ def serialize_autofix_job(job: AuditAutofixJob, repo_full_name: str) -> dict[str
         "completed_at": job.completed_at.isoformat() if job.completed_at else None,
         "created_at": job.created_at.isoformat() if job.created_at else None,
         "updated_at": job.updated_at.isoformat() if job.updated_at else None,
+        "redacted": False,
     }
 
 
@@ -1395,6 +1547,7 @@ def enqueue_autofix_job(
     finding_ids: list[int] | None = None,
     bundle_key: str | None = None,
     trigger_type: str = "manual",
+    is_admin: bool = True,
 ) -> tuple[AuditAutofixJob, bool]:
     """Create (or deduplicate) an Auto-PR job for one or more findings or a Fix Pack bundle."""
     if not settings.autofix_enabled:
@@ -1436,6 +1589,22 @@ def enqueue_autofix_job(
     if not targets:
         raise ValueError("No open or claimed audit findings matched for Auto-PR.")
 
+    has_restricted = any(getattr(f, "sensitivity", "standard") == "restricted" for f in targets)
+    if has_restricted:
+        if trigger_type == "scheduled":
+            raise ValueError(
+                "Restricted security findings require human triage and cannot run as scheduled Auto-PRs."
+            )
+        if not bool(repo.is_private):
+            raise ValueError(
+                "Auto-PR is blocked for restricted security findings on public repositories to prevent "
+                "publicly disclosing unpatched vulnerabilities. Fix via a private security advisory or locally."
+            )
+        if not is_admin:
+            raise PermissionError(
+                "Only organization admins can trigger Auto-PRs for restricted security findings."
+            )
+
     target_ids = [f.id for f in targets]
     target_id_set = set(target_ids)
 
@@ -1458,6 +1627,10 @@ def enqueue_autofix_job(
     for existing in open_jobs:
         existing_ids = {int(x) for x in (existing.finding_ids_json or [])}
         if existing_ids & target_id_set or (bundle_key and existing.bundle_key == bundle_key.strip()):
+            if not is_admin and autofix_job_has_restricted_findings(session, existing):
+                raise PermissionError(
+                    "Only organization admins can access or trigger Auto-PR jobs covering restricted security findings."
+                )
             return existing, False
 
     total_open_for_repo = int(
@@ -1564,6 +1737,7 @@ def maybe_enqueue_scheduled_autofix(
             f
             for f in candidates
             if f.category != "secret"
+            and getattr(f, "sensitivity", "standard") != "restricted"
             and (f.severity == "P0" or f.risk_level in ("low", "medium"))
         ]
     else:
@@ -1831,10 +2005,13 @@ def _process_autofix_job_impl(
     elif use_db_gh:
         with session_factory() as gh_session:
             gh = create_github_client(
-                run_settings, installation_id=repo_inst_id, db=gh_session
+                run_settings,
+                installation_id=repo_inst_id,
+                repositories=[name],
+                db=gh_session,
             )
     else:
-        gh = create_github_client(run_settings)
+        gh = create_github_client(run_settings, repositories=[name])
     mirror = (
         mirror_factory(gh.token)
         if mirror_factory
@@ -2459,7 +2636,7 @@ def poll_awaiting_autofix_jobs(
         return []
 
     results: list[dict[str, Any]] = []
-    gh_clients: dict[int | None, GitHubClient] = {}
+    gh_clients: dict[tuple[int | None, str] | None, GitHubClient] = {}
     if gh_factory is not None:
         gh_clients[None] = gh_factory()
     try:
@@ -2480,18 +2657,24 @@ def poll_awaiting_autofix_jobs(
                     gh = gh_clients[None]
                 else:
                     inst_id = resolve_org_installation_id(session, repo=repo, settings=settings)
-                    if inst_id not in gh_clients:
+                    gh_key = (inst_id, repo.name)
+                    if gh_key not in gh_clients:
                         if inst_id is not None or (
                             not settings.has_github_app
                             and not settings.github_token
                             and has_configured_github_app(settings, db=session)
                         ):
-                            gh_clients[inst_id] = create_github_client(
-                                settings, installation_id=inst_id, db=session
+                            gh_clients[gh_key] = create_github_client(
+                                settings,
+                                installation_id=inst_id,
+                                repositories=[repo.name],
+                                db=session,
                             )
                         else:
-                            gh_clients[inst_id] = create_github_client(settings)
-                    gh = gh_clients[inst_id]
+                            gh_clients[gh_key] = create_github_client(
+                                settings, repositories=[repo.name]
+                            )
+                    gh = gh_clients[gh_key]
                 owner, name = repo.full_name.split("/", 1)
                 pr_number = job.pr_number
                 head_sha = job.head_sha
@@ -2696,16 +2879,41 @@ def poll_awaiting_autofix_jobs(
                     except Exception:
                         pass
 
-                    notif_settings = effective_notification_settings(session, settings)
-                    pr_link = job.pr_url or _autofix_pr_url(repo.full_name, pr_number)
-                    send_oncall_slack_message(
-                        notif_settings,
-                        (
-                            f":rocket: *Bisect Auto-PR Ready for Review (5/5 + Green CI)*\n"
-                            f"• `{repo.full_name}` <{pr_link}|#{pr_number}> — {job.title[:110]}\n"
-                            f"• CI: {ci_note} · Bisect: `5/5` · Review & merge when ready."
-                        ),
+                    from roe_bisect.server.auth import is_multi_org_strict
+
+                    strict_notif = is_multi_org_strict(session, settings)
+                    notif_settings = (
+                        effective_notification_settings(
+                            session,
+                            settings,
+                            org_id=repo.org_id,
+                            allow_app_fallback=(not strict_notif),
+                            allow_env_fallback=(not strict_notif),
+                        )
+                        if (not strict_notif or repo.org_id is not None)
+                        else None
                     )
+                    pr_link = job.pr_url or _autofix_pr_url(repo.full_name, pr_number)
+                    is_restricted_job = autofix_job_has_restricted_findings(session, job)
+                    slack_title = (
+                        "Restricted security Auto-PR (org admins only)"
+                        if is_restricted_job
+                        else job.title[:110]
+                    )
+                    pr_ref = (
+                        "Restricted PR (view in Bisect)"
+                        if is_restricted_job
+                        else f"<{pr_link}|#{pr_number}>"
+                    )
+                    if notif_settings is not None:
+                        send_oncall_slack_message(
+                            notif_settings,
+                            (
+                                f":rocket: *Bisect Auto-PR Ready for Review (5/5 + Green CI)*\n"
+                                f"• `{repo.full_name}` {pr_ref} — {slack_title}\n"
+                                f"• CI: {ci_note} · Bisect: `5/5` · Review & merge when ready."
+                            ),
+                        )
                     session.commit()
                     results.append({"job_id": job.id, "status": "ready_for_review"})
                     continue

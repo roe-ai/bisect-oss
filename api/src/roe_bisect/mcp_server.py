@@ -27,7 +27,11 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from roe_bisect.audits import AUDIT_KIND_CI_TESTS, AUDIT_KIND_SECURITY
-from roe_bisect.audits.autofix import enqueue_autofix_job, serialize_autofix_job
+from roe_bisect.audits.autofix import (
+    enqueue_autofix_job,
+    restricted_autofix_job_ids,
+    serialize_autofix_job,
+)
 from roe_bisect.audits.service import (
     claim_audit_findings,
     list_audit_findings,
@@ -531,7 +535,24 @@ TOOLS_MANIFEST: list[dict[str, Any]] = [
                 "severity": {"type": "string", "enum": ["P0", "P1", "P2"]},
                 "category": {
                     "type": "string",
-                    "enum": ["dep_vuln", "dep_outdated", "sast", "secret", "ci_security"],
+                    "enum": [
+                        "appsec",
+                        "authz_idor",
+                        "auth_sso",
+                        "ssrf_proxy",
+                        "query_sandbox",
+                        "data_exposure",
+                        "iac_misconfig",
+                        "dep_vuln",
+                        "dep_outdated",
+                        "sast",
+                        "secret",
+                        "ci_security",
+                    ],
+                },
+                "verification_status": {
+                    "type": "string",
+                    "enum": ["static_only", "code_verified", "reproduced_in_test"],
                 },
                 "reachability": {
                     "type": "string",
@@ -2081,7 +2102,16 @@ class LocalBisectMcpClient:
             }
             if repo:
                 params_q["repo"] = repo
-            for key in ("severity", "category", "action_type", "risk_level", "reachability", "bundle_key", "search"):
+            for key in (
+                "severity",
+                "category",
+                "action_type",
+                "risk_level",
+                "reachability",
+                "verification_status",
+                "bundle_key",
+                "search",
+            ):
                 if args.get(key):
                     params_q[key] = str(args[key])
             return self._api("GET", f"/api/audits/{kind}/findings", params=params_q)
@@ -2230,8 +2260,11 @@ def call_server_mcp_tool(
                     reviews_enabled=r.reviews_enabled,
                     trigger_mode=r.trigger_mode,
                     auto_merge_enabled=r.auto_merge_enabled,
+                    auto_approve_on_5=r.auto_approve_on_5,
                 ),
                 "auto_merge_enabled": r.auto_merge_enabled,
+                "auto_approve_on_5": bool(r.auto_approve_on_5 or r.auto_merge_enabled),
+                "auto_approve_admins_only": bool(getattr(r, "auto_approve_admins_only", False)),
             }
             for r in rows
             if not needle or needle in r.full_name.lower() or needle in r.name.lower()
@@ -2493,6 +2526,7 @@ def call_server_mcp_tool(
         with create_github_client(
             settings,
             installation_id=repo_org.installation_id if repo_org is not None else None,
+            repositories=[rname],
             db=db,
         ) as gh:
             live_pr = gh.get_pull_request(owner, rname, pr_number)
@@ -2538,12 +2572,25 @@ def call_server_mcp_tool(
         start, end = _window_from_days(args.get("days"))
         s_utc, e_utc, _, gran = resolve_range(start, end, "UTC", "auto")
         source = str(args.get("source") or "all")
+        strict_multi = is_multi_org_strict(db, settings)
         if name == "get_my_stats":
             login = str(user["login"]) if user and user.get("login") else ""
             if not login:
                 raise ValueError("No authenticated user; call get_user_stats(login=...) instead.")
             scoped_repos = _scope_mcp_repo_names(db, settings, org_id, None)
-            flt = AnalyticsFilters(s_utc, e_utc, "UTC", gran, None, scoped_repos, [login], False, source)
+            flt = AnalyticsFilters(
+                s_utc,
+                e_utc,
+                "UTC",
+                gran,
+                None,
+                scoped_repos,
+                [login],
+                False,
+                source,
+                org_id=org_id,
+                strict_multi_org=strict_multi,
+            )
             rows = list_user_analytics(db, flt)
             if not rows:
                 return {"user": {"login": login}, "recent_findings": []}
@@ -2551,26 +2598,68 @@ def call_server_mcp_tool(
         if name == "get_analytics_overview":
             scoped_repos = _scope_mcp_repo_names(db, settings, org_id, _as_str_list(args.get("repo")))
             flt = AnalyticsFilters(
-                s_utc, e_utc, "UTC", gran, _as_str_list(args.get("team")), scoped_repos, _as_str_list(args.get("author")), True, source
+                s_utc,
+                e_utc,
+                "UTC",
+                gran,
+                _as_str_list(args.get("team")),
+                scoped_repos,
+                _as_str_list(args.get("author")),
+                True,
+                source,
+                org_id=org_id,
+                strict_multi_org=strict_multi,
             )
             return get_analytics_overview(db, flt)
         if name == "get_user_stats":
             login = str(args.get("login") or "").strip()
             scoped_repos = _scope_mcp_repo_names(db, settings, org_id, _as_str_list(args.get("repo")))
             if login:
-                flt = AnalyticsFilters(s_utc, e_utc, "UTC", gran, None, scoped_repos, [login], False, source)
+                flt = AnalyticsFilters(
+                    s_utc,
+                    e_utc,
+                    "UTC",
+                    gran,
+                    None,
+                    scoped_repos,
+                    [login],
+                    False,
+                    source,
+                    org_id=org_id,
+                    strict_multi_org=strict_multi,
+                )
                 rows = list_user_analytics(db, flt)
                 if not rows:
                     raise ValueError(f"No activity found for user {login!r}")
                 return {"user": rows[0], "recent_findings": list_analytics_findings(db, flt, limit=20, offset=0)["items"]}
             flt = AnalyticsFilters(
-                s_utc, e_utc, "UTC", gran, _as_str_list(args.get("team")), scoped_repos, None, True, source
+                s_utc,
+                e_utc,
+                "UTC",
+                gran,
+                _as_str_list(args.get("team")),
+                scoped_repos,
+                None,
+                True,
+                source,
+                org_id=org_id,
+                strict_multi_org=strict_multi,
             )
             rows = list_user_analytics(db, flt)
             return {"total": len(rows), "items": rows}
         scoped_repos = _scope_mcp_repo_names(db, settings, org_id, _as_str_list(args.get("repo")))
         flt = AnalyticsFilters(
-            s_utc, e_utc, "UTC", gran, None, scoped_repos, _as_str_list(args.get("author")), True, source
+            s_utc,
+            e_utc,
+            "UTC",
+            gran,
+            None,
+            scoped_repos,
+            _as_str_list(args.get("author")),
+            True,
+            source,
+            org_id=org_id,
+            strict_multi_org=strict_multi,
         )
         return list_analytics_findings(
             db,
@@ -2769,7 +2858,10 @@ def call_server_mcp_tool(
         }
 
     if name in ("list_security_findings", "list_test_health_findings"):
+        from roe_bisect.server.auth import is_mcp_user_org_admin
+
         kind = AUDIT_KIND_SECURITY if name == "list_security_findings" else AUDIT_KIND_CI_TESTS
+        caller_is_admin = is_mcp_user_org_admin(user, settings, db=db, org_id=org_id)
         return list_audit_findings(
             db,
             audit_kind=kind,
@@ -2779,6 +2871,9 @@ def call_server_mcp_tool(
             action_type=str(args["action_type"]) if args.get("action_type") else None,
             risk_level=str(args["risk_level"]) if args.get("risk_level") else None,
             reachability=str(args["reachability"]) if args.get("reachability") else None,
+            verification_status=(
+                str(args["verification_status"]) if args.get("verification_status") else None
+            ),
             status=str(args.get("status") or "active"),
             bundle_key=str(args["bundle_key"]) if args.get("bundle_key") else None,
             search=str(args["search"]) if args.get("search") else None,
@@ -2786,11 +2881,15 @@ def call_server_mcp_tool(
             claim_ttl_hours=settings.audit_claim_ttl_hours,
             org_id=org_id,
             settings=settings,
+            is_admin=caller_is_admin,
         )
 
     if name in ("claim_security_finding", "claim_test_health_finding"):
+        from roe_bisect.server.auth import is_mcp_user_org_admin
+
         kind = AUDIT_KIND_SECURITY if name == "claim_security_finding" else AUDIT_KIND_CI_TESTS
         actor = str(user["login"]) if user and user.get("login") else "local"
+        caller_is_admin = is_mcp_user_org_admin(user, settings, db=db, org_id=org_id)
         raw_ids = args.get("finding_ids")
         fids = [int(x) for x in raw_ids] if isinstance(raw_ids, list) else None
         return claim_audit_findings(
@@ -2802,11 +2901,15 @@ def call_server_mcp_tool(
             bundle_key=str(args["bundle_key"]) if args.get("bundle_key") else None,
             repo_key=str(args["repo"]) if args.get("repo") else None,
             org_id=org_id,
+            is_admin=caller_is_admin,
         )
 
     if name in ("resolve_security_finding", "resolve_test_health_finding"):
+        from roe_bisect.server.auth import is_mcp_user_org_admin
+
         kind = AUDIT_KIND_SECURITY if name == "resolve_security_finding" else AUDIT_KIND_CI_TESTS
         actor = str(user["login"]) if user and user.get("login") else "local"
+        caller_is_admin = is_mcp_user_org_admin(user, settings, db=db, org_id=org_id)
         raw_ids = args.get("finding_ids")
         if not isinstance(raw_ids, list) or not raw_ids:
             raise ValueError("`finding_ids` must be a non-empty list of integers.")
@@ -2832,13 +2935,17 @@ def call_server_mcp_tool(
             metrics_patch=metrics_patch,
             org_id=org_id,
             settings=settings,
+            is_admin=caller_is_admin,
         )
 
     if name == "trigger_audit_autofix":
+        from roe_bisect.server.auth import is_mcp_user_org_admin
+
         kind = str(args.get("audit_kind") or "").strip().lower()
         if kind not in (AUDIT_KIND_SECURITY, AUDIT_KIND_CI_TESTS):
             raise ValueError("`audit_kind` must be 'security' or 'ci_tests'.")
         actor = str(user["login"]) if user and user.get("login") else "local"
+        caller_is_admin = is_mcp_user_org_admin(user, settings, db=db, org_id=org_id)
         raw_ids = args.get("finding_ids")
         fids = [int(x) for x in raw_ids] if isinstance(raw_ids, list) else None
         repo_row: Repo | None = None
@@ -2863,6 +2970,7 @@ def call_server_mcp_tool(
             finding_ids=fids,
             bundle_key=str(args["bundle_key"]) if args.get("bundle_key") else None,
             trigger_type="manual",
+            is_admin=caller_is_admin,
         )
         if created:
             record_audit_log(
@@ -2890,16 +2998,22 @@ def call_server_mcp_tool(
                 repo_row.org_id if repo_row.org_id is not None else org_id,
                 settings,
             )
+        from roe_bisect.audits.autofix import autofix_job_has_restricted_findings
+
+        is_redacted = not caller_is_admin and autofix_job_has_restricted_findings(db, job)
         return {
             "status": "queued" if created else "already_active",
-            "job": serialize_autofix_job(job, repo_row.full_name),
+            "job": serialize_autofix_job(job, repo_row.full_name, redacted=is_redacted),
         }
 
     if name == "list_audit_autofix_jobs":
+        from roe_bisect.server.auth import is_mcp_user_org_admin
+
         kind = str(args.get("audit_kind") or "").strip().lower()
         if kind not in (AUDIT_KIND_SECURITY, AUDIT_KIND_CI_TESTS):
             raise ValueError("`audit_kind` must be 'security' or 'ci_tests'.")
         limit = max(1, min(int(args.get("limit", 30)), 100))
+        caller_is_admin = is_mcp_user_org_admin(user, settings, db=db, org_id=org_id)
         stmt_af = (
             select(AuditAutofixJob, Repo.full_name)
             .join(Repo, Repo.id == AuditAutofixJob.repo_id)
@@ -2917,7 +3031,15 @@ def call_server_mcp_tool(
         rows_af = db.execute(
             stmt_af.order_by(AuditAutofixJob.created_at.desc(), AuditAutofixJob.id.desc()).limit(limit)
         ).all()
-        return {"items": [serialize_autofix_job(j, rname) for j, rname in rows_af]}
+        restricted_af_ids = (
+            set() if caller_is_admin else restricted_autofix_job_ids(db, [j for j, _ in rows_af])
+        )
+        return {
+            "items": [
+                serialize_autofix_job(j, rname, redacted=(j.id in restricted_af_ids))
+                for j, rname in rows_af
+            ]
+        }
 
     raise ValueError(f"Unknown tool: {name}")
 
@@ -3206,6 +3328,7 @@ def query_local_prereviews(
     head_sha: str | None = None,
     reviewer: str | None = None,
     limit: int = 15,
+    offset: int = 0,
     org_id: int | None = None,
     settings: Settings | None = None,
 ) -> dict[str, Any]:
@@ -3226,7 +3349,10 @@ def query_local_prereviews(
     if reviewer:
         stmt = stmt.where(func.lower(LocalPrereview.reviewer_login) == reviewer.strip().lower())
     cap = max(1, min(limit, 50))
-    rows = db.execute(stmt.order_by(LocalPrereview.id.desc()).limit(cap)).all()
+    safe_offset = max(0, int(offset))
+    rows = db.execute(
+        stmt.order_by(LocalPrereview.id.desc()).offset(safe_offset).limit(cap)
+    ).all()
     return {"items": [serialize_prereview(row, repo_name) for row, repo_name in rows]}
 
 

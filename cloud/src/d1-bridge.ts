@@ -411,7 +411,17 @@ function formatD1AllResult(
   if (effectiveReturnsRows && rawResults.length > 0) {
     const firstRow = rawResults[0]!;
     columns = Object.keys(firstRow);
-    rows = rawResults.map((row) => columns.map((col) => normalizeCellValue(row[col])));
+    const numCols = columns.length;
+    const numRows = rawResults.length;
+    rows = new Array<unknown[]>(numRows);
+    for (let r = 0; r < numRows; r++) {
+      const src = rawResults[r]!;
+      const dst = new Array<unknown>(numCols);
+      for (let c = 0; c < numCols; c++) {
+        dst[c] = normalizeCellValue(src[columns[c]!]);
+      }
+      rows[r] = dst;
+    }
   }
 
   return {
@@ -473,6 +483,14 @@ async function executeBatch(
 ): Promise<D1QueryResultPayload[]> {
   if (statements.length === 0) {
     return [];
+  }
+
+  // Single-statement batches use the compact `.raw({ columnNames: true })` path for
+  // pure reads (preserving duplicate column names and avoiding JS object allocations).
+  // Multi-statement batches always run through `db.batch()` so all statements share a
+  // single Worker->D1 RPC round-trip and an atomic point-in-time SQLite snapshot.
+  if (statements.length === 1) {
+    return [await executeSingleQuery(db, statements[0]!)];
   }
 
   const prepared = statements.map((stmt) => prepareBoundStatement(db, stmt));
@@ -552,14 +570,19 @@ export async function handleD1BridgeRequest(
     }
 
     try {
+      const startedAt = Date.now();
       const result = await executeSingleQuery(env.DB, validated.statement);
-      return Response.json({
-        ok: true,
-        columns: result.columns,
-        rows: result.rows,
-        returnsRows: result.returnsRows,
-        meta: result.meta,
-      });
+      const durationMs = Math.max(0, Date.now() - startedAt);
+      return Response.json(
+        {
+          ok: true,
+          columns: result.columns,
+          rows: result.rows,
+          returnsRows: result.returnsRows,
+          meta: result.meta,
+        },
+        { headers: { "X-D1-Duration-Ms": String(durationMs) } },
+      );
     } catch (error) {
       const classified = classifyD1Error(error);
       return Response.json(
@@ -602,8 +625,13 @@ export async function handleD1BridgeRequest(
   }
 
   try {
+    const startedAt = Date.now();
     const results = await executeBatch(env.DB, parsedStatements);
-    return Response.json({ ok: true, results });
+    const durationMs = Math.max(0, Date.now() - startedAt);
+    return Response.json(
+      { ok: true, results },
+      { headers: { "X-D1-Duration-Ms": String(durationMs) } },
+    );
   } catch (error) {
     const classified = classifyD1Error(error);
     return Response.json(

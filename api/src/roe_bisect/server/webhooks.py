@@ -6,13 +6,15 @@ import hmac
 import json
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from sqlalchemy import and_, delete, func, select
+import httpx
+from fastapi import HTTPException
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -33,17 +35,20 @@ from roe_bisect.github_client import (
     normalize_org_role,
     parse_gh_datetime,
 )
-from roe_bisect.github_gate import CHECK_RUN_NAME
+from roe_bisect.github_gate import CHECK_RUN_NAME, parse_integration_id
 from roe_bisect.models import (
     AppSetting,
     BotFinding,
     BotReviewRun,
     CiFailureAnalysis,
+    CommitPushProvenance,
     FindingReply,
     GitHubTeam,
     GitHubUser,
     HumanReview,
     HumanReviewComment,
+    McpSetupCode,
+    McpToken,
     Organization,
     OrgMembership,
     PullRequest,
@@ -53,7 +58,11 @@ from roe_bisect.models import (
     WebhookDelivery,
 )
 from roe_bisect.org_service import (
+    CrossOrgRepoConflictError,
     derive_installation_capabilities,
+    displace_stale_repo_full_name_collision,
+    get_platform_github_app,
+    resolve_repo_for_upsert,
     update_org_installation_permissions,
     upsert_org_from_installation,
     upsert_org_membership,
@@ -75,6 +84,7 @@ from roe_bisect.reviewer.reconciler import RECONCILE_TRIGGER_TYPE
 from roe_bisect.reviewer.runtime_verify import host_matches_allowlist
 from roe_bisect.rules_service import normalize_file_globs
 from roe_bisect.server.auth import (
+    _displace_stale_login_collision,
     clear_org_role_cache,
     invalidate_org_role_cache,
     is_multi_org_strict,
@@ -102,6 +112,8 @@ NON_REVIEW_TRIGGER_TYPES: frozenset[str] = frozenset(
         RECONCILE_TRIGGER_TYPE,
     }
 )
+MERGE_GROUP_PR_RE = re.compile(r"(?:^|/)gh-readonly-queue/.+/pr-(\d+)-[0-9a-fA-F]{7,64}$")
+STRICT_MERGE_GROUP_PASSING_CONCLUSIONS: frozenset[str] = frozenset({"success", "skipped"})
 
 _TEACH_CMD_RE = re.compile(
     r"^(?:(?:remember|learn|add\s+rule|save\s+rule)\s+|rule(?:\s*:\s*|\s+))(.+)$",
@@ -344,10 +356,25 @@ def upsert_user_from_payload(
     if not data or not data.get("login"):
         return None
     login = str(data["login"])
-    gh_id = data.get("id")
-    user = session.scalar(select(GitHubUser).where(GitHubUser.login == login))
-    if user is None and gh_id is not None:
-        user = session.scalar(select(GitHubUser).where(GitHubUser.github_id == int(gh_id)))
+    gh_id = int(data["id"]) if data.get("id") is not None else None
+    user: GitHubUser | None = None
+    if gh_id is not None:
+        user = session.scalar(select(GitHubUser).where(GitHubUser.github_id == gh_id))
+        if user is None:
+            by_login = session.scalar(
+                select(GitHubUser).where(func.lower(GitHubUser.login) == login.lower())
+            )
+            if by_login is not None:
+                if by_login.github_id is None:
+                    user = by_login
+                else:
+                    _displace_stale_login_collision(
+                        session, login=login, incoming_github_id=gh_id
+                    )
+    else:
+        user = session.scalar(
+            select(GitHubUser).where(func.lower(GitHubUser.login) == login.lower())
+        )
     bot_flag = is_bot_login(login, data.get("type"))
     if user is None:
         resolved_role = (
@@ -356,7 +383,7 @@ def upsert_user_from_payload(
             else normalize_org_role(org_role)
         )
         user = GitHubUser(
-            github_id=int(gh_id) if gh_id is not None else None,
+            github_id=gh_id,
             login=login,
             name=data.get("name"),
             avatar_url=data.get("avatar_url"),
@@ -367,9 +394,13 @@ def upsert_user_from_payload(
         session.add(user)
         session.flush()
         return user
+    if gh_id is not None and user.login != login:
+        _displace_stale_login_collision(
+            session, login=login, incoming_github_id=gh_id, exclude_row_id=user.id
+        )
     user.login = login
-    if gh_id is not None:
-        user.github_id = int(gh_id)
+    if gh_id is not None and user.github_id is None:
+        user.github_id = gh_id
     if data.get("name"):
         user.name = data["name"]
     if data.get("avatar_url"):
@@ -405,6 +436,67 @@ def record_webhook_delivery(
         return False
 
 
+def _release_webhook_delivery(session: Session, delivery_id: str | None) -> None:
+    """Delete a recorded delivery ID before a retryable 503 (works on Postgres, SQLite, and autocommit D1)."""
+    cleaned = (delivery_id or "").strip()[:128]
+    if not cleaned:
+        return
+    try:
+        session.execute(delete(WebhookDelivery).where(WebhookDelivery.delivery_id == cleaned))
+        session.commit()
+    except Exception:
+        logger.debug("Could not release webhook delivery %s for retry", cleaned, exc_info=True)
+
+
+def _record_commit_push_provenance(
+    session: Session, repo_id: int, shas: Sequence[str], pushed_by: str
+) -> None:
+    """Append immutable webhook push provenance `(repo_id, commit_sha, pushed_by)` rows."""
+    actor = (pushed_by or "").strip()[:128]
+    if not actor or not shas:
+        return
+    unique_shas: list[str] = []
+    seen: set[str] = set()
+    for raw in shas:
+        cleaned = (raw or "").strip().lower()[:64]
+        if cleaned and cleaned not in ZERO_SHAS and cleaned not in seen:
+            seen.add(cleaned)
+            unique_shas.append(cleaned)
+            if len(unique_shas) >= 250:
+                break
+    if not unique_shas:
+        return
+    existing: set[str] = set()
+    for idx in range(0, len(unique_shas), 80):
+        chunk = unique_shas[idx : idx + 80]
+        rows = session.scalars(
+            select(CommitPushProvenance.commit_sha).where(
+                CommitPushProvenance.repo_id == repo_id,
+                CommitPushProvenance.pushed_by == actor,
+                CommitPushProvenance.commit_sha.in_(chunk),
+            )
+        ).all()
+        existing.update(rows)
+    # Flush pending outer-transaction updates (e.g. upsert_pr_from_rest head_sha) before opening
+    # savepoints so a concurrent IntegrityError rollback only discards the duplicate provenance row.
+    session.flush()
+    for commit_sha in unique_shas:
+        if commit_sha in existing:
+            continue
+        try:
+            with session.begin_nested():
+                session.add(
+                    CommitPushProvenance(
+                        repo_id=repo_id,
+                        commit_sha=commit_sha,
+                        pushed_by=actor,
+                    )
+                )
+                session.flush()
+        except IntegrityError:
+            pass
+
+
 def _payload_matches_org(payload: dict[str, Any], org: Organization) -> bool:
     """Verify repository owner or organization block matches the resolved installation org."""
     repo_data = payload.get("repository") or {}
@@ -437,9 +529,15 @@ def upsert_repo_from_payload(
     full_name = str(data["full_name"])
     name = str(data.get("name") or full_name.rsplit("/", 1)[-1])
     gh_id = data.get("id")
-    repo = session.scalar(select(Repo).where(Repo.full_name == full_name))
-    if repo is None and gh_id is not None:
-        repo = session.scalar(select(Repo).where(Repo.github_id == int(gh_id)))
+    incoming_gh_id = int(gh_id) if gh_id is not None else None
+    incoming_org_id = int(org_id) if org_id is not None else None
+
+    repo = resolve_repo_for_upsert(
+        session,
+        full_name=full_name,
+        incoming_github_id=incoming_gh_id,
+        incoming_org_id=incoming_org_id,
+    )
     pushed_raw = data.get("pushed_at")
     pushed_at: datetime | None = None
     if isinstance(pushed_raw, int | float):
@@ -457,12 +555,12 @@ def upsert_repo_from_payload(
         defaults = load_repo_defaults(
             session,
             github_org=inferred_org,
-            org_id=org_id,
+            org_id=incoming_org_id,
             allow_app_fallback=(not strict_multi),
         )
         repo = Repo(
-            org_id=org_id,
-            github_id=int(gh_id) if gh_id is not None else None,
+            org_id=incoming_org_id,
+            github_id=incoming_gh_id,
             full_name=full_name,
             name=name,
             default_branch=str(data.get("default_branch") or "main"),
@@ -476,10 +574,22 @@ def upsert_repo_from_payload(
         session.flush()
         return repo
 
-    if org_id is not None and repo.org_id is None:
-        repo.org_id = org_id
-    if gh_id is not None:
-        repo.github_id = int(gh_id)
+    if incoming_org_id is not None and repo.org_id is None:
+        repo.org_id = incoming_org_id
+    if incoming_gh_id is not None and repo.github_id is None:
+        repo.github_id = incoming_gh_id
+    if repo.full_name != full_name:
+        displace_stale_repo_full_name_collision(
+            session,
+            full_name=full_name,
+            incoming_github_id=(
+                incoming_gh_id if incoming_gh_id is not None else repo.github_id
+            ),
+            incoming_org_id=(
+                incoming_org_id if incoming_org_id is not None else repo.org_id
+            ),
+            exclude_repo_id=repo.id,
+        )
     repo.full_name = full_name
     repo.name = name
     if data.get("default_branch"):
@@ -981,6 +1091,213 @@ def _resolve_pr_head_sha(
     return pr, pr.head_sha if pr else None
 
 
+def _resolve_effective_github_app_id(session: Session, settings: Settings) -> int | None:
+    """Resolve the active GitHub App ID (env key path -> DB platform app -> env app ID)."""
+    if settings.github_app_id and settings.github_app_private_key_path:
+        return parse_integration_id(settings.github_app_id)
+    db_app = get_platform_github_app(session)
+    if db_app is not None and db_app.app_id is not None:
+        return parse_integration_id(str(db_app.app_id))
+    return parse_integration_id(settings.github_app_id)
+
+
+def _find_existing_repo_from_payload(
+    session: Session,
+    data: dict[str, Any],
+    *,
+    org_id: int | None = None,
+) -> Repo | None:
+    """Look up an existing `Repo` by immutable `github_id` first, then compatible `full_name`."""
+    full_name = str(data.get("full_name") or "").strip()
+    raw_gh_id = data.get("id")
+    incoming_gh_id: int | None = None
+    if raw_gh_id is not None and not isinstance(raw_gh_id, bool):
+        try:
+            incoming_gh_id = int(raw_gh_id)
+        except (TypeError, ValueError):
+            incoming_gh_id = None
+
+    if incoming_gh_id is not None:
+        by_gh_id = session.scalar(select(Repo).where(Repo.github_id == incoming_gh_id))
+        if by_gh_id is not None:
+            if org_id is not None and by_gh_id.org_id is not None and by_gh_id.org_id != org_id:
+                return None
+            return by_gh_id
+
+    if not full_name:
+        return None
+    matches = session.scalars(
+        select(Repo)
+        .where(func.lower(Repo.full_name) == full_name.lower())
+        .order_by(Repo.id.asc())
+    ).all()
+    for candidate in matches:
+        if org_id is not None and candidate.org_id is not None and candidate.org_id != org_id:
+            continue
+        if (
+            incoming_gh_id is not None
+            and candidate.github_id is not None
+            and int(candidate.github_id) != incoming_gh_id
+        ):
+            continue
+        return candidate
+    return None
+
+
+def _check_run_matches_app_id(run: dict[str, Any], expected_app_id: int | None) -> bool:
+    if expected_app_id is None:
+        return True
+    raw_app = run.get("app")
+    if not isinstance(raw_app, dict):
+        return False
+    raw_id = raw_app.get("id")
+    if raw_id is None or isinstance(raw_id, bool):
+        return False
+    try:
+        return int(raw_id) == expected_app_id
+    except (TypeError, ValueError):
+        return False
+
+
+def _check_run_id_key(run: dict[str, Any]) -> int:
+    raw_id = run.get("id")
+    if raw_id is None or isinstance(raw_id, bool):
+        return 0
+    try:
+        return int(raw_id)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _is_permanent_github_client_error(exc: Exception) -> bool:
+    """Return True for non-retryable GitHub 4xx responses (excluding 429 rate limits)."""
+    return (
+        isinstance(exc, httpx.HTTPStatusError)
+        and 400 <= exc.response.status_code < 500
+        and exc.response.status_code != 429
+    )
+
+
+def evaluate_merge_group_check(
+    gh: Any,
+    owner: str,
+    name: str,
+    head_ref: str,
+    *,
+    app_id: int | str | None = None,
+    session: Session | None = None,
+    repo_id: int | None = None,
+) -> tuple[str, str, str]:
+    """Return `(conclusion, title, summary)` for `Bisect Review` on a GitHub merge-queue commit.
+
+    GitHub re-runs required status checks on synthetic `gh-readonly-queue` merge commits.
+    Bisect does not re-review the merge commit: it verifies that the queued PR's live head SHA
+    has a completed, passing `Bisect Review` check (`success` or non-draft excluded-author
+    `skipped`) posted by this GitHub App and fails closed otherwise.
+    """
+    cleaned_ref = (head_ref or "").strip()
+    match = MERGE_GROUP_PR_RE.search(cleaned_ref)
+    if match is None:
+        safe_ref = re.sub(r"[`\r\n]+", " ", cleaned_ref).strip()[:120] or "(missing)"
+        return (
+            "failure",
+            "Unknown merge-queue entry",
+            f"Could not determine a queued PR number from `{safe_ref}`.",
+        )
+    pr_number = int(match.group(1))
+    if pr_number <= 0:
+        return (
+            "failure",
+            "Unknown merge-queue entry",
+            "Invalid pull request number in merge-queue ref.",
+        )
+
+    pr_data = gh.get_pull_request(owner, name, pr_number)
+    head_obj = pr_data.get("head") if isinstance(pr_data, dict) else None
+    pr_head_sha = str(head_obj.get("sha") or "").strip() if isinstance(head_obj, dict) else ""
+    if not pr_head_sha or pr_head_sha in ZERO_SHAS or not SHA_RE.match(pr_head_sha):
+        return (
+            "failure",
+            f"PR #{pr_number} has no head SHA",
+            f"Could not resolve a valid head commit SHA for `#{pr_number}`.",
+        )
+
+    expected_app_id = (
+        app_id
+        if isinstance(app_id, int) and not isinstance(app_id, bool) and app_id > 0
+        else parse_integration_id(str(app_id) if app_id is not None else None)
+    )
+    runs = gh.get_commit_check_runs(owner, name, pr_head_sha, check_name=CHECK_RUN_NAME)
+    ours = [
+        run
+        for run in (runs or [])
+        if isinstance(run, dict)
+        and run.get("name") == CHECK_RUN_NAME
+        and _check_run_matches_app_id(run, expected_app_id)
+    ]
+    latest = max(ours, key=_check_run_id_key, default=None)
+    if latest is None:
+        return (
+            "failure",
+            f"PR #{pr_number} has no passing {CHECK_RUN_NAME}",
+            f"`{CHECK_RUN_NAME}` on `{pr_head_sha[:7]}` is missing (strict 5/5 requires `success` or `skipped`).",
+        )
+
+    latest_status = str(latest.get("status") or "").strip().lower()
+    latest_conclusion = str(latest.get("conclusion") or "").strip().lower()
+    if (
+        latest_status == "completed"
+        and latest_conclusion in STRICT_MERGE_GROUP_PASSING_CONCLUSIONS
+    ):
+        if latest_conclusion == "skipped":
+            output = latest.get("output")
+            out_title = str(output.get("title") or "").strip().lower() if isinstance(output, dict) else ""
+            is_draft = isinstance(pr_data, dict) and bool(pr_data.get("draft"))
+            if is_draft or not out_title.startswith("skipped (excluded author"):
+                return (
+                    "failure",
+                    f"PR #{pr_number} {CHECK_RUN_NAME} was skipped (not excluded author)",
+                    f"`{CHECK_RUN_NAME}` on `{pr_head_sha[:7]}` concluded `skipped` without an "
+                    "excluded-author exemption; wait for a completed 5/5 review before merging.",
+                )
+        if session is not None and repo_id is not None:
+            has_active_review = (
+                session.scalar(
+                    select(ReviewJob.id)
+                    .where(
+                        ReviewJob.repo_id == repo_id,
+                        ReviewJob.pr_number == pr_number,
+                        ReviewJob.head_sha == pr_head_sha,
+                        ReviewJob.shadow_mode.is_(False),
+                        ReviewJob.trigger_type.notin_(tuple(NON_REVIEW_TRIGGER_TYPES)),
+                        ReviewJob.status.in_(("queued", "running")),
+                    )
+                    .limit(1)
+                )
+                is not None
+            )
+            if has_active_review:
+                return (
+                    "failure",
+                    f"PR #{pr_number} {CHECK_RUN_NAME} is still in progress",
+                    f"A `{CHECK_RUN_NAME}` job for `{pr_head_sha[:7]}` is still queued or running.",
+                )
+        return (
+            "success",
+            f"PR #{pr_number} passed {CHECK_RUN_NAME}",
+            f"Verified from `{CHECK_RUN_NAME}` on `{pr_head_sha[:7]}` ({latest_conclusion}).",
+        )
+
+    raw_state = latest_conclusion or latest_status or "missing"
+    safe_state = re.sub(r"[^a-zA-Z0-9_-]+", "", raw_state) or "unknown"
+    return (
+        "failure",
+        f"PR #{pr_number} has no passing {CHECK_RUN_NAME}",
+        f"`{CHECK_RUN_NAME}` on `{pr_head_sha[:7]}` is `{safe_state}` "
+        "(strict 5/5 requires `success` or `skipped`).",
+    )
+
+
 def handle_github_webhook(
     session: Session,
     settings: Settings,
@@ -999,16 +1316,28 @@ def handle_github_webhook(
             enqueued_job_ids.append(int(job.id))
         return job
 
-    result = _handle_github_webhook_impl(
-        session,
-        settings,
-        event,
-        payload,
-        gh_factory=gh_factory,
-        delivery_id=delivery_id,
-        track_job=_track_job,
-        resolved_org_id=resolved_org_id,
-    )
+    try:
+        result = _handle_github_webhook_impl(
+            session,
+            settings,
+            event,
+            payload,
+            gh_factory=gh_factory,
+            delivery_id=delivery_id,
+            track_job=_track_job,
+            resolved_org_id=resolved_org_id,
+        )
+    except CrossOrgRepoConflictError as exc:
+        logger.warning(
+            "Ignoring webhook %s due to cross-org repository github_id conflict: %s",
+            event,
+            exc,
+        )
+        result = {
+            "status": "ignored",
+            "event": event,
+            "reason": "repo_org_mismatch",
+        }
     result.setdefault("enqueued_job_ids", enqueued_job_ids)
     result.setdefault("org_id", resolved_org_id[0])
     return result
@@ -1060,12 +1389,57 @@ def _handle_github_webhook_impl(
         if next_status is None:
             return {"status": "ignored", "event": event, "action": action}
 
+        inst_id_int = int(inst_id_raw) if inst_id_raw is not None else None
+        acct_id_int = int(acct_id_raw) if acct_id_raw is not None else None
+        if action != "created":
+            existing_org: Organization | None = None
+            if inst_id_int is not None:
+                existing_org = session.scalar(
+                    select(Organization).where(Organization.installation_id == inst_id_int)
+                )
+            if existing_org is None and acct_id_int is not None:
+                existing_org = session.scalar(
+                    select(Organization).where(Organization.github_account_id == acct_id_int)
+                )
+            if existing_org is None:
+                existing_org = session.scalar(
+                    select(Organization).where(
+                        func.lower(Organization.github_login) == acct_login.lower()
+                    )
+                )
+            if existing_org is not None:
+                existing_status = (existing_org.installation_status or "").strip().lower()
+                if action != "deleted" and existing_status == "uninstalled":
+                    return {
+                        "status": "ignored",
+                        "event": event,
+                        "action": action,
+                        "reason": "installation_uninstalled",
+                        "org_id": existing_org.id,
+                        "org": existing_org.github_login,
+                        "installation_status": existing_org.installation_status,
+                    }
+                if (
+                    inst_id_int is not None
+                    and existing_org.installation_id is not None
+                    and int(existing_org.installation_id) != inst_id_int
+                ):
+                    return {
+                        "status": "ignored",
+                        "event": event,
+                        "action": action,
+                        "reason": "stale_installation_id",
+                        "org_id": existing_org.id,
+                        "org": existing_org.github_login,
+                        "installation_status": existing_org.installation_status,
+                    }
+
         org = upsert_org_from_installation(
             session,
-            github_account_id=int(acct_id_raw) if acct_id_raw is not None else None,
+            github_account_id=acct_id_int,
             github_login=acct_login,
             account_type=acct_type,
-            installation_id=int(inst_id_raw) if inst_id_raw is not None else None,
+            installation_id=inst_id_int,
             status=next_status,
             permissions=inst.get("permissions"),
             settings=settings,
@@ -1074,8 +1448,18 @@ def _handle_github_webhook_impl(
         if action == "created":
             for r_data in payload.get("repositories") or []:
                 if isinstance(r_data, dict) and r_data.get("full_name"):
-                    upsert_repo_from_payload(session, r_data, org_id=org.id, settings=settings)
-                    synced_repos += 1
+                    try:
+                        upsert_repo_from_payload(
+                            session, r_data, org_id=org.id, settings=settings
+                        )
+                        synced_repos += 1
+                    except CrossOrgRepoConflictError as exc:
+                        logger.warning(
+                            "Skipping cross-org conflicting repo %s during installation.created for org %s: %s",
+                            r_data.get("full_name"),
+                            org.github_login,
+                            exc,
+                        )
             sender = payload.get("sender")
             if isinstance(sender, dict) and sender.get("login"):
                 sender_user = upsert_user_from_payload(
@@ -1085,7 +1469,35 @@ def _handle_github_webhook_impl(
                     upsert_org_membership(
                         session, org_id=org.id, user_id=sender_user.id, role="admin"
                     )
-        return {
+        revoked_tokens = 0
+        if action == "deleted":
+            now_ts = datetime.now(UTC)
+            strict_multi = is_multi_org_strict(session, settings)
+            tok_org_cond = (
+                McpToken.org_id == org.id
+                if strict_multi
+                else or_(McpToken.org_id == org.id, McpToken.org_id.is_(None))
+            )
+            code_org_cond = (
+                McpSetupCode.org_id == org.id
+                if strict_multi
+                else or_(McpSetupCode.org_id == org.id, McpSetupCode.org_id.is_(None))
+            )
+            revoked_res = session.execute(
+                update(McpToken)
+                .where(tok_org_cond, McpToken.revoked_at.is_(None))
+                .values(revoked_at=now_ts)
+            )
+            revoked_tokens = int(revoked_res.rowcount or 0)
+            session.execute(
+                update(McpSetupCode)
+                .where(code_org_cond, McpSetupCode.consumed_at.is_(None))
+                .values(consumed_at=now_ts)
+            )
+            session.execute(delete(OrgMembership).where(OrgMembership.org_id == org.id))
+            session.flush()
+            clear_org_role_cache()
+        res: dict[str, Any] = {
             "status": "ok",
             "event": event,
             "action": action,
@@ -1094,6 +1506,9 @@ def _handle_github_webhook_impl(
             "installation_status": org.installation_status,
             "repos_synced": synced_repos,
         }
+        if action == "deleted":
+            res["mcp_tokens_revoked"] = revoked_tokens
+        return res
 
     if event == "installation_repositories":
         inst = payload.get("installation") or {}
@@ -1126,8 +1541,16 @@ def _handle_github_webhook_impl(
         added_count = 0
         for r_data in payload.get("repositories_added") or []:
             if isinstance(r_data, dict) and r_data.get("full_name"):
-                upsert_repo_from_payload(session, r_data, org_id=org.id, settings=settings)
-                added_count += 1
+                try:
+                    upsert_repo_from_payload(session, r_data, org_id=org.id, settings=settings)
+                    added_count += 1
+                except CrossOrgRepoConflictError as exc:
+                    logger.warning(
+                        "Skipping cross-org conflicting repo %s during installation_repositories for org %s: %s",
+                        r_data.get("full_name"),
+                        org.github_login,
+                        exc,
+                    )
 
         removed_count = 0
         for r_data in payload.get("repositories_removed") or []:
@@ -1136,10 +1559,18 @@ def _handle_github_webhook_impl(
             r_full = str(r_data.get("full_name") or "").strip()
             r_gh_id = r_data.get("id")
             repo_row: Repo | None = None
-            if r_full:
-                repo_row = session.scalar(select(Repo).where(Repo.full_name == r_full))
-            if repo_row is None and r_gh_id is not None:
+            if r_gh_id is not None:
                 repo_row = session.scalar(select(Repo).where(Repo.github_id == int(r_gh_id)))
+            if repo_row is None and r_full:
+                stmt = select(Repo).where(
+                    func.lower(Repo.full_name) == r_full.lower(),
+                    (Repo.org_id == org.id) | Repo.org_id.is_(None),
+                )
+                if r_gh_id is not None:
+                    stmt = stmt.where(
+                        (Repo.github_id == int(r_gh_id)) | Repo.github_id.is_(None)
+                    )
+                repo_row = session.scalar(stmt)
             if repo_row is not None and (repo_row.org_id is None or repo_row.org_id == org.id):
                 repo_row.reviews_enabled = False
                 repo_row.kb_enabled = False
@@ -1183,8 +1614,29 @@ def _handle_github_webhook_impl(
             and has_configured_github_app(settings, db=session)
         ):
             _org_inst_id = active_org.installation_id
+            _repo_payload = payload.get("repository")
+            _webhook_repo_name = (
+                str(_repo_payload.get("name") or _repo_payload.get("full_name") or "").strip()
+                if isinstance(_repo_payload, dict)
+                and event
+                not in (
+                    "installation",
+                    "installation_repositories",
+                    "organization",
+                    "member",
+                    "membership",
+                    "team",
+                )
+                else ""
+            )
+            _webhook_repos = [_webhook_repo_name] if _webhook_repo_name else None
             gh_factory = lambda: create_github_client(  # noqa: E731
-                settings, installation_id=_org_inst_id, db=session, timeout=5.0, max_retries=0
+                settings,
+                installation_id=_org_inst_id,
+                repositories=_webhook_repos,
+                db=session,
+                timeout=5.0,
+                max_retries=0,
             )
     else:
         if settings.deployment_mode == "saas":
@@ -1277,11 +1729,21 @@ def _handle_github_webhook_impl(
             }
         if action == "member_removed":
             gh_id = user_data.get("id")
-            existing = session.scalar(
-                select(GitHubUser).where(func.lower(GitHubUser.login) == str(login).lower())
-            )
-            if existing is None and gh_id is not None:
-                existing = session.scalar(select(GitHubUser).where(GitHubUser.github_id == int(gh_id)))
+            existing: GitHubUser | None = None
+            if gh_id is not None:
+                existing = session.scalar(
+                    select(GitHubUser).where(GitHubUser.github_id == int(gh_id))
+                )
+            if existing is None:
+                by_login = session.scalar(
+                    select(GitHubUser).where(func.lower(GitHubUser.login) == str(login).lower())
+                )
+                if by_login is not None and (
+                    gh_id is None
+                    or by_login.github_id is None
+                    or int(by_login.github_id) == int(gh_id)
+                ):
+                    existing = by_login
             revoked_tokens = revoke_user_mcp_credentials(
                 session,
                 str(login),
@@ -1384,6 +1846,20 @@ def _handle_github_webhook_impl(
         repo = upsert_repo_from_payload(session, repo_data, org_id=active_org_id, settings=settings)
         after_sha = str(payload.get("after") or "")
         ref = str(payload.get("ref") or "")
+        webhook_sender = str((payload.get("sender") or {}).get("login") or "").strip()
+        if ref.startswith("refs/heads/") and webhook_sender:
+            pushed_shas: list[str] = []
+            raw_commits = payload.get("commits")
+            if isinstance(raw_commits, list):
+                for entry in raw_commits:
+                    if isinstance(entry, dict):
+                        cid = str(entry.get("id") or "").strip()
+                        if cid and cid not in ZERO_SHAS and cid not in pushed_shas:
+                            pushed_shas.append(cid)
+            if after_sha and after_sha not in ZERO_SHAS and after_sha not in pushed_shas:
+                pushed_shas.append(after_sha)
+            if pushed_shas:
+                _record_commit_push_provenance(session, repo.id, pushed_shas, webhook_sender)
         if (
             repo.kb_enabled
             and ref == f"refs/heads/{repo.default_branch}"
@@ -1432,6 +1908,10 @@ def _handle_github_webhook_impl(
                     reconcile_job_id = rec_job.id if rec_job is not None else None
         superseded = 0
         dismissed_approvals = 0
+        if action in ("opened", "synchronize") and pr.head_sha:
+            webhook_sender = str((payload.get("sender") or {}).get("login") or "").strip()
+            if webhook_sender:
+                _record_commit_push_provenance(session, repo.id, [pr.head_sha], webhook_sender)
         if action == "synchronize" and pr.head_sha:
             superseded = supersede_queued_jobs(
                 session, repo_id=repo.id, pr_number=pr.number, keep_head_sha=pr.head_sha
@@ -1477,6 +1957,7 @@ def _handle_github_webhook_impl(
             reviews_enabled=repo.reviews_enabled,
             trigger_mode=trigger_mode,
             auto_merge_enabled=repo.auto_merge_enabled,
+            auto_approve_on_5=repo.auto_approve_on_5,
         )
         is_pr_head_action = action in ("opened", "reopened", "ready_for_review", "synchronize")
         paused_authors = load_paused_authors(
@@ -1617,7 +2098,7 @@ def _handle_github_webhook_impl(
                     title=skip_title,
                     summary=skip_summary,
                 )
-            elif trigger_mode == "mention" and repo.auto_merge_enabled:
+            elif trigger_mode == "mention" and (repo.auto_merge_enabled or repo.auto_approve_on_5):
                 has_completed_or_active = (
                     session.scalar(
                         select(BotReviewRun.id)
@@ -1932,6 +2413,7 @@ def _handle_github_webhook_impl(
                                     reviews_enabled=repo.reviews_enabled,
                                     trigger_mode=repo.trigger_mode,
                                     auto_merge_enabled=repo.auto_merge_enabled,
+                                    auto_approve_on_5=repo.auto_approve_on_5,
                                 )
                             ):
                                 _post_webhook_check_run_safely(
@@ -1972,6 +2454,7 @@ def _handle_github_webhook_impl(
                                     reviews_enabled=repo.reviews_enabled,
                                     trigger_mode=repo.trigger_mode,
                                     auto_merge_enabled=repo.auto_merge_enabled,
+                                    auto_approve_on_5=repo.auto_approve_on_5,
                                 )
                             ):
                                 cr_id = _post_webhook_check_run_safely(
@@ -2107,6 +2590,7 @@ def _handle_github_webhook_impl(
                     reviews_enabled=repo.reviews_enabled,
                     trigger_mode=repo.trigger_mode,
                     auto_merge_enabled=repo.auto_merge_enabled,
+                    auto_approve_on_5=repo.auto_approve_on_5,
                 )
             ):
                 _post_webhook_check_run_safely(
@@ -2209,6 +2693,7 @@ def _handle_github_webhook_impl(
                 reviews_enabled=repo.reviews_enabled,
                 trigger_mode=repo.trigger_mode,
                 auto_merge_enabled=repo.auto_merge_enabled,
+                auto_approve_on_5=repo.auto_approve_on_5,
             )
         ):
             cr_id = _post_webhook_check_run_safely(
@@ -2462,6 +2947,129 @@ def _handle_github_webhook_impl(
             "repo": repo.full_name,
             "pr_number": pr_match.number,
             "job_id": job.id if job else None,
+        }
+
+    if event == "merge_group":
+        if action != "checks_requested":
+            return {
+                "status": "ignored",
+                "event": event,
+                "action": action,
+                "reason": "not_checks_requested",
+            }
+        repo_data = payload.get("repository")
+        group = payload.get("merge_group")
+        if not isinstance(repo_data, dict) or not repo_data.get("full_name"):
+            return {"status": "ignored", "event": event, "reason": "missing_repository"}
+        if not isinstance(group, dict):
+            return {"status": "ignored", "event": event, "reason": "missing_merge_group"}
+        group_head_sha = str(group.get("head_sha") or "").strip()
+        if not group_head_sha or group_head_sha in ZERO_SHAS or not SHA_RE.match(group_head_sha):
+            return {"status": "ignored", "event": event, "reason": "missing_head_sha"}
+
+        repo = _find_existing_repo_from_payload(session, repo_data, org_id=active_org_id)
+        if repo is None:
+            return {"status": "ignored", "event": event, "reason": "unknown_repo"}
+        if not repo.reviews_enabled or repo.is_archived:
+            return {"status": "ignored", "event": event, "reason": "reviews_disabled"}
+        strict_5_gated = is_repo_strict_5_gated(
+            reviews_enabled=repo.reviews_enabled,
+            trigger_mode=repo.trigger_mode,
+            auto_merge_enabled=repo.auto_merge_enabled,
+            auto_approve_on_5=repo.auto_approve_on_5,
+        )
+        if not strict_5_gated:
+            return {"status": "ignored", "event": event, "reason": "not_strict_5_gated"}
+        if gh_factory is None:
+            return {"status": "ignored", "event": event, "reason": "no_github_client"}
+        if "/" not in repo.full_name:
+            return {"status": "ignored", "event": event, "reason": "invalid_repo_name"}
+
+        owner, name = repo.full_name.split("/", 1)
+        head_ref = str(group.get("head_ref") or "").strip()
+        base_sha = str(group.get("base_sha") or "").strip()
+        expected_app_id = _resolve_effective_github_app_id(session, settings)
+        conclusion = "failure"
+        title = "Bisect Review lookup failed"
+        summary = "Bisect could not verify the queued PR's `Bisect Review` check. See Bisect server logs."
+        check_run_id: int | None = None
+        check_run_posted = False
+        try:
+            with gh_factory() as gh:
+                if hasattr(gh, "set_request_policy"):
+                    gh.set_request_policy(timeout=5.0, max_retries=1)
+                try:
+                    conclusion, title, summary = evaluate_merge_group_check(
+                        gh,
+                        owner,
+                        name,
+                        head_ref,
+                        app_id=expected_app_id,
+                        session=session,
+                        repo_id=repo.id,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Merge-group check lookup failed for %s (%s, base=%s): %s",
+                        repo.full_name,
+                        head_ref or group_head_sha[:7],
+                        base_sha[:7] if base_sha else "?",
+                        exc,
+                    )
+                try:
+                    cr = gh.create_check_run(
+                        owner,
+                        name,
+                        name=CHECK_RUN_NAME,
+                        head_sha=group_head_sha,
+                        status="completed",
+                        conclusion=conclusion,
+                        title=title,
+                        summary=summary,
+                    )
+                    check_run_id = (
+                        int(cr["id"])
+                        if isinstance(cr, dict) and cr.get("id") is not None
+                        else None
+                    )
+                    check_run_posted = True
+                except Exception as exc:
+                    logger.warning(
+                        "Could not post merge-group check run on %s@%s: %s",
+                        repo.full_name,
+                        group_head_sha[:7],
+                        exc,
+                    )
+                    if not _is_permanent_github_client_error(exc):
+                        _release_webhook_delivery(session, delivery_id)
+                        raise HTTPException(
+                            status_code=503,
+                            detail="Transient GitHub API failure posting merge_group check run.",
+                        ) from exc
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "Could not initialize GitHub client for merge_group on %s@%s: %s",
+                repo.full_name,
+                group_head_sha[:7],
+                exc,
+            )
+            if not _is_permanent_github_client_error(exc):
+                _release_webhook_delivery(session, delivery_id)
+                raise HTTPException(
+                    status_code=503,
+                    detail="Transient GitHub API failure initializing merge_group client.",
+                ) from exc
+        return {
+            "status": "ok",
+            "event": event,
+            "action": action,
+            "repo": repo.full_name,
+            "head_sha": group_head_sha,
+            "conclusion": conclusion,
+            "check_run_id": check_run_id,
+            "check_run_posted": check_run_posted,
         }
 
     return {"status": "ignored", "event": event, "reason": "unhandled_event"}

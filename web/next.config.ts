@@ -27,11 +27,10 @@ function resolvePackageDir(
 }
 
 /**
- * `/internal/validate-mermaid` loads `mermaid/dist/mermaid.core.mjs` and
- * `dompurify/dist/purify.es.mjs` dynamically inside an `eval: true` worker_threads
- * Worker, so Next.js's static file tracer skips them. Walk Mermaid's runtime
- * dependency graph and include its headless ESM core bundle + transitive deps in
- * standalone output (excluding massive browser UMD/IIFE bundles and sourcemaps).
+ * `/internal/validate-mermaid` loads `mermaid/dist/mermaid.core.mjs` dynamically inside
+ * an `eval: true` worker_threads Worker, so Next.js's static file tracer skips it. Walk
+ * Mermaid's runtime dependency graph and include its headless ESM core modules +
+ * transitive deps in standalone output (excluding massive browser UMD/IIFE bundles).
  */
 function resolveMermaidTracingIncludes(): string[] {
   const candidateRoots = Array.from(
@@ -48,10 +47,14 @@ function resolveMermaidTracingIncludes(): string[] {
   const baseIncludes = [
     "./node_modules/mermaid/package.json",
     "./node_modules/mermaid/dist/mermaid.core.mjs",
+    "./node_modules/mermaid/dist/index.js",
+    "./node_modules/mermaid/dist/layout-parts.js",
+    "./node_modules/mermaid/dist/version.js",
+    "./node_modules/mermaid/dist/generated/**/*.js",
+    "./node_modules/mermaid/dist/ascii/**/*.js",
+    "./node_modules/mermaid/dist/font-table/**/*.js",
+    "./node_modules/mermaid/dist/fonts/**/*.{js,json}",
     "./node_modules/mermaid/dist/chunks/mermaid.core/**/*.mjs",
-    "./node_modules/dompurify/package.json",
-    "./node_modules/dompurify/dist/purify.es.mjs",
-    "./node_modules/dompurify/dist/purify.cjs.js",
   ];
 
   if (!webRoot) {

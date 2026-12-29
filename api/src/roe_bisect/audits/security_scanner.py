@@ -15,6 +15,7 @@ from urllib.parse import quote
 
 import httpx
 
+from roe_bisect.audits.attack_surface import build_attack_surface_inventory
 from roe_bisect.audits.github_signals import (
     fetch_code_scanning_alerts,
     fetch_dependabot_alerts,
@@ -29,7 +30,12 @@ from roe_bisect.audits.schemas import (
     make_audit_fingerprint,
 )
 from roe_bisect.github_client import GitHubClient
-from roe_bisect.reviewer.prechecks import BUNDLED_SEMGREP_RULES, check_semgrep
+from roe_bisect.reviewer.prechecks import (
+    BUNDLED_SEMGREP_RULES,
+    SEMGREP_EXTENSIONS,
+    check_semgrep,
+    resolve_sast_binary,
+)
 from roe_bisect.reviewer.routing import is_non_test_code_path
 from roe_bisect.reviewer.worktree import _sanitized_env
 
@@ -624,6 +630,15 @@ def query_osv_vulnerabilities(
             client.close()
 
 
+def is_version_only_outdated_candidate(cand: AuditCandidate) -> bool:
+    """Return True for registry version/deprecation drift without a known CVE/advisory."""
+    return (
+        cand.category == "dep_outdated"
+        and cand.source == "registry"
+        and not cand.advisory_ids
+    )
+
+
 def check_major_outdated_dependencies(
     deps: list[DependencyRecord],
     *,
@@ -631,7 +646,12 @@ def check_major_outdated_dependencies(
     timeout: float = 10.0,
     max_checks: int = 250,
 ) -> tuple[list[AuditCandidate], bool]:
-    """Flag direct dependencies that are at least one MAJOR version behind latest stable. Returns `(items, complete)`."""
+    """Flag direct dependencies that are at least one MAJOR version behind latest stable as P2 informational.
+
+    Version-only lag without a known CVE/vulnerability/advisory is always capped at `P2` so it
+    never creates high-priority P0/P1 noise duplicating dependency trackers.
+    Returns `(items, complete)`.
+    """
     # Only check direct dependencies (avoid transitive noise); cap to keep scans fast.
     direct = [
         d
@@ -729,8 +749,10 @@ def check_major_outdated_dependencies(
         else:
             major_lag = max(0, (lat_sem[0] - cur_sem[0]) if (cur_sem and lat_sem) else 0)
 
-        severity: AuditSeverity = "P1" if (is_deprecated or major_lag >= 2) else "P2"
-        risk: AuditRisk = "high" if major_lag >= 2 else "medium"
+        # Version-only major lag or upstream deprecation without a known CVE/advisory
+        # must never be emitted as P0/P1 security noise. Real CVEs are reported via `dep_vuln`.
+        severity: AuditSeverity = "P2"
+        risk: AuditRisk = "medium" if is_deprecated else "low"
         title = (
             f"Deprecated package: {dep.name} ({dep.version})"
             if is_deprecated
@@ -986,53 +1008,319 @@ def scan_committed_secrets(worktree_root: Path, tracked_files: list[str]) -> lis
     return candidates
 
 
-def run_whole_repo_semgrep(
+def run_whole_repo_semgrep_chunked(
     worktree_root: Path,
     tracked_files: list[str],
     *,
     semgrep_bin: str = "semgrep",
+    opengrep_bin: str = "opengrep",
     extra_configs: tuple[str, ...] = (),
-    timeout: float = 45.0,
-) -> list[AuditCandidate]:
-    """Run bundled core + audit Semgrep rules across tracked non-test source files."""
+    timeout_per_chunk: float = 45.0,
+    total_timeout: float = 180.0,
+    chunk_size: int = 200,
+) -> tuple[list[AuditCandidate], bool, str]:
+    """Run bundled core + audit Opengrep/Semgrep rules across ALL tracked non-test files in chunks.
+
+    Removes the legacy 250-file truncation cap while keeping per-chunk and overall wall-clock bounds.
+    Returns `(candidates, complete, engine_name)`.
+    """
+    import time
+
+    resolved_bin, engine_name = resolve_sast_binary(semgrep_bin, opengrep_bin)
+    if not resolved_bin:
+        return [], False, engine_name
+
     configs: list[str] = []
     if AUDIT_SEMGREP_RULES.is_file():
         configs.append(str(AUDIT_SEMGREP_RULES))
     configs.extend(extra_configs)
 
-    warnings = check_semgrep(
+    eligible: list[str] = []
+    for rel in tracked_files:
+        if not is_non_test_code_path(rel):
+            continue
+        p = Path(rel)
+        if p.suffix.lower() not in SEMGREP_EXTENSIONS and p.name != "Dockerfile":
+            continue
+        eligible.append(rel)
+
+    if not eligible:
+        return [], True, engine_name
+
+    started = time.monotonic()
+    candidates: list[AuditCandidate] = []
+    seen_fps: set[str] = set()
+    complete = True
+
+    for offset in range(0, len(eligible), max(25, chunk_size)):
+        elapsed = time.monotonic() - started
+        remaining = total_timeout - elapsed
+        if remaining < 5.0:
+            complete = False
+            break
+        chunk = eligible[offset : offset + max(25, chunk_size)]
+        chunk_status: list[str] = []
+        warnings = check_semgrep(
+            worktree_root,
+            chunk,
+            semgrep_bin=resolved_bin,
+            opengrep_bin="",
+            extra_configs=configs,
+            hunk_map=None,
+            timeout=min(timeout_per_chunk, remaining),
+            max_files=None,
+            max_warnings=200,
+            status_out=chunk_status,
+        )
+        if chunk_status and chunk_status[-1] != "ok":
+            complete = False
+        for w in warnings:
+            fp = make_audit_fingerprint("sast", w.path, w.code, str(w.line))
+            if fp in seen_fps:
+                continue
+            seen_fps.add(fp)
+            combined_text = f"{w.title} {w.detail}"
+            cwe_matches = re.findall(r"CWE-\d+", combined_text)
+            asvs_matches = re.findall(r"ASVS-(V\d+(?:\.\d+)*)", combined_text)
+            asvs_id = asvs_matches[0] if asvs_matches else None
+            candidates.append(
+                AuditCandidate(
+                    audit_kind="security",
+                    fingerprint=fp,
+                    category="sast",
+                    action_type="patch",
+                    severity=w.severity,
+                    risk_level="medium" if w.severity == "P1" else "low",
+                    reachability="needs_review",
+                    verification_status="static_only",
+                    asvs_id=asvs_id,
+                    source=engine_name,
+                    title=w.title,
+                    summary=w.detail,
+                    path=w.path,
+                    start_line=w.line,
+                    end_line=w.line,
+                    advisory_ids=sorted(set(cwe_matches)),
+                    evidence={"semgrep_rule": w.code, "sast_engine": engine_name},
+                )
+            )
+    return candidates, complete, engine_name
+
+
+def run_whole_repo_semgrep(
+    worktree_root: Path,
+    tracked_files: list[str],
+    *,
+    semgrep_bin: str = "semgrep",
+    opengrep_bin: str = "opengrep",
+    extra_configs: tuple[str, ...] = (),
+    timeout: float = 45.0,
+) -> list[AuditCandidate]:
+    """Run bundled core + audit Opengrep/Semgrep rules across all tracked non-test source files."""
+    candidates, _complete, _engine = run_whole_repo_semgrep_chunked(
         worktree_root,
         tracked_files,
         semgrep_bin=semgrep_bin,
-        extra_configs=configs,
-        hunk_map=None,
-        timeout=timeout,
-        max_files=250,
+        opengrep_bin=opengrep_bin,
+        extra_configs=extra_configs,
+        timeout_per_chunk=timeout,
     )
-    candidates: list[AuditCandidate] = []
-    for w in warnings:
-        fp = make_audit_fingerprint("sast", w.path, w.code, str(w.line))
-        cwe_matches = re.findall(r"CWE-\d+", f"{w.title} {w.detail}")
-        candidates.append(
-            AuditCandidate(
-                audit_kind="security",
-                fingerprint=fp,
-                category="sast",
-                action_type="patch",
-                severity=w.severity,
-                risk_level="medium" if w.severity == "P1" else "low",
-                reachability="needs_review",
-                source="semgrep",
-                title=w.title,
-                summary=w.detail,
-                path=w.path,
-                start_line=w.line,
-                end_line=w.line,
-                advisory_ids=sorted(set(cwe_matches)),
-                evidence={"semgrep_rule": w.code},
-            )
-        )
     return candidates
+
+
+def run_gitleaks_scan(
+    worktree_root: Path,
+    *,
+    gitleaks_bin: str = "gitleaks",
+    timeout: float = 45.0,
+) -> tuple[list[AuditCandidate], str]:
+    """Run offline Gitleaks secret detection (`--no-git`) when binary is available.
+
+    Returns `(candidates, status)` where status is `'ok' | 'unavailable' | 'error'`.
+    """
+    resolved = shutil.which((gitleaks_bin or "").strip() or "gitleaks")
+    if not resolved:
+        return [], "unavailable"
+    import tempfile
+
+    report_fd, report_path_str = tempfile.mkstemp(prefix="bisect-gitleaks-", suffix=".json")
+    report_path = Path(report_path_str)
+    try:
+        import os
+
+        os.close(report_fd)
+        proc = subprocess.run(
+            [
+                resolved,
+                "detect",
+                "--source",
+                str(worktree_root.resolve()),
+                "--no-git",
+                "--report-format",
+                "json",
+                "--report-path",
+                str(report_path),
+                "--exit-code",
+                "0",
+                "--no-banner",
+            ],
+            cwd=worktree_root,
+            env=_sanitized_env(),
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=max(5.0, timeout),
+            check=False,
+        )
+        if proc.returncode not in (0, 1) or not report_path.is_file():
+            return [], "error"
+        raw = report_path.read_text(encoding="utf-8", errors="replace").strip()
+        if not raw:
+            return [], "ok"
+        items = json.loads(raw)
+        if not isinstance(items, list):
+            return [], "ok"
+        root = worktree_root.resolve()
+        out: list[AuditCandidate] = []
+        for entry in items[:80]:
+            if not isinstance(entry, dict):
+                continue
+            file_raw = str(entry.get("File") or "").strip()
+            if not file_raw:
+                continue
+            cand_p = Path(file_raw)
+            try:
+                rel = str((cand_p.resolve() if cand_p.is_absolute() else (root / cand_p).resolve()).relative_to(root))
+            except ValueError:
+                rel = file_raw.lstrip("/")
+            if not is_non_test_code_path(rel):
+                continue
+            line_no = int(entry.get("StartLine") or 1)
+            rule_id = str(entry.get("RuleID") or "secret")
+            desc = str(entry.get("Description") or rule_id)
+            fp = make_audit_fingerprint("gitleaks", rel, rule_id, str(line_no))
+            out.append(
+                AuditCandidate(
+                    audit_kind="security",
+                    fingerprint=fp,
+                    category="secret",
+                    action_type="rotate_secret",
+                    severity="P0",
+                    risk_level="high",
+                    reachability="reachable",
+                    sensitivity="restricted",
+                    verification_status="static_only",
+                    asvs_id="V14.3.1",
+                    source="gitleaks",
+                    title=f"Gitleaks: {desc} ({Path(rel).name}:{line_no})",
+                    summary=(
+                        f"Gitleaks rule `{rule_id}` matched potential secret material at `{rel}:{line_no}`. "
+                        "Never store credentials in source; revoke/rotate immediately if live."
+                    ),
+                    path=rel,
+                    start_line=line_no,
+                    end_line=line_no,
+                    advisory_ids=["CWE-798", "ASVS-V14.3.1"],
+                    evidence={"rule_id": rule_id},
+                )
+            )
+        return out, "ok"
+    except Exception as exc:
+        logger.warning("Gitleaks scan failed (%s).", type(exc).__name__)
+        return [], "error"
+    finally:
+        try:
+            report_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def run_trivy_config_scan(
+    worktree_root: Path,
+    *,
+    trivy_bin: str = "trivy",
+    timeout: float = 60.0,
+) -> tuple[list[AuditCandidate], str]:
+    """Run offline Trivy IaC/misconfiguration scan (`trivy config`) when binary is available.
+
+    Returns `(candidates, status)` where status is `'ok' | 'unavailable' | 'error'`.
+    """
+    resolved = shutil.which((trivy_bin or "").strip() or "trivy")
+    if not resolved:
+        return [], "unavailable"
+    try:
+        proc = subprocess.run(
+            [
+                resolved,
+                "config",
+                "--format",
+                "json",
+                "--quiet",
+                "--severity",
+                "HIGH,CRITICAL",
+                str(worktree_root.resolve()),
+            ],
+            cwd=worktree_root,
+            env=_sanitized_env(),
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=max(5.0, timeout),
+            check=False,
+        )
+        if proc.returncode not in (0, 1) or not proc.stdout.strip():
+            return [], "error"
+        payload = json.loads(proc.stdout)
+        results = payload.get("Results") if isinstance(payload, dict) else None
+        if not isinstance(results, list):
+            return [], "ok"
+        out: list[AuditCandidate] = []
+        for res in results:
+            if not isinstance(res, dict):
+                continue
+            target = str(res.get("Target") or "").strip().lstrip("/")
+            for mis in (res.get("Misconfigurations") or [])[:40]:
+                if not isinstance(mis, dict) or str(mis.get("Status") or "").upper() == "PASS":
+                    continue
+                mid = str(mis.get("ID") or mis.get("AVDID") or "trivy-iac")
+                title = str(mis.get("Title") or mid)[:180]
+                desc = str(mis.get("Message") or mis.get("Description") or title)[:1000]
+                raw_sev = str(mis.get("Severity") or "HIGH")
+                sev = _cvss_to_severity(None, raw_sev)
+                meta = mis.get("CauseMetadata") or {}
+                start_line = meta.get("StartLine")
+                end_line = meta.get("EndLine") or start_line
+                fp = make_audit_fingerprint("trivy_iac", target, mid, str(start_line or 0))
+                out.append(
+                    AuditCandidate(
+                        audit_kind="security",
+                        fingerprint=fp,
+                        category="iac_misconfig",
+                        action_type="patch",
+                        severity=sev,
+                        risk_level="high" if sev == "P0" else "medium",
+                        reachability="reachable",
+                        sensitivity="restricted",
+                        verification_status="static_only",
+                        asvs_id="V13.1.1",
+                        source="trivy",
+                        title=f"IaC ({mid}): {title}",
+                        summary=desc,
+                        path=target,
+                        start_line=int(start_line) if isinstance(start_line, int) else None,
+                        end_line=int(end_line) if isinstance(end_line, int) else None,
+                        advisory_ids=[mid, "ASVS-V13.1.1"],
+                        evidence={
+                            "playbook": "iac_misconfig",
+                            "trivy_id": mid,
+                            "resolution": str(mis.get("Resolution") or "")[:500],
+                        },
+                    )
+                )
+        return out[:80], "ok"
+    except Exception as exc:
+        logger.warning("Trivy IaC scan failed (%s).", type(exc).__name__)
+        return [], "error"
 
 
 def _dependabot_ecosystem(raw: str | None) -> str:
@@ -1059,6 +1347,9 @@ def run_deterministic_security_scan(
     gh: GitHubClient | None = None,
     enable_semgrep: bool = True,
     semgrep_bin: str = "semgrep",
+    opengrep_bin: str = "opengrep",
+    gitleaks_bin: str = "gitleaks",
+    trivy_bin: str = "trivy",
     semgrep_configs: tuple[str, ...] = (),
     query_external_apis: bool = True,
     http_client: httpx.Client | None = None,
@@ -1289,20 +1580,47 @@ def run_deterministic_security_scan(
     for c in outdated_candidates:
         c.remediation.setdefault("verify_commands", verify_commands)
 
-    # 4. Dockerfiles, GitHub Actions security, committed secrets, whole-repo Semgrep SAST
+    # 4. Dockerfiles, GitHub Actions security, committed secrets, Attack-Surface Cartographer,
+    #    whole-repo chunked Opengrep/Semgrep SAST, and optional Gitleaks/Trivy CLI scanners
     config_candidates = scan_dockerfiles_and_workflows(worktree_root, tracked)
     secret_candidates = scan_committed_secrets(worktree_root, tracked)
-    if enable_semgrep and shutil.which(semgrep_bin):
-        sast_candidates = run_whole_repo_semgrep(
+    attack_surface = build_attack_surface_inventory(worktree_root, tracked)
+    gitleaks_candidates, gitleaks_status = run_gitleaks_scan(
+        worktree_root, gitleaks_bin=gitleaks_bin
+    )
+    if gitleaks_status != "ok":
+        incomplete_sources.add("gitleaks")
+    trivy_candidates, trivy_status = run_trivy_config_scan(
+        worktree_root, trivy_bin=trivy_bin
+    )
+    if trivy_status != "ok":
+        incomplete_sources.add("trivy")
+
+    sast_engine = "semgrep"
+    if enable_semgrep:
+        sast_candidates, sast_complete, sast_engine = run_whole_repo_semgrep_chunked(
             worktree_root,
             tracked,
             semgrep_bin=semgrep_bin,
+            opengrep_bin=opengrep_bin,
             extra_configs=semgrep_configs,
         )
+        if not sast_complete:
+            incomplete_sources.add(sast_engine)
+            incomplete_sources.add("semgrep")
+            incomplete_sources.add("opengrep")
     else:
         sast_candidates = []
         incomplete_sources.add("semgrep")
-    for c in (*config_candidates, *secret_candidates, *sast_candidates):
+        incomplete_sources.add("opengrep")
+    for c in (
+        *config_candidates,
+        *secret_candidates,
+        *attack_surface.deterministic_candidates,
+        *gitleaks_candidates,
+        *trivy_candidates,
+        *sast_candidates,
+    ):
         c.remediation.setdefault("verify_commands", verify_commands)
 
     all_candidates = [
@@ -1311,6 +1629,9 @@ def run_deterministic_security_scan(
         *outdated_candidates,
         *config_candidates,
         *secret_candidates,
+        *attack_surface.deterministic_candidates,
+        *gitleaks_candidates,
+        *trivy_candidates,
         *sast_candidates,
     ]
     # Final dedup by fingerprint
@@ -1329,6 +1650,11 @@ def run_deterministic_security_scan(
         "sast_findings": sum(1 for c in deduped if c.category == "sast"),
         "secret_findings": sum(1 for c in deduped if c.category == "secret"),
         "ci_security_findings": sum(1 for c in deduped if c.category == "ci_security"),
+        "appsec_static_findings": len(attack_surface.deterministic_candidates) + len(trivy_candidates),
+        "sast_engine": sast_engine,
+        "gitleaks_status": gitleaks_status,
+        "trivy_status": trivy_status,
+        "attack_surface": attack_surface.to_summary_dict(),
         "dependabot_api_status": dependabot_status,
         "secret_scanning_status": secret_scanning_status,
         "code_scanning_status": code_scanning_status,
@@ -1339,4 +1665,5 @@ def run_deterministic_security_scan(
         metrics=metrics,
         verify_commands=verify_commands,
         dependencies_scanned=len(deps),
+        attack_surface=attack_surface,
     )

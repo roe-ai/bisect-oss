@@ -665,7 +665,9 @@ def test_migration_0027_single_head_upgrade_and_downgrade(
     try:
         scripts = ScriptDirectory.from_config(cfg)
         heads = scripts.get_heads()
-        assert heads == ["0027_installation_permissions"]
+        assert len(heads) == 1
+        rev = scripts.get_revision("0027_installation_permissions")
+        assert rev is not None and rev.down_revision == "0026_custom_domains"
 
         # Seed schema pre-0027 by dropping the two new columns from metadata copy
         from sqlalchemy import MetaData, Table

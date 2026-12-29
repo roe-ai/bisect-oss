@@ -73,6 +73,8 @@ class AutoMergeInput:
     is_draft: bool
     is_fork: bool
     author_authorized: bool
+    require_admin_author: bool = False
+    author_is_repo_admin: bool = False
     pr_labels: list[str] = field(default_factory=list)
     opt_in_label: str | None = None
     opt_out_labels: list[str] = field(default_factory=lambda: ["do-not-merge", "wip", "hold"])
@@ -183,6 +185,13 @@ def evaluate_auto_merge(inp: AutoMergeInput) -> AutoMergeDecision:
         reasons.append("pr_is_external_fork")
     if not inp.author_authorized:
         reasons.append("author_not_authorized")
+    if inp.require_admin_author:
+        norm_author = inp.pr_author_login.strip().lower()
+        author_is_bot = bool(
+            norm_author and (norm_author.endswith("[bot]") or norm_author.endswith("-bot"))
+        )
+        if not inp.author_is_repo_admin or author_is_bot:
+            reasons.append("author_not_repo_admin")
     active_bot_logins = {b.strip().lower() for b in inp.bot_logins if b} | set(BISECT_APP_BOT_LOGINS)
     if (
         inp.pr_author_login.strip().lower() in active_bot_logins

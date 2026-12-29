@@ -41,11 +41,14 @@ function readableError(err: unknown): string {
   return err.message || "Failed to retrigger review.";
 }
 
+const REPO_SLUG_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
+
 export default function RetriggerPage() {
   const [repo, setRepo] = useState<string>("");
   const [prNumber, setPrNumber] = useState<number | null>(null);
   const [parsedParams, setParsedParams] = useState(false);
   const [latestRun, setLatestRun] = useState<ReviewRunSummary | null>(null);
+  const [activeJob, setActiveJob] = useState<{ id: number; status: string } | null>(null);
   const [loadingMeta, setLoadingMeta] = useState(false);
   const [hint, setHint] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -61,19 +64,34 @@ export default function RetriggerPage() {
     setParsedParams(true);
   }, []);
 
+  const valid = Boolean(REPO_SLUG_RE.test(repo) && prNumber !== null);
+
   useEffect(() => {
-    if (!repo || prNumber === null) return;
+    if (!valid || prNumber === null) return;
+    const ctrl = new AbortController();
     setLoadingMeta(true);
-    const sp = new URLSearchParams({ repo, pr: String(prNumber), source: "bisect", limit: "1" });
-    apiFetch<{ items: ReviewRunSummary[] }>(`/api/pulls?${sp.toString()}`)
+    const sp = new URLSearchParams({
+      repo,
+      pr: String(prNumber),
+      source: "bisect",
+      limit: "1",
+      include_total: "false",
+    });
+    apiFetch<{ items: ReviewRunSummary[]; active_jobs?: Array<{ id: number; status: string }> }>(
+      `/api/pulls?${sp.toString()}`,
+      { signal: ctrl.signal }
+    )
       .then((res) => {
+        if (ctrl.signal.aborted) return;
         setLatestRun(res.items[0] || null);
+        setActiveJob(res.active_jobs?.[0] || null);
         setLoadingMeta(false);
       })
-      .catch(() => setLoadingMeta(false));
-  }, [repo, prNumber]);
-
-  const valid = Boolean(repo && repo.includes("/") && prNumber !== null);
+      .catch(() => {
+        if (!ctrl.signal.aborted) setLoadingMeta(false);
+      });
+    return () => ctrl.abort();
+  }, [valid, repo, prNumber]);
   const prUrl = valid && prNumber !== null ? githubPrUrl(repo, prNumber, latestRun?.pr_url) : "";
   const pullsHref =
     valid && prNumber !== null
@@ -181,6 +199,11 @@ export default function RetriggerPage() {
                         Ran: {formatLocalDateTime(latestRun.started_at, { includeTz: true })}
                       </span>
                     )}
+                  </div>
+                )}
+                {!loadingMeta && activeJob && !result && (
+                  <div className="mt-2.5 rounded border border-amber-200 bg-amber-50 px-3 py-1.5 text-[12px] text-amber-900">
+                    A review job (#{activeJob.id}) is currently <span className="font-semibold">{activeJob.status}</span> for this pull request.
                   </div>
                 )}
               </div>

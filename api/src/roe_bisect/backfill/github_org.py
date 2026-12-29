@@ -31,6 +31,11 @@ from roe_bisect.models import (
     Rule,
     TeamMembership,
 )
+from roe_bisect.org_service import (
+    CrossOrgRepoConflictError,
+    displace_stale_repo_full_name_collision,
+    resolve_repo_for_upsert,
+)
 from roe_bisect.pr_context import apply_pr_context_to_row, extract_graphql_pr_context
 from roe_bisect.repo_settings import load_repo_defaults, repo_defaults_to_model_kwargs
 
@@ -152,6 +157,39 @@ def classify_kb_tier(file_count: int | None) -> str:
     return "monorepo"
 
 
+def _displace_stale_backfill_user_login_collision(
+    session: Session,
+    cache: dict[str, GitHubUser],
+    *,
+    login: str,
+    incoming_github_id: int,
+    exclude_row_id: int | None = None,
+) -> None:
+    """Move stale `GitHubUser.login` row(s) aside when a recycled login collides during backfill."""
+    candidates = list(
+        session.scalars(
+            select(GitHubUser).where(func.lower(GitHubUser.login) == login.lower())
+        ).all()
+    )
+    displaced = False
+    for stale in candidates:
+        if exclude_row_id is not None and stale.id == exclude_row_id:
+            continue
+        if stale.github_id is not None and int(stale.github_id) == incoming_github_id:
+            continue
+        old_login = stale.login
+        suffix = (
+            f"#ghid-{stale.github_id}" if stale.github_id is not None else f"#stale-{stale.id}"
+        )
+        max_prefix = max(1, 128 - len(suffix))
+        stale.login = f"{stale.login[:max_prefix]}{suffix}"
+        if cache.get(old_login) is stale:
+            cache.pop(old_login, None)
+        displaced = True
+    if displaced:
+        session.flush()
+
+
 def _upsert_user(
     session: Session,
     cache: dict[str, GitHubUser],
@@ -164,9 +202,37 @@ def _upsert_user(
     is_org_member: bool | None = None,
     org_role: str | None = _UNSET,
 ) -> GitHubUser:
-    existing = cache.get(login)
-    if existing is None:
+    incoming_gh_id = int(github_id) if github_id is not None else None
+    existing: GitHubUser | None = None
+    cached = cache.get(login)
+    if cached is not None and (
+        incoming_gh_id is None
+        or cached.github_id is None
+        or int(cached.github_id) == incoming_gh_id
+    ):
+        existing = cached
+
+    if existing is None and incoming_gh_id is not None:
+        existing = session.scalar(
+            select(GitHubUser).where(GitHubUser.github_id == incoming_gh_id)
+        )
+        if existing is None:
+            by_login = session.scalar(
+                select(GitHubUser).where(func.lower(GitHubUser.login) == login.lower())
+            )
+            if by_login is not None:
+                if by_login.github_id is None:
+                    existing = by_login
+                else:
+                    _displace_stale_backfill_user_login_collision(
+                        session,
+                        cache,
+                        login=login,
+                        incoming_github_id=incoming_gh_id,
+                    )
+    elif existing is None:
         existing = session.scalar(select(GitHubUser).where(GitHubUser.login == login))
+
     if existing is None:
         resolved_role = (
             ("member" if is_org_member else None)
@@ -174,7 +240,7 @@ def _upsert_user(
             else normalize_org_role(org_role)
         )
         existing = GitHubUser(
-            github_id=github_id,
+            github_id=incoming_gh_id,
             login=login,
             name=name,
             avatar_url=avatar_url,
@@ -185,8 +251,19 @@ def _upsert_user(
         session.add(existing)
         session.flush()
     else:
-        if github_id and not existing.github_id:
-            existing.github_id = github_id
+        if incoming_gh_id is not None and existing.login != login:
+            _displace_stale_backfill_user_login_collision(
+                session,
+                cache,
+                login=login,
+                incoming_github_id=incoming_gh_id,
+                exclude_row_id=existing.id,
+            )
+            if cache.get(existing.login) is existing:
+                cache.pop(existing.login, None)
+            existing.login = login
+        if incoming_gh_id is not None and existing.github_id is None:
+            existing.github_id = incoming_gh_id
         if avatar_url:
             existing.avatar_url = avatar_url
         if name:
@@ -508,8 +585,17 @@ def _upsert_repo(
     github_org: str | None = None,
     org_id: int | None = None,
 ) -> Repo:
-    full_name = raw["full_name"]
-    repo = session.scalar(select(Repo).where(Repo.full_name == full_name))
+    full_name = str(raw["full_name"])
+    name = str(raw.get("name") or full_name.rsplit("/", 1)[-1])
+    gh_id_raw = raw.get("id")
+    incoming_gh_id = int(gh_id_raw) if gh_id_raw is not None else None
+    incoming_org_id = int(org_id) if org_id is not None else None
+    repo = resolve_repo_for_upsert(
+        session,
+        full_name=full_name,
+        incoming_github_id=incoming_gh_id,
+        incoming_org_id=incoming_org_id,
+    )
     pushed_at = parse_gh_datetime(raw.get("pushed_at"))
     if repo is None:
         inferred_org = github_org or (full_name.split("/", 1)[0] if "/" in full_name else None)
@@ -520,15 +606,15 @@ def _upsert_repo(
             else load_repo_defaults(
                 session,
                 github_org=inferred_org,
-                org_id=org_id,
+                org_id=incoming_org_id,
                 allow_app_fallback=allow_app_fallback,
             )
         )
         repo = Repo(
-            org_id=org_id,
-            github_id=raw.get("id"),
+            org_id=incoming_org_id,
+            github_id=incoming_gh_id,
             full_name=full_name,
-            name=raw["name"],
+            name=name,
             default_branch=raw.get("default_branch") or "main",
             is_private=bool(raw.get("private", True)),
             is_archived=bool(raw.get("archived", False)),
@@ -538,10 +624,26 @@ def _upsert_repo(
         )
         session.add(repo)
         session.flush()
-        _seed_default_rules(session, repo, github_org=inferred_org, org_id=org_id)
+        _seed_default_rules(session, repo, github_org=inferred_org, org_id=incoming_org_id)
     else:
-        if org_id is not None and repo.org_id is None:
-            repo.org_id = org_id
+        if incoming_org_id is not None and repo.org_id is None:
+            repo.org_id = incoming_org_id
+        if incoming_gh_id is not None and repo.github_id is None:
+            repo.github_id = incoming_gh_id
+        if repo.full_name != full_name:
+            displace_stale_repo_full_name_collision(
+                session,
+                full_name=full_name,
+                incoming_github_id=(
+                    incoming_gh_id if incoming_gh_id is not None else repo.github_id
+                ),
+                incoming_org_id=(
+                    incoming_org_id if incoming_org_id is not None else repo.org_id
+                ),
+                exclude_repo_id=repo.id,
+            )
+        repo.full_name = full_name
+        repo.name = name
         repo.default_branch = raw.get("default_branch") or repo.default_branch
         repo.is_private = bool(raw.get("private", repo.is_private))
         repo.is_archived = bool(raw.get("archived", repo.is_archived))
@@ -791,7 +893,19 @@ def backfill_github_org(
             continue
         if filter_set is not None and raw["name"].lower() not in filter_set:
             continue
-        repo = _upsert_repo(session, raw, defaults=repo_defaults, github_org=org, org_id=org_id)
+        try:
+            repo = _upsert_repo(
+                session, raw, defaults=repo_defaults, github_org=org, org_id=org_id
+            )
+        except CrossOrgRepoConflictError as exc:
+            logger.warning(
+                "Skipping cross-org conflicting repo %s during backfill for %s: %s",
+                raw.get("full_name"),
+                org,
+                exc,
+            )
+            summary.repo_errors += 1
+            continue
         session.commit()
         summary.repos_synced += 1
 

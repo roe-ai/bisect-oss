@@ -59,8 +59,8 @@ def run_serve_all(
     settings: Settings | None = None,
     stop_grace_seconds: float = 30.0,
     enable_worker: bool = True,
-    proxy_headers: bool = True,
-    forwarded_allow_ips: str = "*",
+    proxy_headers: bool = False,
+    forwarded_allow_ips: str = "127.0.0.1,::1",
 ) -> None:
     """Run FastAPI on the main thread alongside background worker and scheduler threads.
 

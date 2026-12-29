@@ -26,6 +26,7 @@ import {
 } from "@/components/ui";
 import {
   apiFetch,
+  apiFetchCached,
   DEFAULT_FILTERS,
   filtersToSearchParams,
   formatInt,
@@ -112,7 +113,11 @@ export default function BugsCaughtPage() {
     limit: DEFAULT_PAGE_SIZE,
     offset: 0,
   });
-  const initialCached = getCachedApiEntry<FindingsResponse>(initialCacheKey);
+  const hasInitialSearchParams =
+    typeof window !== "undefined" && window.location.search.length > 1;
+  const initialCached = hasInitialSearchParams
+    ? null
+    : getCachedApiEntry<FindingsResponse>(initialCacheKey);
 
   const [filters, setFilters] = useState<FilterState>(DEFAULT_FILTERS);
   const [prState, setPrState] = useState<PrInboxState>("all");
@@ -145,6 +150,15 @@ export default function BugsCaughtPage() {
       return;
     }
     const sp = new URLSearchParams(window.location.search);
+    const rawAuthor = (sp.get("author") || "").trim();
+    const rawRepo = (sp.get("repo") || "").trim();
+    if (rawAuthor || rawRepo) {
+      setFilters((prev) => ({
+        ...prev,
+        ...(rawAuthor ? { author: rawAuthor, excludeBots: false } : {}),
+        ...(rawRepo ? { repo: rawRepo } : {}),
+      }));
+    }
     const rawPrState = (sp.get("pr_state") || "").trim().toLowerCase();
     if (rawPrState === "open" || rawPrState === "closed" || rawPrState === "all") {
       setPrState(rawPrState);
@@ -205,6 +219,10 @@ export default function BugsCaughtPage() {
   useEffect(() => {
     if (!urlReady || typeof window === "undefined") return;
     const url = new URL(window.location.href);
+    if (!filters.author) url.searchParams.delete("author");
+    else url.searchParams.set("author", filters.author);
+    if (!filters.repo) url.searchParams.delete("repo");
+    else url.searchParams.set("repo", filters.repo);
     if (prState === "all") url.searchParams.delete("pr_state");
     else url.searchParams.set("pr_state", prState);
     if (!severity) url.searchParams.delete("severity");
@@ -222,7 +240,19 @@ export default function BugsCaughtPage() {
     if (pageSize === DEFAULT_PAGE_SIZE) url.searchParams.delete("page_size");
     else url.searchParams.set("page_size", String(pageSize));
     window.history.replaceState(null, "", url.pathname + url.search);
-  }, [urlReady, prState, severity, securityOnly, status, sort, debouncedSearch, page, pageSize]);
+  }, [
+    urlReady,
+    filters.author,
+    filters.repo,
+    prState,
+    severity,
+    securityOnly,
+    status,
+    sort,
+    debouncedSearch,
+    page,
+    pageSize,
+  ]);
 
   const offset = (page - 1) * pageSize;
 
@@ -263,10 +293,16 @@ export default function BugsCaughtPage() {
       }
       const qs = filtersToSearchParams(filters, extraParams).toString();
       try {
-        const res = await apiFetch<FindingsResponse>(`/api/analytics/findings?${qs}`, {
-          signal,
-          timeoutMs: mode === "poll" ? 12_000 : 20_000,
-        });
+        const res =
+          mode === "initial"
+            ? await apiFetchCached<FindingsResponse>(
+                cacheKey,
+                `/api/analytics/findings?${qs}`
+              )
+            : await apiFetch<FindingsResponse>(`/api/analytics/findings?${qs}`, {
+                signal,
+                timeoutMs: mode === "poll" ? 12_000 : 20_000,
+              });
         if (
           signal?.aborted ||
           epoch !== requestEpochRef.current ||
@@ -505,7 +541,13 @@ export default function BugsCaughtPage() {
         filters={filters}
         onChange={setFilters}
         exportDataset="findings"
-        exportExtra={prState !== "all" ? { pr_state: prState } : undefined}
+        exportExtra={{
+          ...(prState !== "all" ? { pr_state: prState } : {}),
+          ...(severity ? { severity } : {}),
+          ...(securityOnly ? { security: "true" } : {}),
+          ...(status ? { status } : {}),
+          ...(debouncedSearch ? { search: debouncedSearch } : {}),
+        }}
       />
 
       {error && data && (

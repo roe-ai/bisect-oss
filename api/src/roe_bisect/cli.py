@@ -16,6 +16,7 @@ from roe_bisect.audits.runner import run_repo_audit
 from roe_bisect.backend_settings import effective_settings
 from roe_bisect.backfill.github_org import backfill_github_org
 from roe_bisect.backfill.greptile import backfill_greptile_history
+from roe_bisect.backfill.vendors import backfill_vendor_history
 from roe_bisect.config import (
     Settings,
     check_trigger_authorized,
@@ -24,7 +25,14 @@ from roe_bisect.config import (
 )
 from roe_bisect.d1_schema import generate_d1_schema_sql
 from roe_bisect.db import get_session_factory, session_scope
-from roe_bisect.evals.dataset import BucketTargets, harvest_eval_dataset
+from roe_bisect.evals.dataset import BucketTargets, harvest_eval_dataset, resolve_harvest_vendor
+from roe_bisect.evals.report import (
+    BacktestSummaryReport,
+    RoiAssumptions,
+    RoiPricingMode,
+    build_experiment_summary_report,
+    render_backtest_report_markdown,
+)
 from roe_bisect.evals.runner import run_eval_experiment
 from roe_bisect.github_app import create_github_client, resolve_runtime_github_token
 from roe_bisect.github_client import GitHubClient
@@ -164,6 +172,40 @@ def cmd_backfill_greptile(
     typer.echo(json.dumps(asdict(stats), indent=2))
 
 
+@app.command("backfill-vendor")
+def cmd_backfill_vendor(
+    vendor: str = typer.Option(
+        "auto",
+        help="Incumbent PR review vendor: auto, greptile, coderabbit, copilot, cursor_bugbot, qodo, claude, codex, or custom.",
+    ),
+    bot_login: list[str] | None = typer.Option(
+        None,
+        help="Optional custom GitHub bot login filter (repeatable, e.g. --bot-login acme-review[bot]).",
+    ),
+    days: int = typer.Option(180, min=1, max=730, help="Lookback window in days."),
+    repo: list[str] | None = typer.Option(None, help="Optional repo name filter (repeatable)."),
+    limit_per_repo: int | None = typer.Option(None, help="Optional cap on PRs scanned per repo."),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+) -> None:
+    """Import historical PR reviews, findings, and replies from any incumbent PR review vendor."""
+    _configure_logging(verbose)
+    settings = get_settings()
+    try:
+        with create_github_client(settings) as gh, session_scope() as session:
+            stats = backfill_vendor_history(
+                session,
+                gh,
+                vendor=vendor,
+                custom_bot_logins=bot_login,
+                days=days,
+                only_repos=repo,
+                limit_per_repo=limit_per_repo,
+            )
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(asdict(stats), indent=2))
+
+
 @app.command("review-pr")
 def cmd_review_pr(
     repo_full_name: str = typer.Argument(..., help="Repository as owner/name, e.g. roe-ai/roe-main."),
@@ -195,7 +237,7 @@ def cmd_review_pr(
             raise typer.Exit(code=2)
 
     owner, name = repo_full_name.split("/", 1)
-    token = resolve_runtime_github_token(settings)
+    token = resolve_runtime_github_token(settings, repositories=[name])
     with GitHubClient(token) as gh:
         pr = gh.get_pull_request(owner, name, pr_number)
 
@@ -257,6 +299,18 @@ def cmd_review_pr(
 def cmd_eval_harvest(
     dataset: str = typer.Option("v1-60pr", help="Dataset identifier."),
     repo: list[str] | None = typer.Option(None, help="Optional repo names (e.g. --repo roe-main)."),
+    vendor: str = typer.Option(
+        "auto",
+        help="Incumbent vendor to harvest against: auto, greptile, coderabbit, copilot, cursor_bugbot, qodo, claude, codex, or custom.",
+    ),
+    bot_login: str | None = typer.Option(
+        None, help="Optional custom bot login filter (matches BotReviewRun.model for custom bots)."
+    ),
+    incumbent_cost_usd: float | None = typer.Option(
+        None,
+        min=0.0,
+        help="Optional per-review USD cost override stored on harvested baseline cases.",
+    ),
     bucket_a: int = typer.Option(20),
     bucket_b: int = typer.Option(15),
     bucket_c: int = typer.Option(10),
@@ -268,7 +322,7 @@ def cmd_eval_harvest(
     export: Path | None = typer.Option(None, help="Optional JSON dump path."),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
 ) -> None:
-    """Harvest a leakage-free stratified dataset pinned to Greptile's reviewed SHAs."""
+    """Harvest a leakage-free stratified dataset pinned to an incumbent vendor's reviewed SHAs."""
     _configure_logging(verbose)
     targets = BucketTargets(
         confirmed_catches=bucket_a,
@@ -277,16 +331,43 @@ def cmd_eval_harvest(
         clean_and_large=bucket_d,
         rereview_rounds=bucket_e,
     )
-    with session_scope() as session:
-        counts = harvest_eval_dataset(
-            session,
-            dataset_name=dataset,
-            repos=repo,
-            targets=targets,
-            include_p2=include_p2,
-            export_json_path=export,
+    try:
+        with session_scope() as session:
+            repo_rows = session.scalars(select(Repo).where(Repo.is_archived.is_(False))).all()
+            if repo:
+                allow = {r.split("/")[-1].lower() for r in repo}
+                repo_rows = [r for r in repo_rows if r.name.lower() in allow]
+            resolved_spec, resolved_login = resolve_harvest_vendor(
+                session,
+                vendor=vendor,
+                bot_login=bot_login,
+                repo_ids=[r.id for r in repo_rows],
+            )
+            counts = harvest_eval_dataset(
+                session,
+                dataset_name=dataset,
+                repos=repo,
+                vendor=vendor,
+                bot_login=bot_login,
+                incumbent_cost_usd=incumbent_cost_usd,
+                targets=targets,
+                include_p2=include_p2,
+                export_json_path=export,
+            )
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(
+        json.dumps(
+            {
+                "dataset": dataset,
+                "vendor": resolved_spec.id,
+                "vendor_label": resolved_login or resolved_spec.display_name,
+                "counts": counts,
+                "total": sum(counts.values()),
+            },
+            indent=2,
         )
-    typer.echo(json.dumps({"dataset": dataset, "counts": counts, "total": sum(counts.values())}, indent=2))
+    )
 
 
 @app.command("eval-run")
@@ -304,37 +385,181 @@ def cmd_eval_run(
     resume: bool = typer.Option(True, help="Skip cases already saved under this experiment name."),
     include_stacked: bool = typer.Option(True, help="Attach point-in-time sibling stacked PR context."),
     skip_judge: bool = typer.Option(False, help="Skip automated Gemini 4 Neon judge pass."),
+    max_budget_usd: float | None = typer.Option(
+        None,
+        min=0.01,
+        help="Optional USD budget cap; stops cleanly before exceeding total review + judge spend.",
+    ),
+    monthly_prs: int = typer.Option(
+        100, min=1, help="Monthly PR volume used for projected ROI savings report."
+    ),
+    team_size: int = typer.Option(
+        10, min=1, help="Developer team size used for seat-based incumbent ROI projection."
+    ),
+    reviews_per_pr: float | None = typer.Option(
+        None, min=0.1, help="Override average review rounds per PR for ROI projection."
+    ),
+    incumbent_pricing_model: RoiPricingMode = typer.Option(
+        "auto", help="Incumbent pricing model for ROI report: auto, per_review, per_seat, or custom."
+    ),
+    incumbent_cost_per_review: float | None = typer.Option(
+        None, min=0.0, help="Custom incumbent USD cost per review for ROI calculation."
+    ),
+    incumbent_seat_usd: float | None = typer.Option(
+        None, min=0.0, help="Custom incumbent USD/dev/month seat cost for ROI calculation."
+    ),
+    include_bisect_platform_fee: bool = typer.Option(
+        True,
+        "--include-bisect-platform-fee/--no-bisect-platform-fee",
+        help="Include Bisect Cloud fee ($0.10/PR, $20/mo min) in projected ROI savings.",
+    ),
+    report_md: Path | None = typer.Option(
+        None, help="Optional path to write the end-of-run Markdown quality & ROI summary report."
+    ),
+    report_json: Path | None = typer.Option(
+        None, help="Optional path to write the end-of-run JSON summary report."
+    ),
+    print_report: bool = typer.Option(
+        False, help="Print the formatted Markdown quality & ROI report instead of JSON."
+    ),
     local_repos_root: Path | None = typer.Option(
         None, help="Folder containing local git clones named by repo short name."
     ),
     kb_dir: Path | None = typer.Option(None, help="Point-in-time roe-kb snapshot directory."),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
 ) -> None:
-    """Replay harvested PR snapshots and score results with Gemini 4 Neon."""
+    """Replay harvested PR snapshots, enforce optional USD budget cap, and emit ROI summary."""
     _configure_logging(verbose)
     settings = get_settings()
     from roe_bisect.evals.runner import parse_case_id_spec
 
     parsed_ids = parse_case_id_spec(case_ids) if case_ids else None
-    with session_scope() as session:
-        report = run_eval_experiment(
-            session,
-            settings,
-            dataset_name=dataset,
-            experiment_name=experiment,
-            ablation_name=ablation,
-            backend=backend,
-            buckets=bucket,
-            case_ids=parsed_ids,
-            limit=limit,
-            concurrency=concurrency,
-            resume=resume,
-            include_stacked=include_stacked,
-            skip_judge=skip_judge,
-            local_repos_root=local_repos_root,
-            kb_dir=kb_dir,
+    try:
+        with session_scope() as session:
+            report = run_eval_experiment(
+                session,
+                settings,
+                dataset_name=dataset,
+                experiment_name=experiment,
+                ablation_name=ablation,
+                backend=backend,
+                buckets=bucket,
+                case_ids=parsed_ids,
+                limit=limit,
+                concurrency=concurrency,
+                resume=resume,
+                include_stacked=include_stacked,
+                skip_judge=skip_judge,
+                local_repos_root=local_repos_root,
+                kb_dir=kb_dir,
+                max_budget_usd=max_budget_usd,
+                monthly_prs=monthly_prs,
+                team_size=team_size,
+                reviews_per_pr=reviews_per_pr,
+                incumbent_pricing_model=incumbent_pricing_model,
+                incumbent_cost_per_review_usd=incumbent_cost_per_review,
+                incumbent_seat_usd_monthly=incumbent_seat_usd,
+                include_bisect_platform_fee=include_bisect_platform_fee,
+            )
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+    summary_md: str | None = None
+    if report.summary_report is not None and (report_md or print_report):
+        summary_md = render_backtest_report_markdown(
+            BacktestSummaryReport(**report.summary_report)
         )
-    typer.echo(json.dumps(asdict(report), indent=2))
+        if report_md:
+            report_md.parent.mkdir(parents=True, exist_ok=True)
+            report_md.write_text(summary_md, encoding="utf-8")
+    if report_json:
+        report_json.parent.mkdir(parents=True, exist_ok=True)
+        report_json.write_text(json.dumps(asdict(report), indent=2), encoding="utf-8")
+
+    if print_report and summary_md is not None:
+        typer.echo(summary_md)
+    else:
+        typer.echo(json.dumps(asdict(report), indent=2))
+
+
+@app.command("eval-report")
+def cmd_eval_report(
+    experiment: str = typer.Argument(..., help="Experiment name recorded in eval_runs."),
+    monthly_prs: int = typer.Option(100, min=1, help="Monthly PR volume for ROI projection."),
+    team_size: int = typer.Option(10, min=1, help="Developer team size for seat-based ROI."),
+    reviews_per_pr: float | None = typer.Option(
+        None, min=0.1, help="Override average review rounds per PR."
+    ),
+    incumbent_pricing_model: RoiPricingMode = typer.Option(
+        "auto", help="Incumbent pricing model: auto, per_review, per_seat, or custom."
+    ),
+    incumbent_cost_per_review: float | None = typer.Option(
+        None, min=0.0, help="Custom incumbent USD cost per review."
+    ),
+    incumbent_seat_usd: float | None = typer.Option(
+        None, min=0.0, help="Custom incumbent USD/dev/month seat cost."
+    ),
+    include_bisect_platform_fee: bool = typer.Option(
+        True,
+        "--include-bisect-platform-fee/--no-bisect-platform-fee",
+        help="Include Bisect Cloud platform fee ($0.10/PR, $20/mo min).",
+    ),
+    output_format: Literal["markdown", "json"] = typer.Option(
+        "markdown", "--format", help="Report output format."
+    ),
+    output: Path | None = typer.Option(None, help="Optional file path to save the report."),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+) -> None:
+    """Generate a Bisect vs. incumbent quality & ROI savings report for an existing experiment."""
+    from roe_bisect.models import EvalCase, EvalRun, EvalVote
+
+    _configure_logging(verbose)
+    settings = get_settings()
+    with session_scope() as session:
+        rows = list(
+            session.execute(
+                select(EvalRun, EvalCase)
+                .join(EvalCase, EvalCase.id == EvalRun.case_id)
+                .where(EvalRun.experiment_name == experiment)
+                .order_by(EvalRun.id)
+            ).all()
+        )
+        if not rows:
+            typer.echo(f"No eval runs found for experiment {experiment!r}.", err=True)
+            raise typer.Exit(code=1)
+        votes = list(
+            session.scalars(
+                select(EvalVote)
+                .join(EvalRun, EvalRun.id == EvalVote.eval_run_id)
+                .where(EvalRun.experiment_name == experiment)
+            ).all()
+        )
+        summary = build_experiment_summary_report(
+            experiment_name=experiment,
+            runs_with_cases=[(r, c) for r, c in rows],
+            votes=votes,
+            assumptions=RoiAssumptions(
+                monthly_prs=monthly_prs,
+                team_size=team_size,
+                reviews_per_pr=reviews_per_pr,
+                pricing_model=incumbent_pricing_model,
+                incumbent_cost_per_review_usd=incumbent_cost_per_review,
+                incumbent_seat_usd_monthly=incumbent_seat_usd,
+                include_bisect_platform_fee=include_bisect_platform_fee,
+            ),
+            backend=settings.backend,
+            default_greptile_cost=float(settings.greptile_credit_usd),
+        )
+
+    rendered = (
+        render_backtest_report_markdown(summary)
+        if output_format == "markdown"
+        else json.dumps(summary.to_dict(), indent=2)
+    )
+    if output:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(rendered, encoding="utf-8")
+    typer.echo(rendered)
 
 
 @app.command("kb-bootstrap")
@@ -356,8 +581,8 @@ def cmd_kb_bootstrap(
     run_settings = _resolve_cli_kb_settings(
         settings, repo_full_name=repo_full_name, backend=backend
     )
-    token = resolve_runtime_github_token(settings)
     owner, name = repo_full_name.split("/", 1)
+    token = resolve_runtime_github_token(settings, repositories=[name])
     if not ref:
         with GitHubClient(token) as gh:
             meta = gh.rest_get(f"repos/{owner}/{name}")
@@ -404,8 +629,8 @@ def cmd_kb_refresh(
     """Incrementally update only KB domain docs touched since `last_indexed_sha`."""
     _configure_logging(verbose)
     settings = get_settings()
-    token = resolve_runtime_github_token(settings)
     owner, name = repo_full_name.split("/", 1)
+    token = resolve_runtime_github_token(settings, repositories=[name])
     if not head_sha:
         with GitHubClient(token) as gh:
             branch = gh.rest_get(f"repos/{owner}/{name}").get("default_branch", "main")
@@ -449,8 +674,8 @@ def cmd_kb_reverts(
     """Generate `reverts/incident-mitigation_*.md` dossiers from merged revert/hotfix PRs."""
     _configure_logging(verbose)
     settings = get_settings()
-    token = resolve_runtime_github_token(settings)
     owner, name = repo_full_name.split("/", 1)
+    token = resolve_runtime_github_token(settings, repositories=[name])
     with GitHubClient(token) as gh:
         branch = gh.rest_get(f"repos/{owner}/{name}").get("default_branch", "main")
         head_sha = gh.rest_get(f"repos/{owner}/{name}/commits/{branch}")["sha"]
@@ -766,7 +991,7 @@ def cmd_audit_repo(
     _configure_logging(verbose)
     settings = get_settings()
     short_name = repo_full_name.rsplit("/", 1)[-1]
-    gh_ctx = None if offline else create_github_client(settings)
+    gh_ctx = None if offline else create_github_client(settings, repositories=[short_name])
     try:
         with session_scope() as session:
             repo = session.scalar(
@@ -838,7 +1063,7 @@ def cmd_reconcile_findings(
     _configure_logging(verbose)
     settings = get_settings()
     factory = get_session_factory()
-    with create_github_client(settings) as gh:
+    with create_github_client(settings, repositories=repo or None) as gh:
         report = sweep_stale_open_findings(
             factory,
             settings,
@@ -889,6 +1114,8 @@ def cmd_eval_gate() -> None:
         raise typer.Exit(code=1)
 
 
+
+
 @app.command("export-d1-schema")
 def cmd_export_d1_schema(
     output: Path | None = typer.Option(
@@ -921,6 +1148,7 @@ def cmd_serve(
         host=host or settings.api_host,
         port=port or settings.api_port,
         reload=reload,
+        proxy_headers=False,
     )
 
 

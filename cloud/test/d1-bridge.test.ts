@@ -438,4 +438,38 @@ describe("d1-bridge (src/d1-bridge.ts)", () => {
       meta: { changes: 0, lastRowId: null },
     });
   });
+
+  it("uses compact raw() for single-statement /batch and emits X-D1-Duration-Ms on /query and /batch", async () => {
+    const { d1, sqlite } = createMockD1Database();
+    sqlite.exec("CREATE TABLE metrics (a INTEGER, b INTEGER); INSERT INTO metrics VALUES (10, 20);");
+    const env = makeEnv(d1);
+
+    // Single-statement /batch preserves duplicate column names via raw({ columnNames: true })
+    const singleBatch = await handleD1BridgeRequest(
+      postJson("http://d1.bisect.internal/batch", {
+        statements: [{ sql: "SELECT a AS col, b AS col FROM metrics" }],
+      }),
+      env,
+    );
+    expect(singleBatch.status).toBe(200);
+    expect(singleBatch.headers.get("X-D1-Duration-Ms")).toMatch(/^\d+$/);
+    expect(await singleBatch.json()).toEqual({
+      ok: true,
+      results: [
+        {
+          columns: ["col", "col"],
+          rows: [[10, 20]],
+          returnsRows: true,
+          meta: { changes: 0, lastRowId: null },
+        },
+      ],
+    });
+
+    const singleQuery = await handleD1BridgeRequest(
+      postJson("http://d1.bisect.internal/query", { sql: "SELECT a, b FROM metrics" }),
+      env,
+    );
+    expect(singleQuery.status).toBe(200);
+    expect(singleQuery.headers.get("X-D1-Duration-Ms")).toMatch(/^\d+$/);
+  });
 });

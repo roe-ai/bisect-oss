@@ -80,9 +80,11 @@ export function useIdlePause(idleAfterMs = DEFAULT_PAUSE_AFTER_MS, enabled = tru
     scheduleIdleTimer();
   }, [scheduleIdleTimer]);
 
+  const wasEnabledRef = useRef(false);
+
   useEffect(() => {
-    lastActivityRef.current = Date.now();
     if (!enabled) {
+      wasEnabledRef.current = false;
       if (timerRef.current !== null) {
         window.clearTimeout(timerRef.current);
         timerRef.current = null;
@@ -92,6 +94,10 @@ export function useIdlePause(idleAfterMs = DEFAULT_PAUSE_AFTER_MS, enabled = tru
         setIsIdle(false);
       }
       return;
+    }
+    if (!wasEnabledRef.current || lastActivityRef.current === 0) {
+      lastActivityRef.current = Date.now();
+      wasEnabledRef.current = true;
     }
     scheduleIdleTimer();
     const onActivity = () => markActive();

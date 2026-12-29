@@ -331,4 +331,79 @@ describe("OrgCoordinator Durable Object", () => {
     await coordinator.configureSchedule({ orgId: 19, enabled: false });
     expect(mockDo.getScheduledAlarm()).toBeNull();
   });
+
+  it("cleans up cancelled SSE clients and stops the shared keepalive timer when empty", async () => {
+    const sentBatches: Array<Array<{ body: BisectQueueMessage }>> = [];
+    const mockDo = createMockDurableObjectState();
+    const coordinator = new OrgCoordinator(mockDo.state, makeEnv(sentBatches));
+
+    const res1 = await coordinator.fetch(new Request("http://org-coordinator/sse"));
+    expect(res1.status).toBe(200);
+    const reader = res1.body!.getReader();
+    await reader.read(); // connected event
+    await reader.cancel();
+
+    // After client disconnect, publishing reports zero delivered SSE clients.
+    const pub = await coordinator.fetch(
+      new Request("http://org-coordinator/internal/events/publish", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ org_id: 7, type: "job_updated", payload: { id: 1 } }),
+      }),
+    );
+    expect(pub.status).toBe(200);
+    expect(await pub.json()).toEqual({ deliveredWebSockets: 0, deliveredSse: 0 });
+  });
+
+  it("prunes backpressured zombie SSE streams quickly and rotates aged-out streams", async () => {
+    vi.useFakeTimers();
+    try {
+      const mockDo = createMockDurableObjectState();
+      const coordinator = new OrgCoordinator(mockDo.state, makeEnv());
+
+      // Open an SSE client and never read from it (simulates laptop sleep / dead TCP socket).
+      const zombieRes = await coordinator.fetch(new Request("http://org-coordinator/sse"));
+      expect(zombieRes.status).toBe(200);
+
+      // Push 5 events without reading -> default highWaterMark=1 hits desiredSize <= -4 quickly.
+      for (let i = 0; i < 5; i += 1) {
+        await coordinator.fetch(
+          new Request("http://org-coordinator/internal/events/publish", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ org_id: 7, event_type: "job.queued", payload: { i } }),
+          }),
+        );
+      }
+
+      // Next publish prunes the backpressured zombie stream and reports 0 delivered.
+      const afterPrune = await coordinator.fetch(
+        new Request("http://org-coordinator/internal/events/publish", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ org_id: 7, event_type: "job.queued", payload: { i: 99 } }),
+        }),
+      );
+      expect(afterPrune.status).toBe(200);
+      expect(await afterPrune.json()).toEqual({ deliveredWebSockets: 0, deliveredSse: 0 });
+
+      // Healthy stream connected >4 hours ago is cleanly rotated so long-lived tabs refresh cleanly.
+      const longRes = await coordinator.fetch(new Request("http://org-coordinator/sse"));
+      expect(longRes.status).toBe(200);
+      const reader = longRes.body!.getReader();
+      await reader.read(); // connected event
+      vi.advanceTimersByTime(4 * 60 * 60 * 1000 + 30_000);
+      const afterAge = await coordinator.fetch(
+        new Request("http://org-coordinator/internal/events/publish", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ org_id: 7, event_type: "job.queued", payload: { aged: true } }),
+        }),
+      );
+      expect(await afterAge.json()).toEqual({ deliveredWebSockets: 0, deliveredSse: 0 });
+      await reader.cancel();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

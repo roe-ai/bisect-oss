@@ -213,7 +213,7 @@ export default function AnalyticsOverviewPage() {
     }
     const qs = filtersToSearchParams(filters).toString();
     apiFetchCached<OverviewResponse>(cacheKey, `/api/analytics/overview?${qs}`, {
-      force: forceReload || Boolean(cached && !cached.fresh),
+      force: forceReload,
     })
       .then((res) => {
         if (!active) return;

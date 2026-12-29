@@ -1,4 +1,19 @@
-# Matching Cloudflare Sandbox SDK stable image (0.12.14) for isolated autofix verification.
+# Matching Cloudflare Sandbox SDK 1.0.3 helper image (`sandbox-shim`) for isolated autofix verification.
 # Ephemeral sandboxes run untrusted repository test commands and NEVER receive platform secrets
 # (DATABASE_URL, GitHub App PEM, Stripe keys, BISECT_ENCRYPTION_KEYS, or R2 credentials).
-FROM docker.io/cloudflare/sandbox:0.12.14
+ARG SANDBOX_TOOLS_IMAGE=docker.io/cloudflare/sandbox:1.0.3
+FROM ${SANDBOX_TOOLS_IMAGE} AS sandbox-tools
+FROM node:24-trixie-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    git \
+    gzip \
+    python3 \
+    python3-pip \
+  && rm -rf /var/lib/apt/lists/*
+
+COPY --from=sandbox-tools /usr/local/bin/sandbox-shim /usr/local/bin/sandbox-shim
+RUN mkdir -p /workspace
+WORKDIR /workspace
+CMD ["sleep", "infinity"]

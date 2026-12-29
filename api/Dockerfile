@@ -40,7 +40,7 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
     && node --version && npm --version \
     && mkdir -p /opt/mermaid-validator \
-    && npm install --prefix /opt/mermaid-validator --no-audit --no-fund --no-save mermaid@12.4.1 \
+    && npm install --prefix /opt/mermaid-validator --no-audit --no-fund --no-save mermaid@13.0.0 \
     && rm -rf /root/.npm
 ENV BISECT_MERMAID_DIR=/opt/mermaid-validator
 
@@ -72,4 +72,4 @@ CMD ["bisect", "serve-all", "--host", "0.0.0.0", "--port", "8000"]
 FROM app-base AS prod
 
 EXPOSE 8000
-CMD ["uvicorn", "roe_bisect.server.app:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "roe_bisect.server.app:app", "--host", "0.0.0.0", "--port", "8000", "--no-proxy-headers"]

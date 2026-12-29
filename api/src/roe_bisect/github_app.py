@@ -5,17 +5,20 @@ import hashlib
 import logging
 import threading
 import time
+from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 import httpx
 import jwt
-from sqlalchemy import select
+from sqlalchemy import event, select
 from sqlalchemy.orm import Session
 
 from roe_bisect.config import Settings
+from roe_bisect.d1_dialect import db_cache_scope, db_cache_scope_for_engine
 from roe_bisect.github_client import GitHubClient, resolve_github_token
-from roe_bisect.models import Organization, Repo
+from roe_bisect.models import Organization, PlatformGitHubApp, Repo
 from roe_bisect.org_service import (
     get_platform_github_app,
     get_platform_github_app_credentials,
@@ -25,6 +28,32 @@ logger = logging.getLogger(__name__)
 
 REST_BASE = "https://api.github.com"
 REFRESH_SKEW_SECONDS = 300
+_MAX_CACHED_TOKENS = 256
+
+
+def normalize_token_repositories(
+    repositories: Sequence[str] | None,
+) -> tuple[str, ...] | None:
+    """Normalize an optional repository allowlist to sorted short GitHub repo names.
+
+    GitHub's `POST /app/installations/{installation_id}/access_tokens` endpoint
+    accepts short repository names (e.g. `["bisect"]`, not `["roe-ai/bisect"]`).
+    Returns `None` when unscoped (installation-wide discovery/sync paths).
+    """
+    if repositories is None:
+        return None
+    raw_items: Sequence[str] = (repositories,) if isinstance(repositories, str) else repositories
+    cleaned: set[str] = set()
+    for raw in raw_items:
+        item = str(raw or "").strip()
+        if not item:
+            continue
+        short = item.rsplit("/", 1)[-1].strip() if "/" in item else item
+        if short:
+            cleaned.add(short)
+    if not cleaned:
+        return None
+    return tuple(sorted(cleaned))
 
 
 class GitHubAppAuth:
@@ -47,7 +76,7 @@ class GitHubAppAuth:
         self._app_slug = (app_slug or "").strip() or None
         self._timeout = timeout
         self._lock = threading.Lock()
-        self._cached_tokens: dict[int, tuple[str, float]] = {}
+        self._cached_tokens: dict[tuple[int, tuple[str, ...] | None], tuple[str, float]] = {}
 
     @classmethod
     def from_settings(cls, settings: Settings) -> GitHubAppAuth:
@@ -168,12 +197,15 @@ class GitHubAppAuth:
         self,
         *,
         installation_id: int | None = None,
+        repositories: Sequence[str] | None = None,
         client: httpx.Client | None = None,
         force_refresh: bool = False,
     ) -> str:
+        repo_scope = normalize_token_repositories(repositories)
         with self._lock:
             inst_id = installation_id or self.resolve_installation_id(client=client)
-            cached = self._cached_tokens.get(inst_id)
+            cache_key = (inst_id, repo_scope)
+            cached = self._cached_tokens.get(cache_key)
             now = time.time()
             if not force_refresh and cached and cached[1] - REFRESH_SKEW_SECONDS > now:
                 return cached[0]
@@ -181,9 +213,12 @@ class GitHubAppAuth:
             own_client = client is None
             http = client or httpx.Client(timeout=self._timeout)
             try:
+                post_kwargs: dict[str, Any] = {"headers": self._app_headers()}
+                if repo_scope is not None:
+                    post_kwargs["json"] = {"repositories": list(repo_scope)}
                 resp = http.post(
                     f"{REST_BASE}/app/installations/{inst_id}/access_tokens",
-                    headers=self._app_headers(),
+                    **post_kwargs,
                 )
                 resp.raise_for_status()
                 body = resp.json()
@@ -194,7 +229,15 @@ class GitHubAppAuth:
                     if expires_raw
                     else now + 3000
                 )
-                self._cached_tokens[inst_id] = (token, expires_at)
+                if len(self._cached_tokens) >= _MAX_CACHED_TOKENS:
+                    expired_keys = [
+                        k for k, (_, exp) in self._cached_tokens.items() if exp - REFRESH_SKEW_SECONDS <= now
+                    ]
+                    for k in expired_keys:
+                        self._cached_tokens.pop(k, None)
+                    if len(self._cached_tokens) >= _MAX_CACHED_TOKENS:
+                        self._cached_tokens.clear()
+                self._cached_tokens[cache_key] = (token, expires_at)
                 return token
             finally:
                 if own_client:
@@ -205,6 +248,54 @@ _app_auth_lock = threading.Lock()
 _app_auth_key: tuple[str, str, str, int | None] | None = None
 _app_auth_instance: GitHubAppAuth | None = None
 
+# Process-local TTL cache for non-secret `platform_github_app` presence/slug/oauth metadata.
+# Avoids 1-3 redundant D1 round-trips on every `/api/auth/me` and auth middleware check.
+_PLATFORM_APP_META_TTL_SECONDS = 60.0
+_platform_app_meta_lock = threading.Lock()
+# scope_id -> (expires_mono, exists, app_slug, has_oauth)
+_platform_app_meta_cache: dict[int, tuple[float, bool, str | None, bool]] = {}
+
+
+def _invalidate_platform_app_meta(scope_id: int | None = None) -> None:
+    with _platform_app_meta_lock:
+        if scope_id is None:
+            _platform_app_meta_cache.clear()
+        else:
+            _platform_app_meta_cache.pop(scope_id, None)
+
+
+def _get_platform_app_meta(db: Session) -> tuple[bool, str | None, bool]:
+    """Return `(exists, app_slug, has_oauth)` for singleton `platform_github_app` with 60s TTL."""
+    scope = db_cache_scope(db)
+    now_mono = time.monotonic()
+    with _platform_app_meta_lock:
+        cached = _platform_app_meta_cache.get(scope)
+        if cached is not None and cached[0] > now_mono:
+            return cached[1], cached[2], cached[3]
+
+    row = get_platform_github_app(db)
+    if row is None:
+        meta = (False, None, False)
+    else:
+        meta = (
+            True,
+            (row.app_slug or "").strip() or None,
+            bool(row.client_id) and bool(row.client_secret_ciphertext),
+        )
+    with _platform_app_meta_lock:
+        if len(_platform_app_meta_cache) > 128:
+            _platform_app_meta_cache.clear()
+        _platform_app_meta_cache[scope] = (now_mono + _PLATFORM_APP_META_TTL_SECONDS, *meta)
+    return meta
+
+
+@event.listens_for(PlatformGitHubApp, "after_insert")
+@event.listens_for(PlatformGitHubApp, "after_update")
+@event.listens_for(PlatformGitHubApp, "after_delete")
+def _on_platform_github_app_change(_mapper: object, connection: object, _target: object) -> None:
+    engine = getattr(connection, "engine", None)
+    _invalidate_platform_app_meta(db_cache_scope_for_engine(engine) if engine is not None else None)
+
 
 def clear_github_app_auth_cache() -> None:
     """Clear the cached `GitHubAppAuth` singleton (e.g. after manifest provisioning or in tests)."""
@@ -212,6 +303,7 @@ def clear_github_app_auth_cache() -> None:
     with _app_auth_lock:
         _app_auth_key = None
         _app_auth_instance = None
+    _invalidate_platform_app_meta()
     try:
         from roe_bisect.async_github import clear_async_github_app_auth_cache
 
@@ -258,8 +350,10 @@ def has_configured_github_app(settings: Settings, db: Session | None = None) -> 
     """Return True when either env-based or DB-backed `platform_github_app` credentials exist."""
     if settings.has_github_app:
         return True
-    if db is not None and get_platform_github_app(db) is not None:
-        return True
+    if db is not None:
+        exists, _, _ = _get_platform_app_meta(db)
+        if exists:
+            return True
     return False
 
 
@@ -332,23 +426,23 @@ def resolve_github_app_slug(
     if env_slug and all(ch.isascii() and (ch.isalnum() or ch == "-") for ch in env_slug):
         return env_slug
     has_key_path = bool(settings.github_app_id and settings.github_app_private_key_path)
-    if not has_key_path and db is not None:
-        row = get_platform_github_app(db)
-        if row is not None and row.app_slug:
-            return row.app_slug
+    db_exists = False
+    db_slug: str | None = None
+    if db is not None:
+        db_exists, db_slug, _ = _get_platform_app_meta(db)
+        if not has_key_path and db_slug:
+            return db_slug
     if settings.has_github_app:
         try:
-            auth = get_github_app_auth(settings, db=db)
+            auth = get_github_app_auth(settings, db=db if db_exists else None)
             if auth._app_slug:
                 return auth._app_slug
             if allow_network:
                 return auth.get_app_slug()
         except Exception:
             return None
-    if db is not None:
-        row = get_platform_github_app(db)
-        if row is not None and row.app_slug:
-            return row.app_slug
+    if db_slug:
+        return db_slug
     return None
 
 
@@ -373,6 +467,19 @@ def resolve_effective_webhook_secret(settings: Settings, db: Session | None = No
     return None
 
 
+def has_effective_oauth_credentials(
+    settings: Settings, db: Session | None = None
+) -> bool:
+    """Fast check whether OAuth credentials exist (env or DB) without Fernet-decrypting secrets."""
+    if settings.github_oauth_client_id and settings.github_oauth_client_secret:
+        return True
+    if db is not None:
+        _, _, has_oauth = _get_platform_app_meta(db)
+        if has_oauth:
+            return True
+    return False
+
+
 def resolve_effective_oauth_credentials(
     settings: Settings, db: Session | None = None
 ) -> tuple[str | None, str | None]:
@@ -390,12 +497,14 @@ def resolve_runtime_github_token(
     settings: Settings,
     *,
     installation_id: int | None = None,
+    repositories: Sequence[str] | None = None,
     db: Session | None = None,
 ) -> str:
     """Return a GitHub App installation token when configured (env or DB), else PAT / `gh`."""
     if has_configured_github_app(settings, db=db):
         return get_github_app_auth(settings, db=db).get_installation_token(
-            installation_id=installation_id
+            installation_id=installation_id,
+            repositories=repositories,
         )
     return resolve_github_token(settings.github_token)
 
@@ -404,23 +513,35 @@ def create_github_client(
     settings: Settings,
     *,
     installation_id: int | None = None,
+    repositories: Sequence[str] | None = None,
     db: Session | None = None,
     timeout: float = 60.0,
     max_retries: int = 5,
 ) -> GitHubClient:
+    repo_scope = normalize_token_repositories(repositories)
     if has_configured_github_app(settings, db=db):
         auth = get_github_app_auth(settings, db=db)
-        token = auth.get_installation_token(installation_id=installation_id)
+        token = auth.get_installation_token(
+            installation_id=installation_id,
+            repositories=repo_scope,
+        )
         return GitHubClient(
             token=token,
             timeout=timeout,
             max_retries=max_retries,
             token_refresher=lambda: auth.get_installation_token(
-                installation_id=installation_id, force_refresh=True
+                installation_id=installation_id,
+                repositories=repo_scope,
+                force_refresh=True,
             ),
         )
     return GitHubClient(
-        token=resolve_runtime_github_token(settings, installation_id=installation_id, db=db),
+        token=resolve_runtime_github_token(
+            settings,
+            installation_id=installation_id,
+            repositories=repo_scope,
+            db=db,
+        ),
         timeout=timeout,
         max_retries=max_retries,
     )

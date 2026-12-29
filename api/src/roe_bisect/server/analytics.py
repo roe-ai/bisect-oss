@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import calendar
 import statistics
+import threading
+import time
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -10,9 +12,15 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import and_, case, func, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy import String, and_, case, cast, event, exists, func, literal, not_, or_, select
+from sqlalchemy.orm import Session, defer
 
+from roe_bisect.d1_dialect import (
+    db_cache_scope,
+    db_cache_scope_for_engine,
+    execute_read_batch,
+    is_d1_session,
+)
 from roe_bisect.models import (
     AppSetting,
     AuditAutofixJob,
@@ -28,13 +36,19 @@ from roe_bisect.models import (
     KbSnapshot,
     LocalPrereview,
     McpToken,
+    OrgMembership,
     PullRequest,
     Repo,
     RepoAuditRun,
     TeamMembership,
 )
 from roe_bisect.pr_context import compute_pr_merge_status
-from roe_bisect.pricing import TokenUsage, all_model_rates_dict, compute_cost_breakdown
+from roe_bisect.pricing import (
+    TokenUsage,
+    all_model_rates_dict,
+    compute_cost_breakdown,
+    lookup_rates,
+)
 
 try:
     from roe_bisect.reviewer.agy_quota import (
@@ -126,8 +140,8 @@ class _LightRun:
     started_at: datetime
     completed_at: datetime | None
     billing_mode: str | None
-    stored_weekly_pct: str | None
-    stored_5h_pct: str | None
+    stored_weekly_pct: float | str | None
+    stored_5h_pct: float | str | None
     stored_method: str | None
     fallback_from_backend: str | None
 
@@ -209,16 +223,18 @@ def _load_pr_meta(
     by_id: dict[int, tuple[str, str]] = {}
     by_pair: dict[tuple[int, int], tuple[str, str]] = {}
     if pr_ids:
-        for chunk in _chunked_seq(pr_ids, 80):
-            for pid, rid, num, title, url in session.execute(
-                select(
-                    PullRequest.id,
-                    PullRequest.repo_id,
-                    PullRequest.number,
-                    PullRequest.title,
-                    PullRequest.url,
-                ).where(PullRequest.id.in_(chunk))
-            ).all():
+        id_stmts = [
+            select(
+                PullRequest.id,
+                PullRequest.repo_id,
+                PullRequest.number,
+                PullRequest.title,
+                PullRequest.url,
+            ).where(PullRequest.id.in_(chunk))
+            for chunk in _chunked_seq(pr_ids, 80)
+        ]
+        for res in execute_read_batch(session, id_stmts):
+            for pid, rid, num, title, url in res.all():
                 by_id[pid] = (title or "", url or "")
                 by_pair[(rid, num)] = (title or "", url or "")
     missing_pairs = (repo_pr_pairs or set()) - set(by_pair.keys())
@@ -226,21 +242,52 @@ def _load_pr_meta(
         by_repo_nums: dict[int, list[int]] = defaultdict(list)
         for rid, num in missing_pairs:
             by_repo_nums[rid].append(num)
-        for rid, nums in by_repo_nums.items():
-            for num_chunk in _chunked_seq(nums, 80):
-                for pid, r_id, num, title, url in session.execute(
-                    select(
-                        PullRequest.id,
-                        PullRequest.repo_id,
-                        PullRequest.number,
-                        PullRequest.title,
-                        PullRequest.url,
-                    ).where(PullRequest.repo_id == rid, PullRequest.number.in_(num_chunk))
-                ).all():
-                    if (r_id, num) in missing_pairs:
-                        by_id[pid] = (title or "", url or "")
-                        by_pair[(r_id, num)] = (title or "", url or "")
+        pair_stmts = [
+            select(
+                PullRequest.id,
+                PullRequest.repo_id,
+                PullRequest.number,
+                PullRequest.title,
+                PullRequest.url,
+            ).where(PullRequest.repo_id == rid, PullRequest.number.in_(num_chunk))
+            for rid, nums in by_repo_nums.items()
+            for num_chunk in _chunked_seq(nums, 80)
+        ]
+        for res in execute_read_batch(session, pair_stmts):
+            for pid, r_id, num, title, url in res.all():
+                if (r_id, num) in missing_pairs:
+                    by_id[pid] = (title or "", url or "")
+                    by_pair[(r_id, num)] = (title or "", url or "")
     return by_id, by_pair
+
+
+@dataclass(slots=True)
+class _LightRepo:
+    id: int
+    full_name: str
+    name: str
+    kb_tier: str | None
+
+
+@dataclass(slots=True)
+class _LightKbSnapshot:
+    id: int
+    repo_id: int
+    version_id: str | None
+    commit_sha: str
+    is_current: bool
+    prompt_tokens: int
+    cached_tokens: int
+    output_tokens: int
+    thinking_tokens: int
+    cost_usd: float
+    created_at: datetime
+    tier: str
+    domain_count: int
+
+
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 @dataclass(slots=True)
@@ -254,6 +301,12 @@ class AnalyticsFilters:
     author_logins: list[str] | None = None
     exclude_bots: bool = True
     source: str = "all"  # "all" | "bisect" | "greptile"
+    org_id: int | None = None
+    strict_multi_org: bool = False
+
+
+_MAX_ANALYTICS_SPAN_DAYS = 1500.0
+_MAX_HOURLY_GRANULARITY_DAYS = 14.0
 
 
 def resolve_range(
@@ -282,6 +335,10 @@ def resolve_range(
         raise ValueError("Supply start_time and end_time together, or omit both.")
 
     span_days = (end_utc - start_utc).total_seconds() / 86400.0
+    if span_days > _MAX_ANALYTICS_SPAN_DAYS:
+        raise ValueError(
+            f"Date range cannot exceed {int(_MAX_ANALYTICS_SPAN_DAYS)} days."
+        )
     if granularity == "auto":
         if span_days <= 2.5:
             gran = "hour"
@@ -293,6 +350,10 @@ def resolve_range(
             gran = "month"
     elif granularity in ("hour", "day", "week", "month", "year"):
         gran = granularity
+        if gran == "hour" and span_days > _MAX_HOURLY_GRANULARITY_DAYS:
+            raise ValueError(
+                f"Hourly granularity is only supported for ranges up to {int(_MAX_HOURLY_GRANULARITY_DAYS)} days."
+            )
     else:
         raise ValueError(f"Invalid granularity: {granularity!r}")
     return start_utc, end_utc, tz, gran
@@ -300,6 +361,63 @@ def resolve_range(
 
 def _as_utc(dt: datetime) -> datetime:
     return dt.astimezone(UTC) if dt.tzinfo else dt.replace(tzinfo=UTC)
+
+
+def _parse_sql_dt(val: Any) -> datetime | None:
+    """Parse a SQLAlchemy DateTime value or raw SQLite ISO string returned by aggregate funcs."""
+    if val is None:
+        return None
+    if isinstance(val, datetime):
+        return _as_utc(val)
+    if isinstance(val, str):
+        text = val.strip()
+        if not text:
+            return None
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            return _as_utc(datetime.fromisoformat(text))
+        except ValueError:
+            return None
+    return None
+
+
+def _is_whole_hour_tz(tz: ZoneInfo, start_utc: datetime, end_utc: datetime) -> bool:
+    """Return True when `tz` has whole-hour UTC offsets across `[start_utc, end_utc]`."""
+    mid_utc = start_utc + (end_utc - start_utc) / 2
+    for sample in (start_utc, mid_utc, end_utc):
+        off = sample.astimezone(tz).utcoffset()
+        if off is None or int(off.total_seconds()) % 3600 != 0:
+            return False
+    return True
+
+
+def _utc_hour_str_to_bucket(hour_str: str, tz: ZoneInfo, granularity: str) -> str:
+    """Map SQLite `strftime('%Y-%m-%d %H', col)` UTC hour string to exact local bucket key."""
+    # Format: "YYYY-MM-DD HH"
+    dt = datetime(
+        int(hour_str[0:4]),
+        int(hour_str[5:7]),
+        int(hour_str[8:10]),
+        int(hour_str[11:13]),
+        tzinfo=UTC,
+    )
+    return _bucket_key(dt, tz, granularity)
+
+
+def _sql_is_cli_plan_expr() -> Any:
+    """Strict 2-valued SQL predicate matching `is_cli_plan_run(backend, billing_mode, source)`.
+
+    Uses `COALESCE` on all columns so `not_(_sql_is_cli_plan_expr())` never evaluates to SQL
+    `UNKNOWN` (NULL) on legacy rows.
+    """
+    return and_(
+        func.coalesce(BotReviewRun.source, "") == "bisect",
+        func.coalesce(BotReviewRun.backend, "") == "agy",
+        func.trim(func.coalesce(BotReviewRun.billing_mode, "")).not_in(
+            ("agy_gemini_api", "api_payg")
+        ),
+    )
 
 
 def _bucket_key(dt: datetime, tz: ZoneInfo, granularity: str) -> str:
@@ -324,23 +442,110 @@ def _pct_delta(current: float | None, previous: float | None) -> float | None:
     return round(((current - previous) / previous) * 100.0, 1)
 
 
+_ORG_REPOS_CACHE_TTL_SECONDS = 30.0
+_ORG_REPOS_CACHE_LOCK = threading.Lock()
+# (engine_scope, org_id_or_none, strict_multi_org) -> (expires_mono, list[_LightRepo])
+_ORG_REPOS_CACHE: dict[tuple[int, int | None, bool], tuple[float, list[_LightRepo]]] = {}
+
+
+def clear_analytics_repo_cache(scope_id: int | None = None) -> None:
+    """Clear process-local cached org repo maps used by analytics scope resolution."""
+    with _ORG_REPOS_CACHE_LOCK:
+        if scope_id is None:
+            _ORG_REPOS_CACHE.clear()
+        else:
+            stale = [k for k in _ORG_REPOS_CACHE if k[0] == scope_id]
+            for k in stale:
+                _ORG_REPOS_CACHE.pop(k, None)
+
+
+@event.listens_for(Repo, "after_insert")
+@event.listens_for(Repo, "after_update")
+@event.listens_for(Repo, "after_delete")
+def _on_repo_table_change(_mapper: object, connection: object, _target: object) -> None:
+    engine = getattr(connection, "engine", None)
+    clear_analytics_repo_cache(db_cache_scope_for_engine(engine) if engine is not None else None)
+
+
+def get_cached_org_repo_map(
+    session: Session,
+    *,
+    org_id: int | None,
+    strict_multi_org: bool,
+) -> dict[int, _LightRepo]:
+    """Return `{repo_id: _LightRepo}` for an org, cached per-session and (on D1) for 30s."""
+    if strict_multi_org and org_id is None:
+        return {}
+    sess_key = (org_id if strict_multi_org else None, bool(strict_multi_org))
+    sess_cache = session.info.get("_bisect_org_repos_cache")
+    if isinstance(sess_cache, dict) and sess_key in sess_cache:
+        return dict(sess_cache[sess_key])
+
+    use_d1_cache = is_d1_session(session)
+    cache_key: tuple[int, int | None, bool] | None = None
+    now_mono = time.monotonic()
+    if use_d1_cache:
+        cache_key = (db_cache_scope(session), sess_key[0], sess_key[1])
+        with _ORG_REPOS_CACHE_LOCK:
+            hit = _ORG_REPOS_CACHE.get(cache_key)
+            if hit is not None and hit[0] > now_mono:
+                repo_map = {r.id: r for r in hit[1]}
+                session.info.setdefault("_bisect_org_repos_cache", {})[sess_key] = repo_map
+                return dict(repo_map)
+
+    repo_stmt = select(Repo.id, Repo.full_name, Repo.name, Repo.kb_tier).order_by(Repo.full_name)
+    if strict_multi_org:
+        repo_stmt = repo_stmt.where(Repo.org_id == org_id)
+    light_repos = [
+        _LightRepo(id=int(rid), full_name=fname, name=rname, kb_tier=ktier)
+        for rid, fname, rname, ktier in session.execute(repo_stmt).all()
+    ]
+    repo_map = {r.id: r for r in light_repos}
+    session.info.setdefault("_bisect_org_repos_cache", {})[sess_key] = repo_map
+    if cache_key is not None:
+        with _ORG_REPOS_CACHE_LOCK:
+            if len(_ORG_REPOS_CACHE) > 256:
+                expired = [k for k, (exp, _) in _ORG_REPOS_CACHE.items() if exp <= now_mono]
+                for k in expired:
+                    _ORG_REPOS_CACHE.pop(k, None)
+                if len(_ORG_REPOS_CACHE) > 256:
+                    _ORG_REPOS_CACHE.clear()
+            _ORG_REPOS_CACHE[cache_key] = (
+                now_mono + _ORG_REPOS_CACHE_TTL_SECONDS,
+                light_repos,
+            )
+    return dict(repo_map)
+
+
 def _resolve_scope(
     session: Session, filters: AnalyticsFilters
-) -> tuple[dict[int, Repo], set[str] | None]:
-    repos = session.scalars(select(Repo).order_by(Repo.full_name)).all()
+) -> tuple[dict[int, _LightRepo], set[str] | None]:
+    if filters.strict_multi_org and filters.org_id is None:
+        return {}, set()
+    if filters.repository_names == ["__bisect_empty_org_scope__"]:
+        return {}, set()
+
+    repo_map = get_cached_org_repo_map(
+        session, org_id=filters.org_id, strict_multi_org=filters.strict_multi_org
+    )
     if filters.repository_names:
         wanted = set(filters.repository_names)
-        repos = [r for r in repos if r.full_name in wanted or r.name in wanted]
-    repo_map = {r.id: r for r in repos}
+        repo_map = {
+            rid: repo
+            for rid, repo in repo_map.items()
+            if repo.full_name in wanted or repo.name in wanted
+        }
+    if not repo_map:
+        return {}, set() if filters.author_logins is not None or filters.team_names else None
 
     author_scope: set[str] | None = None
     if filters.team_names:
-        teams = session.scalars(
-            select(GitHubTeam).where(
-                GitHubTeam.name.in_(filters.team_names) | GitHubTeam.slug.in_(filters.team_names)
-            )
-        ).all()
-        team_ids = [t.id for t in teams]
+        team_stmt = select(GitHubTeam.id).where(
+            GitHubTeam.name.in_(filters.team_names) | GitHubTeam.slug.in_(filters.team_names)
+        )
+        if filters.strict_multi_org:
+            team_stmt = team_stmt.where(GitHubTeam.org_id == filters.org_id)
+        team_ids = list(session.scalars(team_stmt).all())
         if not team_ids:
             author_scope = set()
         else:
@@ -358,38 +563,213 @@ def _resolve_scope(
     return repo_map, author_scope
 
 
-def list_filter_options(session: Session) -> dict[str, Any]:
-    repos = session.scalars(select(Repo).where(Repo.is_archived.is_(False)).order_by(Repo.full_name)).all()
-    teams = session.scalars(select(GitHubTeam).order_by(GitHubTeam.name)).all()
-    users = session.scalars(select(GitHubUser).order_by(GitHubUser.login)).all()
+def list_filter_options(
+    session: Session,
+    *,
+    org_id: int | None = None,
+    strict_multi_org: bool = False,
+) -> dict[str, Any]:
+    if strict_multi_org and org_id is None:
+        return {
+            "repositories": [],
+            "teams": [],
+            "authors": [],
+            "sources": ["all", "bisect", "greptile"],
+            "severities": ["P0", "P1", "P2"],
+            "statuses": ["open", "addressed", "dismissed"],
+        }
+
+    repo_stmt = (
+        select(
+            Repo.id,
+            Repo.full_name,
+            Repo.name,
+            Repo.reviews_enabled,
+            Repo.auto_merge_enabled,
+            Repo.kb_tier,
+        )
+        .where(Repo.is_archived.is_(False))
+        .order_by(Repo.full_name)
+    )
+    team_stmt = select(GitHubTeam.slug, GitHubTeam.name).order_by(GitHubTeam.name)
+    if strict_multi_org:
+        repo_stmt = repo_stmt.where(Repo.org_id == org_id)
+        team_stmt = team_stmt.where(GitHubTeam.org_id == org_id)
+
+    user_stmt = select(
+        GitHubUser.login,
+        GitHubUser.name,
+        GitHubUser.avatar_url,
+        GitHubUser.is_bot,
+        GitHubUser.is_org_member,
+        GitHubUser.org_role,
+    ).order_by(GitHubUser.login)
+
+    if strict_multi_org:
+        member_stmt = (
+            select(GitHubUser.login)
+            .distinct()
+            .join(OrgMembership, OrgMembership.user_id == GitHubUser.id)
+            .where(OrgMembership.org_id == org_id)
+            .limit(500)
+        )
+        pr_login_stmt = (
+            select(PullRequest.author_login)
+            .distinct()
+            .join(Repo, Repo.id == PullRequest.repo_id)
+            .where(Repo.org_id == org_id, PullRequest.author_login.is_not(None))
+            .limit(500)
+        )
+        run_login_stmt = (
+            select(BotReviewRun.pr_author_login)
+            .distinct()
+            .join(Repo, Repo.id == BotReviewRun.repo_id)
+            .where(Repo.org_id == org_id, BotReviewRun.pr_author_login.is_not(None))
+            .limit(500)
+        )
+        r_repos, r_teams, r_members, r_pr_logins, r_run_logins = execute_read_batch(
+            session,
+            [repo_stmt, team_stmt, member_stmt, pr_login_stmt, run_login_stmt],
+        )
+        repo_rows = r_repos.all()
+        team_rows = r_teams.all()
+        member_logins = r_members.scalars().all()
+        pr_logins = r_pr_logins.scalars().all()
+        run_logins = r_run_logins.scalars().all()
+        allowed_authors_lower = {
+            str(login).lower()
+            for login in (*member_logins, *pr_logins, *run_logins)
+            if login
+        }
+        if not allowed_authors_lower:
+            user_rows = []
+        elif len(allowed_authors_lower) <= 80:
+            user_rows = list(
+                session.execute(
+                    user_stmt.where(func.lower(GitHubUser.login).in_(allowed_authors_lower))
+                ).all()
+            )
+        else:
+            collected_users: list[Any] = []
+            chunk_stmts = [
+                user_stmt.where(func.lower(GitHubUser.login).in_(login_chunk))
+                for login_chunk in _chunked_seq(allowed_authors_lower, 80)
+            ]
+            for r_u in execute_read_batch(session, chunk_stmts):
+                collected_users.extend(r_u.all())
+            collected_users.sort(key=lambda r: str(r[0] or ""))
+            user_rows = collected_users
+    else:
+        r_repos, r_teams, r_users = execute_read_batch(
+            session, [repo_stmt, team_stmt, user_stmt]
+        )
+        repo_rows = r_repos.all()
+        team_rows = r_teams.all()
+        user_rows = r_users.all()
+
     return {
         "repositories": [
             {
-                "id": r.id,
-                "full_name": r.full_name,
-                "name": r.name,
-                "reviews_enabled": r.reviews_enabled,
-                "auto_merge_enabled": r.auto_merge_enabled,
-                "kb_tier": r.kb_tier,
+                "id": int(rid),
+                "full_name": full_name,
+                "name": name,
+                "reviews_enabled": bool(reviews_enabled),
+                "auto_merge_enabled": bool(auto_merge_enabled),
+                "kb_tier": kb_tier,
             }
-            for r in repos
+            for rid, full_name, name, reviews_enabled, auto_merge_enabled, kb_tier in repo_rows
         ],
-        "teams": [{"slug": t.slug, "name": t.name} for t in teams],
+        "teams": [{"slug": slug, "name": name} for slug, name in team_rows],
         "authors": [
             {
-                "login": u.login,
-                "name": u.name,
-                "avatar_url": u.avatar_url,
-                "is_bot": u.is_bot,
-                "is_org_member": u.is_org_member,
-                "org_role": (u.org_role or "member") if u.is_org_member else None,
+                "login": login,
+                "name": name,
+                "avatar_url": avatar_url,
+                "is_bot": bool(is_bot),
+                "is_org_member": bool(is_org_member),
+                "org_role": (org_role or "member") if is_org_member else None,
             }
-            for u in users
+            for login, name, avatar_url, is_bot, is_org_member, org_role in user_rows
         ],
         "sources": ["all", "bisect", "greptile"],
         "severities": ["P0", "P1", "P2"],
         "statuses": ["open", "addressed", "dismissed"],
     }
+
+
+_REPO_SUBQUERY_THRESHOLD = 40
+
+
+def _should_use_repo_subquery(
+    repo_ids: set[int] | list[int],
+    filters: AnalyticsFilters | None = None,
+) -> bool:
+    return (
+        filters is not None
+        and not filters.repository_names
+        and len(repo_ids) > _REPO_SUBQUERY_THRESHOLD
+    )
+
+
+def _repo_scope_clause(
+    col: Any,
+    repo_ids: set[int] | list[int],
+    filters: AnalyticsFilters | None = None,
+) -> Any:
+    """Return a repo_id SQL predicate that stays well below Cloudflare D1's 100-param cap."""
+    if _should_use_repo_subquery(repo_ids, filters):
+        assert filters is not None
+        subq = select(Repo.id)
+        if filters.strict_multi_org:
+            subq = subq.where(Repo.org_id == filters.org_id)
+        return col.in_(subq)
+    return col.in_(repo_ids)
+
+
+def _bot_logins_subquery() -> Any:
+    return select(GitHubUser.login).where(
+        GitHubUser.is_bot.is_(True), GitHubUser.login.is_not(None)
+    )
+
+
+def _build_merged_prs_light_stmts(
+    *,
+    repo_ids: set[int],
+    author_scope: set[str] | None,
+    exclude_bots: bool,
+    start_utc: datetime,
+    end_utc: datetime,
+    filters: AnalyticsFilters | None = None,
+) -> list[Any]:
+    if not repo_ids or (author_scope is not None and not author_scope):
+        return []
+    use_subq = _should_use_repo_subquery(repo_ids, filters)
+    chunks: list[list[int]] = [[]] if use_subq else _chunked_seq(repo_ids, 80)
+    stmts: list[Any] = []
+    for chunk in chunks:
+        repo_cond = (
+            _repo_scope_clause(PullRequest.repo_id, repo_ids, filters)
+            if use_subq
+            else PullRequest.repo_id.in_(chunk)
+        )
+        pr_stmt = select(
+            PullRequest.repo_id,
+            PullRequest.number,
+            PullRequest.author_login,
+            PullRequest.merged_at,
+            PullRequest.merge_time_seconds,
+        ).where(
+            repo_cond,
+            PullRequest.merged_at.is_not(None),
+            PullRequest.merged_at >= start_utc,
+            PullRequest.merged_at < end_utc,
+        )
+        if exclude_bots:
+            pr_stmt = pr_stmt.where(PullRequest.author_is_bot.is_(False))
+        if author_scope is not None:
+            pr_stmt = pr_stmt.where(PullRequest.author_login.in_(author_scope))
+        stmts.append(pr_stmt)
+    return stmts
 
 
 def _load_merged_prs_light(
@@ -400,35 +780,140 @@ def _load_merged_prs_light(
     exclude_bots: bool,
     start_utc: datetime,
     end_utc: datetime,
+    filters: AnalyticsFilters | None = None,
 ) -> list[_LightPr]:
+    stmts = _build_merged_prs_light_stmts(
+        repo_ids=repo_ids,
+        author_scope=author_scope,
+        exclude_bots=exclude_bots,
+        start_utc=start_utc,
+        end_utc=end_utc,
+        filters=filters,
+    )
+    if not stmts:
+        return []
+    out: list[_LightPr] = []
+    for res in execute_read_batch(session, stmts):
+        out.extend(
+            _LightPr(
+                repo_id=row[0],
+                number=row[1],
+                author_login=row[2],
+                merged_at=row[3],
+                merge_time_seconds=row[4],
+            )
+            for row in res.all()
+        )
+    return out
+
+
+def _build_runs_light_stmts(
+    *,
+    repo_ids: set[int],
+    author_scope: set[str] | None,
+    exclude_bots: bool,
+    source: str,
+    start_utc: datetime,
+    end_utc: datetime,
+    bot_logins: set[str] | None = None,
+    include_all_bisect: bool = False,
+    order_desc: bool = False,
+    include_triggered_by_in_author_scope: bool = False,
+    filters: AnalyticsFilters | None = None,
+) -> list[Any]:
+    """Build scalar BotReviewRun projection queries (never touches heavy trace_json/markdown blobs)."""
     if not repo_ids or (author_scope is not None and not author_scope):
         return []
-    pr_stmt = select(
-        PullRequest.repo_id,
-        PullRequest.number,
-        PullRequest.author_login,
-        PullRequest.merged_at,
-        PullRequest.merge_time_seconds,
-    ).where(
-        PullRequest.repo_id.in_(repo_ids),
-        PullRequest.merged_at.is_not(None),
-        PullRequest.merged_at >= start_utc,
-        PullRequest.merged_at < end_utc,
-    )
-    if exclude_bots:
-        pr_stmt = pr_stmt.where(PullRequest.author_is_bot.is_(False))
-    if author_scope is not None:
-        pr_stmt = pr_stmt.where(PullRequest.author_login.in_(author_scope))
-    return [
-        _LightPr(
-            repo_id=row[0],
-            number=row[1],
-            author_login=row[2],
-            merged_at=row[3],
-            merge_time_seconds=row[4],
+    use_subq = _should_use_repo_subquery(repo_ids, filters)
+    chunks: list[list[int]] = [[]] if use_subq else _chunked_seq(repo_ids, 80)
+    stmts: list[Any] = []
+    for chunk in chunks:
+        repo_cond = (
+            _repo_scope_clause(BotReviewRun.repo_id, repo_ids, filters)
+            if use_subq
+            else BotReviewRun.repo_id.in_(chunk)
         )
-        for row in session.execute(pr_stmt).all()
-    ]
+        stmt = select(
+            BotReviewRun.id,
+            BotReviewRun.source,
+            BotReviewRun.repo_id,
+            BotReviewRun.pull_request_id,
+            BotReviewRun.pr_number,
+            BotReviewRun.pr_author_login,
+            BotReviewRun.triggered_by,
+            BotReviewRun.round_number,
+            BotReviewRun.shadow_mode,
+            BotReviewRun.status,
+            BotReviewRun.confidence_score,
+            BotReviewRun.backend,
+            BotReviewRun.model,
+            BotReviewRun.thinking_level,
+            BotReviewRun.turns_used,
+            BotReviewRun.prompt_tokens,
+            BotReviewRun.cached_tokens,
+            BotReviewRun.output_tokens,
+            BotReviewRun.thinking_tokens,
+            BotReviewRun.cost_usd,
+            BotReviewRun.latency_ms,
+            BotReviewRun.budget_exhausted,
+            BotReviewRun.started_at,
+            BotReviewRun.completed_at,
+            BotReviewRun.billing_mode,
+            BotReviewRun.cli_weekly_usage_pct,
+            BotReviewRun.cli_5h_usage_pct,
+            BotReviewRun.cli_usage_method,
+            BotReviewRun.fallback_from_backend,
+        ).where(
+            repo_cond,
+            BotReviewRun.started_at >= start_utc,
+            BotReviewRun.started_at < end_utc,
+        )
+        if include_all_bisect:
+            if source == "bisect":
+                stmt = stmt.where(BotReviewRun.source == "bisect")
+            elif source == "greptile":
+                stmt = stmt.where(
+                    BotReviewRun.source == "greptile",
+                    BotReviewRun.shadow_mode.is_(False),
+                    BotReviewRun.status == "completed",
+                )
+            else:
+                stmt = stmt.where(
+                    or_(
+                        BotReviewRun.source == "bisect",
+                        and_(
+                            BotReviewRun.shadow_mode.is_(False),
+                            BotReviewRun.status == "completed",
+                        ),
+                    )
+                )
+        else:
+            stmt = stmt.where(
+                BotReviewRun.shadow_mode.is_(False),
+                BotReviewRun.status == "completed",
+            )
+            if source in ("bisect", "greptile"):
+                stmt = stmt.where(BotReviewRun.source == source)
+
+        if author_scope is not None:
+            if include_triggered_by_in_author_scope:
+                stmt = stmt.where(
+                    or_(
+                        BotReviewRun.pr_author_login.in_(author_scope),
+                        BotReviewRun.triggered_by.in_(author_scope),
+                    )
+                )
+            else:
+                stmt = stmt.where(BotReviewRun.pr_author_login.in_(author_scope))
+        if exclude_bots:
+            if bot_logins is None:
+                stmt = stmt.where(BotReviewRun.pr_author_login.not_in(_bot_logins_subquery()))
+            elif bot_logins:
+                stmt = stmt.where(BotReviewRun.pr_author_login.not_in(bot_logins))
+        if order_desc:
+            stmt = stmt.order_by(BotReviewRun.started_at.desc())
+        stmts.append(stmt)
+    return stmts
 
 
 def _load_runs_light(
@@ -443,80 +928,86 @@ def _load_runs_light(
     bot_logins: set[str],
     include_all_bisect: bool = False,
     order_desc: bool = False,
+    include_triggered_by_in_author_scope: bool = False,
+    filters: AnalyticsFilters | None = None,
 ) -> list[_LightRun]:
-    """Load BotReviewRun rows using scalar + JSON-key projections (skips heavy trace/markdown blobs)."""
+    """Load BotReviewRun rows using scalar projections (skips heavy trace/markdown blobs)."""
+    stmts = _build_runs_light_stmts(
+        repo_ids=repo_ids,
+        author_scope=author_scope,
+        exclude_bots=exclude_bots,
+        source=source,
+        start_utc=start_utc,
+        end_utc=end_utc,
+        bot_logins=bot_logins,
+        include_all_bisect=include_all_bisect,
+        order_desc=order_desc,
+        include_triggered_by_in_author_scope=include_triggered_by_in_author_scope,
+        filters=filters,
+    )
+    if not stmts:
+        return []
+    out: list[_LightRun] = []
+    for res in execute_read_batch(session, stmts):
+        out.extend(_LightRun(*row) for row in res.all())
+    if order_desc and len(stmts) > 1:
+        out.sort(key=lambda r: _as_utc(r.started_at), reverse=True)
+    return out
+
+
+def _build_findings_light_stmts(
+    *,
+    repo_ids: set[int],
+    author_scope: set[str] | None,
+    exclude_bots: bool,
+    source: str,
+    start_utc: datetime,
+    end_utc: datetime,
+    bot_logins: set[str] | None = None,
+    filters: AnalyticsFilters | None = None,
+) -> list[Any]:
     if not repo_ids or (author_scope is not None and not author_scope):
         return []
-    stmt = select(
-        BotReviewRun.id,
-        BotReviewRun.source,
-        BotReviewRun.repo_id,
-        BotReviewRun.pull_request_id,
-        BotReviewRun.pr_number,
-        BotReviewRun.pr_author_login,
-        BotReviewRun.triggered_by,
-        BotReviewRun.round_number,
-        BotReviewRun.shadow_mode,
-        BotReviewRun.status,
-        BotReviewRun.confidence_score,
-        BotReviewRun.backend,
-        BotReviewRun.model,
-        BotReviewRun.thinking_level,
-        BotReviewRun.turns_used,
-        BotReviewRun.prompt_tokens,
-        BotReviewRun.cached_tokens,
-        BotReviewRun.output_tokens,
-        BotReviewRun.thinking_tokens,
-        BotReviewRun.cost_usd,
-        BotReviewRun.latency_ms,
-        BotReviewRun.budget_exhausted,
-        BotReviewRun.started_at,
-        BotReviewRun.completed_at,
-        BotReviewRun.trace_json["billing_mode"].as_string(),
-        BotReviewRun.trace_json["cli_weekly_usage_pct"].as_string(),
-        BotReviewRun.trace_json["cli_5h_usage_pct"].as_string(),
-        BotReviewRun.trace_json["cli_usage_method"].as_string(),
-        BotReviewRun.trace_json["fallback_from_backend"].as_string(),
-    ).where(
-        BotReviewRun.repo_id.in_(repo_ids),
-        BotReviewRun.started_at >= start_utc,
-        BotReviewRun.started_at < end_utc,
-    )
-    if include_all_bisect:
-        if source == "bisect":
-            stmt = stmt.where(BotReviewRun.source == "bisect")
-        elif source == "greptile":
-            stmt = stmt.where(
-                BotReviewRun.source == "greptile",
-                BotReviewRun.shadow_mode.is_(False),
-                BotReviewRun.status == "completed",
-            )
-        else:
-            stmt = stmt.where(
-                or_(
-                    BotReviewRun.source == "bisect",
-                    and_(
-                        BotReviewRun.shadow_mode.is_(False),
-                        BotReviewRun.status == "completed",
-                    ),
-                )
-            )
-    else:
-        stmt = stmt.where(
-            BotReviewRun.shadow_mode.is_(False),
-            BotReviewRun.status == "completed",
+    use_subq = _should_use_repo_subquery(repo_ids, filters)
+    chunks: list[list[int]] = [[]] if use_subq else _chunked_seq(repo_ids, 80)
+    stmts: list[Any] = []
+    for chunk in chunks:
+        repo_cond = (
+            _repo_scope_clause(BotFinding.repo_id, repo_ids, filters)
+            if use_subq
+            else BotFinding.repo_id.in_(chunk)
+        )
+        find_stmt = select(
+            BotFinding.id,
+            BotFinding.source,
+            BotFinding.run_id,
+            BotFinding.repo_id,
+            BotFinding.pr_number,
+            BotFinding.pr_author_login,
+            BotFinding.severity,
+            BotFinding.is_security,
+            BotFinding.status,
+            BotFinding.upvotes,
+            BotFinding.downvotes,
+            BotFinding.title,
+            BotFinding.url,
+            BotFinding.created_at_github,
+        ).where(
+            repo_cond,
+            BotFinding.created_at_github >= start_utc,
+            BotFinding.created_at_github < end_utc,
         )
         if source in ("bisect", "greptile"):
-            stmt = stmt.where(BotReviewRun.source == source)
-
-    if author_scope is not None:
-        stmt = stmt.where(BotReviewRun.pr_author_login.in_(author_scope))
-    if exclude_bots and bot_logins:
-        stmt = stmt.where(BotReviewRun.pr_author_login.not_in(bot_logins))
-    if order_desc:
-        stmt = stmt.order_by(BotReviewRun.started_at.desc())
-
-    return [_LightRun(*row) for row in session.execute(stmt).all()]
+            find_stmt = find_stmt.where(BotFinding.source == source)
+        if author_scope is not None:
+            find_stmt = find_stmt.where(BotFinding.pr_author_login.in_(author_scope))
+        if exclude_bots:
+            if bot_logins is None:
+                find_stmt = find_stmt.where(BotFinding.pr_author_login.not_in(_bot_logins_subquery()))
+            elif bot_logins:
+                find_stmt = find_stmt.where(BotFinding.pr_author_login.not_in(bot_logins))
+        stmts.append(find_stmt)
+    return stmts
 
 
 def _load_findings_light(
@@ -529,36 +1020,24 @@ def _load_findings_light(
     start_utc: datetime,
     end_utc: datetime,
     bot_logins: set[str],
+    filters: AnalyticsFilters | None = None,
 ) -> list[_LightFinding]:
-    if not repo_ids or (author_scope is not None and not author_scope):
-        return []
-    find_stmt = select(
-        BotFinding.id,
-        BotFinding.source,
-        BotFinding.run_id,
-        BotFinding.repo_id,
-        BotFinding.pr_number,
-        BotFinding.pr_author_login,
-        BotFinding.severity,
-        BotFinding.is_security,
-        BotFinding.status,
-        BotFinding.upvotes,
-        BotFinding.downvotes,
-        BotFinding.title,
-        BotFinding.url,
-        BotFinding.created_at_github,
-    ).where(
-        BotFinding.repo_id.in_(repo_ids),
-        BotFinding.created_at_github >= start_utc,
-        BotFinding.created_at_github < end_utc,
+    stmts = _build_findings_light_stmts(
+        repo_ids=repo_ids,
+        author_scope=author_scope,
+        exclude_bots=exclude_bots,
+        source=source,
+        start_utc=start_utc,
+        end_utc=end_utc,
+        bot_logins=bot_logins,
+        filters=filters,
     )
-    if source in ("bisect", "greptile"):
-        find_stmt = find_stmt.where(BotFinding.source == source)
-    if author_scope is not None:
-        find_stmt = find_stmt.where(BotFinding.pr_author_login.in_(author_scope))
-    if exclude_bots and bot_logins:
-        find_stmt = find_stmt.where(BotFinding.pr_author_login.not_in(bot_logins))
-    return [_LightFinding(*row) for row in session.execute(find_stmt).all()]
+    if not stmts:
+        return []
+    out: list[_LightFinding] = []
+    for res in execute_read_batch(session, stmts):
+        out.extend(_LightFinding(*row) for row in res.all())
+    return out
 
 
 def get_analytics_overview(
@@ -572,188 +1051,634 @@ def get_analytics_overview(
     )
     duration = end_utc - start_utc
     prev_start = start_utc - duration
-    prev_end = start_utc
 
     repo_map, author_scope = _resolve_scope(session, filters)
     repo_ids = set(repo_map.keys())
-    bot_logins = set(session.scalars(select(GitHubUser.login).where(GitHubUser.is_bot.is_(True))).all())
+    has_scope = bool(repo_ids) and (author_scope is None or bool(author_scope))
 
-    prs = _load_merged_prs_light(
-        session,
-        repo_ids=repo_ids,
-        author_scope=author_scope,
-        exclude_bots=filters.exclude_bots,
-        start_utc=start_utc,
-        end_utc=end_utc,
+    is_sqlite_dialect = (
+        getattr(getattr(session.get_bind(), "dialect", None), "name", "") == "sqlite"
     )
-    runs = _load_runs_light(
-        session,
-        repo_ids=repo_ids,
-        author_scope=author_scope,
-        exclude_bots=filters.exclude_bots,
-        source=filters.source,
-        start_utc=start_utc,
-        end_utc=end_utc,
-        bot_logins=bot_logins,
-    )
-    findings = _load_findings_light(
-        session,
-        repo_ids=repo_ids,
-        author_scope=author_scope,
-        exclude_bots=filters.exclude_bots,
-        source=filters.source,
-        start_utc=start_utc,
-        end_utc=end_utc,
-        bot_logins=bot_logins,
-    )
-    prev_prs = _load_merged_prs_light(
-        session,
-        repo_ids=repo_ids,
-        author_scope=author_scope,
-        exclude_bots=filters.exclude_bots,
-        start_utc=prev_start,
-        end_utc=prev_end,
-    )
-    prev_runs = _load_runs_light(
-        session,
-        repo_ids=repo_ids,
-        author_scope=author_scope,
-        exclude_bots=filters.exclude_bots,
-        source=filters.source,
-        start_utc=prev_start,
-        end_utc=prev_end,
-        bot_logins=bot_logins,
-    )
-    prev_findings = _load_findings_light(
-        session,
-        repo_ids=repo_ids,
-        author_scope=author_scope,
-        exclude_bots=filters.exclude_bots,
-        source=filters.source,
-        start_utc=prev_start,
-        end_utc=prev_end,
-        bot_logins=bot_logins,
-    )
+    use_sql_hour_findings = is_sqlite_dialect and _is_whole_hour_tz(tz, start_utc, end_utc)
+    use_subq = _should_use_repo_subquery(repo_ids, filters)
+    repo_chunks: list[list[int]] = [[]] if use_subq else _chunked_seq(repo_ids, 80)
 
-    finding_ids = [f.id for f in findings]
-    reply_dispositions: dict[str, int] = defaultdict(int)
-    if finding_ids:
-        for fid_chunk in _chunked_seq(finding_ids, 80):
-            for disp, cnt in session.execute(
-                select(FindingReply.disposition, func.count(FindingReply.id))
-                .where(
-                    FindingReply.finding_id.in_(fid_chunk),
-                    FindingReply.author_is_bot.is_(False),
+    def _rcond(col: Any, chunk: list[int]) -> Any:
+        return _repo_scope_clause(col, repo_ids, filters) if use_subq else col.in_(chunk)
+
+    def _run_common_conds(rcond: Any, win_start: datetime, win_end: datetime) -> list[Any]:
+        conds: list[Any] = [
+            rcond,
+            BotReviewRun.started_at >= win_start,
+            BotReviewRun.started_at < win_end,
+            BotReviewRun.shadow_mode.is_(False),
+            BotReviewRun.status == "completed",
+        ]
+        if filters.source in ("bisect", "greptile"):
+            conds.append(BotReviewRun.source == filters.source)
+        if author_scope is not None:
+            conds.append(BotReviewRun.pr_author_login.in_(author_scope))
+        if filters.exclude_bots:
+            conds.append(BotReviewRun.pr_author_login.not_in(_bot_logins_subquery()))
+        return conds
+
+    def _find_common_conds(rcond: Any, win_start: datetime, win_end: datetime) -> list[Any]:
+        conds: list[Any] = [
+            rcond,
+            BotFinding.created_at_github >= win_start,
+            BotFinding.created_at_github < win_end,
+        ]
+        if filters.source in ("bisect", "greptile"):
+            conds.append(BotFinding.source == filters.source)
+        if author_scope is not None:
+            conds.append(BotFinding.pr_author_login.in_(author_scope))
+        if filters.exclude_bots:
+            conds.append(BotFinding.pr_author_login.not_in(_bot_logins_subquery()))
+        return conds
+
+    def _pr_common_conds(rcond: Any, win_start: datetime, win_end: datetime) -> list[Any]:
+        conds: list[Any] = [
+            rcond,
+            PullRequest.merged_at.is_not(None),
+            PullRequest.merged_at >= win_start,
+            PullRequest.merged_at < win_end,
+        ]
+        if filters.exclude_bots:
+            conds.append(PullRequest.author_is_bot.is_(False))
+        if author_scope is not None:
+            conds.append(PullRequest.author_login.in_(author_scope))
+        return conds
+
+    # Batch ALL overview queries into ONE D1 /batch round-trip with SQL aggregates for the
+    # prior period and current findings (cutting D1 wire payloads from ~3.5 MB to ~150 KB).
+    ov_stmts: list[Any] = []
+    cur_pr_stmts = _build_merged_prs_light_stmts(
+        repo_ids=repo_ids,
+        author_scope=author_scope,
+        exclude_bots=filters.exclude_bots,
+        start_utc=start_utc,
+        end_utc=end_utc,
+        filters=filters,
+    )
+    cur_pr_slice = (len(ov_stmts), len(ov_stmts) + len(cur_pr_stmts))
+    ov_stmts.extend(cur_pr_stmts)
+
+    # Current-period runs: slim 17-col projection for Bisect runs + 3-col projection for external runs.
+    cur_bisect_stmts: list[Any] = []
+    cur_ext_stmts: list[Any] = []
+    if has_scope:
+        for chunk in repo_chunks:
+            rcond = _rcond(BotReviewRun.repo_id, chunk)
+            r_base = _run_common_conds(rcond, start_utc, end_utc)
+            if filters.source != "greptile":
+                cur_bisect_stmts.append(
+                    select(
+                        BotReviewRun.id,
+                        BotReviewRun.repo_id,
+                        BotReviewRun.pull_request_id,
+                        BotReviewRun.pr_number,
+                        BotReviewRun.backend,
+                        BotReviewRun.model,
+                        BotReviewRun.prompt_tokens,
+                        BotReviewRun.cached_tokens,
+                        BotReviewRun.output_tokens,
+                        BotReviewRun.thinking_tokens,
+                        BotReviewRun.cost_usd,
+                        BotReviewRun.budget_exhausted,
+                        BotReviewRun.started_at,
+                        BotReviewRun.completed_at,
+                        BotReviewRun.billing_mode,
+                        BotReviewRun.cli_weekly_usage_pct,
+                        BotReviewRun.cli_usage_method,
+                    ).where(*r_base, BotReviewRun.source == "bisect")
                 )
-                .group_by(FindingReply.disposition)
-            ).all():
-                reply_dispositions[disp] += int(cnt or 0)
+            if filters.source != "bisect":
+                cur_ext_stmts.append(
+                    select(
+                        BotReviewRun.repo_id,
+                        BotReviewRun.pr_number,
+                        BotReviewRun.started_at,
+                    ).where(*r_base, BotReviewRun.source != "bisect")
+                )
+    cur_bisect_slice = (len(ov_stmts), len(ov_stmts) + len(cur_bisect_stmts))
+    ov_stmts.extend(cur_bisect_stmts)
+    cur_ext_slice = (len(ov_stmts), len(ov_stmts) + len(cur_ext_stmts))
+    ov_stmts.extend(cur_ext_stmts)
 
-    reviewed_pr_keys = {(r.repo_id, r.pr_number) for r in runs}
-    merged_reviewed = [p for p in prs if (p.repo_id, p.number) in reviewed_pr_keys]
-    prev_reviewed_keys = {(r.repo_id, r.pr_number) for r in prev_runs}
-    prev_merged_reviewed = [p for p in prev_prs if (p.repo_id, p.number) in prev_reviewed_keys]
+    # Current-period findings: SQL GROUP BY on SQLite/D1 + whole-hour TZ (drops title/url blobs).
+    cur_find_agg_stmts: list[Any] = []
+    cur_find_pr_stmts: list[Any] = []
+    cur_find_raw_stmts: list[Any] = []
+    cur_find_upvoted_stmts: list[Any] = []
+    if has_scope:
+        for chunk in repo_chunks:
+            f_conds = _find_common_conds(_rcond(BotFinding.repo_id, chunk), start_utc, end_utc)
+            if use_sql_hour_findings:
+                hour_expr = func.strftime("%Y-%m-%d %H", BotFinding.created_at_github)
+                cur_find_agg_stmts.append(
+                    select(
+                        hour_expr,
+                        BotFinding.repo_id,
+                        BotFinding.severity,
+                        BotFinding.is_security,
+                        BotFinding.status,
+                        func.count(BotFinding.id),
+                        func.coalesce(func.sum(BotFinding.upvotes), 0),
+                        func.coalesce(func.sum(BotFinding.downvotes), 0),
+                    )
+                    .where(*f_conds)
+                    .group_by(
+                        hour_expr,
+                        BotFinding.repo_id,
+                        BotFinding.severity,
+                        BotFinding.is_security,
+                        BotFinding.status,
+                    )
+                )
+                cur_find_pr_stmts.append(
+                    select(
+                        hour_expr,
+                        BotFinding.repo_id,
+                        BotFinding.pr_number,
+                        func.count(BotFinding.id),
+                    )
+                    .where(*f_conds)
+                    .group_by(hour_expr, BotFinding.repo_id, BotFinding.pr_number)
+                )
+            else:
+                cur_find_raw_stmts.append(
+                    select(
+                        BotFinding.repo_id,
+                        BotFinding.pr_number,
+                        BotFinding.severity,
+                        BotFinding.is_security,
+                        BotFinding.status,
+                        BotFinding.upvotes,
+                        BotFinding.downvotes,
+                        BotFinding.created_at_github,
+                    ).where(*f_conds)
+                )
+            cur_find_upvoted_stmts.append(
+                select(
+                    BotFinding.id,
+                    BotFinding.repo_id,
+                    BotFinding.pr_number,
+                    BotFinding.severity,
+                    BotFinding.upvotes,
+                    BotFinding.title,
+                    BotFinding.url,
+                    BotFinding.created_at_github,
+                )
+                .where(*f_conds, BotFinding.upvotes > 0)
+                .order_by(BotFinding.upvotes.desc(), BotFinding.created_at_github.asc())
+                .limit(10)
+            )
+    cur_find_agg_slice = (len(ov_stmts), len(ov_stmts) + len(cur_find_agg_stmts))
+    ov_stmts.extend(cur_find_agg_stmts)
+    cur_find_pr_slice = (len(ov_stmts), len(ov_stmts) + len(cur_find_pr_stmts))
+    ov_stmts.extend(cur_find_pr_stmts)
+    cur_find_raw_slice = (len(ov_stmts), len(ov_stmts) + len(cur_find_raw_stmts))
+    ov_stmts.extend(cur_find_raw_stmts)
+    cur_find_upvoted_slice = (len(ov_stmts), len(ov_stmts) + len(cur_find_upvoted_stmts))
+    ov_stmts.extend(cur_find_upvoted_stmts)
+
+    # Prior-period SQL aggregates (1-row summaries instead of downloading ~1.6 MB of historical rows).
+    prev_pr_agg_stmts: list[Any] = []
+    prev_pr_rev_stmts: list[Any] = []
+    prev_find_agg_stmts: list[Any] = []
+    prev_run_agg_stmts: list[Any] = []
+    prev_cli_run_stmts: list[Any] = []
+    if has_scope:
+        cli_expr = _sql_is_cli_plan_expr()
+        pr_key_expr = (
+            cast(BotReviewRun.repo_id, String) + literal(":") + cast(BotReviewRun.pr_number, String)
+        )
+        for chunk in repo_chunks:
+            p_conds = _pr_common_conds(_rcond(PullRequest.repo_id, chunk), prev_start, start_utc)
+            prev_pr_agg_stmts.append(
+                select(
+                    func.count(PullRequest.id),
+                    func.count(PullRequest.merge_time_seconds),
+                    func.coalesce(func.sum(PullRequest.merge_time_seconds), 0.0),
+                ).where(*p_conds)
+            )
+            exists_conds: list[Any] = [
+                BotReviewRun.repo_id == PullRequest.repo_id,
+                BotReviewRun.pr_number == PullRequest.number,
+                BotReviewRun.started_at >= prev_start,
+                BotReviewRun.started_at < start_utc,
+                BotReviewRun.shadow_mode.is_(False),
+                BotReviewRun.status == "completed",
+            ]
+            if filters.source in ("bisect", "greptile"):
+                exists_conds.append(BotReviewRun.source == filters.source)
+            if author_scope is not None:
+                exists_conds.append(BotReviewRun.pr_author_login.in_(author_scope))
+            if filters.exclude_bots:
+                exists_conds.append(BotReviewRun.pr_author_login.not_in(_bot_logins_subquery()))
+            prev_pr_rev_stmts.append(
+                select(func.count(PullRequest.id)).where(*p_conds, exists().where(*exists_conds))
+            )
+
+            pf_conds = _find_common_conds(_rcond(BotFinding.repo_id, chunk), prev_start, start_utc)
+            prev_find_agg_stmts.append(
+                select(
+                    func.count(BotFinding.id),
+                    func.coalesce(
+                        func.sum(case((BotFinding.status == "addressed", 1), else_=0)), 0
+                    ),
+                ).where(*pf_conds)
+            )
+
+            prun_conds = _run_common_conds(_rcond(BotReviewRun.repo_id, chunk), prev_start, start_utc)
+            is_prev_api = and_(BotReviewRun.source == "bisect", not_(cli_expr))
+            prev_run_agg_stmts.append(
+                select(
+                    func.count(BotReviewRun.id),
+                    func.count(func.distinct(pr_key_expr)),
+                    func.coalesce(func.sum(case((is_prev_api, 1), else_=0)), 0),
+                    func.coalesce(
+                        func.sum(case((is_prev_api, BotReviewRun.cost_usd), else_=0.0)), 0.0
+                    ),
+                ).where(*prun_conds)
+            )
+            if filters.source != "greptile":
+                prev_cli_run_stmts.append(
+                    select(
+                        BotReviewRun.cost_usd,
+                        BotReviewRun.billing_mode,
+                        BotReviewRun.cli_weekly_usage_pct,
+                        BotReviewRun.cli_usage_method,
+                        BotReviewRun.started_at,
+                        BotReviewRun.completed_at,
+                    ).where(*prun_conds, cli_expr)
+                )
+
+    prev_pr_agg_slice = (len(ov_stmts), len(ov_stmts) + len(prev_pr_agg_stmts))
+    ov_stmts.extend(prev_pr_agg_stmts)
+    prev_pr_rev_slice = (len(ov_stmts), len(ov_stmts) + len(prev_pr_rev_stmts))
+    ov_stmts.extend(prev_pr_rev_stmts)
+    prev_find_agg_slice = (len(ov_stmts), len(ov_stmts) + len(prev_find_agg_stmts))
+    ov_stmts.extend(prev_find_agg_stmts)
+    prev_run_agg_slice = (len(ov_stmts), len(ov_stmts) + len(prev_run_agg_stmts))
+    ov_stmts.extend(prev_run_agg_stmts)
+    prev_cli_run_slice = (len(ov_stmts), len(ov_stmts) + len(prev_cli_run_stmts))
+    ov_stmts.extend(prev_cli_run_stmts)
+
+    idx_replies: int | None = None
+    if has_scope:
+        reply_stmt = (
+            select(FindingReply.disposition, func.count(FindingReply.id))
+            .join(BotFinding, BotFinding.id == FindingReply.finding_id)
+            .where(
+                FindingReply.author_is_bot.is_(False),
+                _repo_scope_clause(BotFinding.repo_id, repo_ids, filters),
+                BotFinding.created_at_github >= start_utc,
+                BotFinding.created_at_github < end_utc,
+            )
+        )
+        if filters.source in ("bisect", "greptile"):
+            reply_stmt = reply_stmt.where(BotFinding.source == filters.source)
+        if author_scope is not None:
+            reply_stmt = reply_stmt.where(BotFinding.pr_author_login.in_(author_scope))
+        if filters.exclude_bots:
+            reply_stmt = reply_stmt.where(BotFinding.pr_author_login.not_in(_bot_logins_subquery()))
+        idx_replies = len(ov_stmts)
+        ov_stmts.append(reply_stmt.group_by(FindingReply.disposition))
+
+    idx_kb: int | None = None
+    if repo_ids and filters.source != "greptile":
+        idx_kb = len(ov_stmts)
+        ov_stmts.append(
+            select(KbSnapshot.created_at, KbSnapshot.cost_usd).where(
+                _repo_scope_clause(KbSnapshot.repo_id, repo_ids, filters),
+                KbSnapshot.created_at >= start_utc,
+                KbSnapshot.created_at < end_utc,
+            )
+        )
+
+    ov_res = execute_read_batch(session, ov_stmts) if ov_stmts else []
+
+    prs: list[_LightPr] = []
+    for res in ov_res[cur_pr_slice[0] : cur_pr_slice[1]]:
+        for row in res.all():
+            prs.append(
+                _LightPr(
+                    repo_id=row[0],
+                    number=row[1],
+                    author_login=row[2],
+                    merged_at=row[3],
+                    merge_time_seconds=row[4],
+                )
+            )
+
+    bisect_overview_runs: list[tuple[Any, ...]] = []
+    for res in ov_res[cur_bisect_slice[0] : cur_bisect_slice[1]]:
+        bisect_overview_runs.extend(res.all())
+
+    ext_overview_runs: list[tuple[int, int, datetime]] = []
+    for res in ov_res[cur_ext_slice[0] : cur_ext_slice[1]]:
+        ext_overview_runs.extend(res.all())
+
+    # Aggregate prior-period SQL summaries
+    prev_prs_count = 0
+    prev_merge_cnt = 0
+    prev_merge_sum_secs = 0.0
+    for res in ov_res[prev_pr_agg_slice[0] : prev_pr_agg_slice[1]]:
+        row = res.one()
+        prev_prs_count += int(row[0] or 0)
+        prev_merge_cnt += int(row[1] or 0)
+        prev_merge_sum_secs += float(row[2] or 0.0)
+    prev_avg_merge_h = (
+        round((prev_merge_sum_secs / prev_merge_cnt) / 3600.0, 2) if prev_merge_cnt > 0 else None
+    )
+
+    prev_merged_reviewed_count = 0
+    for res in ov_res[prev_pr_rev_slice[0] : prev_pr_rev_slice[1]]:
+        prev_merged_reviewed_count += int(res.scalar() or 0)
+
+    prev_findings_count = 0
+    prev_addressed = 0
+    for res in ov_res[prev_find_agg_slice[0] : prev_find_agg_slice[1]]:
+        row = res.one()
+        prev_findings_count += int(row[0] or 0)
+        prev_addressed += int(row[1] or 0)
+    prev_addressed_rate = (
+        round((prev_addressed / prev_findings_count) * 100.0, 1) if prev_findings_count else None
+    )
+
+    prev_runs_count = 0
+    prev_reviewed_prs_count = 0
+    prev_api_runs_count = 0
+    prev_api_cost_sum = 0.0
+    for res in ov_res[prev_run_agg_slice[0] : prev_run_agg_slice[1]]:
+        row = res.one()
+        prev_runs_count += int(row[0] or 0)
+        prev_reviewed_prs_count += int(row[1] or 0)
+        prev_api_runs_count += int(row[2] or 0)
+        prev_api_cost_sum += float(row[3] or 0.0)
+    prev_total_cost = round(prev_api_cost_sum, 4) if prev_api_runs_count > 0 else None
+
+    prev_cli_rows: list[tuple[Any, ...]] = []
+    for res in ov_res[prev_cli_run_slice[0] : prev_cli_run_slice[1]]:
+        prev_cli_rows.extend(res.all())
+
+    # Aggregate current-period findings (from SQL GROUP BY on SQLite/D1 or slim raw fallback)
+    total_findings_count = 0
+    addressed = 0
+    dismissed = 0
+    total_upvotes = 0
+    total_downvotes = 0
+    findings_repo_ids: set[int] = set()
+    bugs_series: dict[str, dict[str, Any]] = {}
+    addressed_series: dict[str, dict[str, int]] = defaultdict(
+        lambda: {"total": 0, "addressed": 0, "dismissed": 0}
+    )
+    ratings_series: dict[str, dict[str, int]] = defaultdict(
+        lambda: {"upvotes": 0, "downvotes": 0}
+    )
+    bugs_by_repo: dict[str, int] = defaultdict(int)
+    addr_by_repo: dict[str, dict[str, int]] = defaultdict(lambda: {"total": 0, "addressed": 0})
+    findings_per_pr_bucket: dict[str, dict[tuple[int, int], int]] = defaultdict(
+        lambda: defaultdict(int)
+    )
+    comments_by_pr: dict[tuple[str, int], int] = defaultdict(int)
+
+    if use_sql_hour_findings:
+        hour_bucket_cache: dict[str, str] = {}
+
+        def _hour_to_bk(h_str: str) -> str:
+            bk = hour_bucket_cache.get(h_str)
+            if bk is None:
+                bk = _utc_hour_str_to_bucket(h_str, tz, gran)
+                hour_bucket_cache[h_str] = bk
+            return bk
+
+        for res in ov_res[cur_find_agg_slice[0] : cur_find_agg_slice[1]]:
+            for hour_str, rid, sev, is_sec, st, cnt_raw, up_raw, down_raw in res.all():
+                if not hour_str:
+                    continue
+                cnt = int(cnt_raw or 0)
+                up = int(up_raw or 0)
+                down = int(down_raw or 0)
+                bk = _hour_to_bk(str(hour_str))
+                rid_i = int(rid)
+                rname = repo_map[rid_i].full_name
+                total_findings_count += cnt
+                findings_repo_ids.add(rid_i)
+                total_upvotes += up
+                total_downvotes += down
+                b_row = bugs_series.setdefault(
+                    bk, {"bucket": bk, "P0": 0, "P1": 0, "P2": 0, "security": 0, "total": 0}
+                )
+                b_row[sev if sev in ("P0", "P1", "P2") else "P2"] += cnt
+                if is_sec:
+                    b_row["security"] += cnt
+                b_row["total"] += cnt
+                addressed_series[bk]["total"] += cnt
+                bugs_by_repo[rname] += cnt
+                addr_by_repo[rname]["total"] += cnt
+                if st == "addressed":
+                    addressed += cnt
+                    addressed_series[bk]["addressed"] += cnt
+                    addr_by_repo[rname]["addressed"] += cnt
+                elif st == "dismissed":
+                    dismissed += cnt
+                    addressed_series[bk]["dismissed"] += cnt
+                ratings_series[bk]["upvotes"] += up
+                ratings_series[bk]["downvotes"] += down
+
+        for res in ov_res[cur_find_pr_slice[0] : cur_find_pr_slice[1]]:
+            for hour_str, rid, pr_num, cnt_raw in res.all():
+                if not hour_str:
+                    continue
+                cnt = int(cnt_raw or 0)
+                bk = _hour_to_bk(str(hour_str))
+                rid_i = int(rid)
+                pnum_i = int(pr_num)
+                findings_per_pr_bucket[bk][(rid_i, pnum_i)] += cnt
+                comments_by_pr[(repo_map[rid_i].full_name, pnum_i)] += cnt
+    else:
+        for res in ov_res[cur_find_raw_slice[0] : cur_find_raw_slice[1]]:
+            for rid, pr_num, sev, is_sec, st, up_raw, down_raw, created_at in res.all():
+                rid_i = int(rid)
+                pnum_i = int(pr_num)
+                up = int(up_raw or 0)
+                down = int(down_raw or 0)
+                bk = _bucket_key(created_at, tz, gran)
+                rname = repo_map[rid_i].full_name
+                total_findings_count += 1
+                findings_repo_ids.add(rid_i)
+                total_upvotes += up
+                total_downvotes += down
+                b_row = bugs_series.setdefault(
+                    bk, {"bucket": bk, "P0": 0, "P1": 0, "P2": 0, "security": 0, "total": 0}
+                )
+                b_row[sev if sev in ("P0", "P1", "P2") else "P2"] += 1
+                if is_sec:
+                    b_row["security"] += 1
+                b_row["total"] += 1
+                addressed_series[bk]["total"] += 1
+                bugs_by_repo[rname] += 1
+                addr_by_repo[rname]["total"] += 1
+                if st == "addressed":
+                    addressed += 1
+                    addressed_series[bk]["addressed"] += 1
+                    addr_by_repo[rname]["addressed"] += 1
+                elif st == "dismissed":
+                    dismissed += 1
+                    addressed_series[bk]["dismissed"] += 1
+                ratings_series[bk]["upvotes"] += up
+                ratings_series[bk]["downvotes"] += down
+                findings_per_pr_bucket[bk][(rid_i, pnum_i)] += 1
+                comments_by_pr[(rname, pnum_i)] += 1
+
+    upvoted_candidates: list[tuple[Any, ...]] = []
+    for res in ov_res[cur_find_upvoted_slice[0] : cur_find_upvoted_slice[1]]:
+        upvoted_candidates.extend(res.all())
+    upvoted_candidates.sort(key=lambda r: (-int(r[4] or 0), _as_utc(r[7])))
+    top_upvoted = upvoted_candidates[:10]
+
+    reply_dispositions: dict[str, int] = defaultdict(int)
+    if total_findings_count > 0 and idx_replies is not None:
+        for disp, cnt in ov_res[idx_replies].all():
+            reply_dispositions[disp] += int(cnt or 0)
+
+    overview_kb_rows = ov_res[idx_kb].all() if idx_kb is not None else []
+
+    reviewed_pr_keys: set[tuple[int, int]] = set()
+    reviews_series: dict[str, dict[str, Any]] = {}
+    pr_keys_by_bucket: dict[str, set[tuple[int, int]]] = defaultdict(set)
+    reviews_by_repo: dict[str, int] = defaultdict(int)
+
+    for row in bisect_overview_runs:
+        rid_i = int(row[1])
+        pnum_i = int(row[3])
+        started_at = row[12]
+        reviewed_pr_keys.add((rid_i, pnum_i))
+        bk = _bucket_key(started_at, tz, gran)
+        srow = reviews_series.setdefault(bk, {"bucket": bk, "total_reviews": 0, "prs_reviewed": 0})
+        srow["total_reviews"] += 1
+        pr_keys_by_bucket[bk].add((rid_i, pnum_i))
+        reviews_by_repo[repo_map[rid_i].full_name] += 1
+
+    for rid, pnum, started_at in ext_overview_runs:
+        rid_i = int(rid)
+        pnum_i = int(pnum)
+        reviewed_pr_keys.add((rid_i, pnum_i))
+        bk = _bucket_key(started_at, tz, gran)
+        srow = reviews_series.setdefault(bk, {"bucket": bk, "total_reviews": 0, "prs_reviewed": 0})
+        srow["total_reviews"] += 1
+        pr_keys_by_bucket[bk].add((rid_i, pnum_i))
+        reviews_by_repo[repo_map[rid_i].full_name] += 1
+
+    total_runs_count = len(bisect_overview_runs) + len(ext_overview_runs)
+    merged_reviewed_count = sum(1 for p in prs if (p.repo_id, p.number) in reviewed_pr_keys)
 
     merge_hours = [p.merge_time_seconds / 3600.0 for p in prs if p.merge_time_seconds is not None]
-    prev_merge_hours = [
-        p.merge_time_seconds / 3600.0 for p in prev_prs if p.merge_time_seconds is not None
-    ]
     avg_merge_h = round(statistics.mean(merge_hours), 2) if merge_hours else None
     median_merge_h = round(statistics.median(merge_hours), 2) if merge_hours else None
-    prev_avg_merge_h = round(statistics.mean(prev_merge_hours), 2) if prev_merge_hours else None
-
-    addressed = sum(1 for f in findings if f.status == "addressed")
-    dismissed = sum(1 for f in findings if f.status == "dismissed")
-    addressed_rate = round((addressed / len(findings)) * 100.0, 1) if findings else None
-    prev_addressed = sum(1 for f in prev_findings if f.status == "addressed")
-    prev_addressed_rate = (
-        round((prev_addressed / len(prev_findings)) * 100.0, 1) if prev_findings else None
+    addressed_rate = (
+        round((addressed / total_findings_count) * 100.0, 1) if total_findings_count else None
     )
 
-    bisect_overview_runs = [r for r in runs if r.source == "bisect"]
-    prev_bisect_runs = [r for r in prev_runs if r.source == "bisect"]
-    has_any_cli = any(_is_light_run_cli(r) for r in (*bisect_overview_runs, *prev_bisect_runs))
+    has_any_cli = bool(prev_cli_rows) or any(
+        is_cli_plan_run(row[4], billing_mode=row[14], source="bisect")
+        for row in bisect_overview_runs
+    )
     weekly_window_start = resolve_live_weekly_window_start(live_agy_quota)
     cli_cal = (
         resolve_cli_quota_calibration(session, live_quota=live_agy_quota)
         if has_any_cli
         else None
     )
-    ov_cli_meta = {
-        r.id: _extract_light_run_cli_usage(r, cli_cal, weekly_window_start=weekly_window_start)
-        for r in bisect_overview_runs
-    }
-    prev_cli_meta = {
-        r.id: _extract_light_run_cli_usage(r, cli_cal, weekly_window_start=weekly_window_start)
-        for r in prev_bisect_runs
-    }
 
-    api_overview_runs = [r for r in bisect_overview_runs if not ov_cli_meta[r.id]["is_cli_plan"]]
-    cli_overview_runs = [r for r in bisect_overview_runs if ov_cli_meta[r.id]["is_cli_plan"]]
-    prev_api_runs = [r for r in prev_bisect_runs if not prev_cli_meta[r.id]["is_cli_plan"]]
-    prev_cli_runs = [r for r in prev_bisect_runs if prev_cli_meta[r.id]["is_cli_plan"]]
+    prev_cli_weekly_vals: list[float] = []
+    for p_cost, p_bmode, p_wpct, p_method, p_started, p_completed in prev_cli_rows:
+        in_cw = (
+            is_run_in_weekly_window(p_started, p_completed, weekly_window_start)
+            if weekly_window_start is not None
+            else None
+        )
+        p_meta = extract_cli_usage_from_fields(
+            source="bisect",
+            backend="agy",
+            cost_usd=float(p_cost or 0.0),
+            billing_mode=p_bmode,
+            stored_weekly_pct=p_wpct,
+            stored_method=p_method,
+            calibration=cli_cal,
+            in_current_weekly_window=in_cw,
+        )
+        if p_meta["cli_weekly_usage_pct"] is not None:
+            prev_cli_weekly_vals.append(p_meta["cli_weekly_usage_pct"])
+    prev_cli_weekly_total = round(sum(prev_cli_weekly_vals), 2) if prev_cli_weekly_vals else None
 
-    total_cost = round(sum(r.cost_usd for r in api_overview_runs), 4) if api_overview_runs else None
-    prev_total_cost = round(sum(r.cost_usd for r in prev_api_runs), 4) if prev_api_runs else None
-    cli_weekly_vals = [
-        ov_cli_meta[r.id]["cli_weekly_usage_pct"]
-        for r in cli_overview_runs
-        if ov_cli_meta[r.id]["cli_weekly_usage_pct"] is not None
-    ]
+    api_runs_count = 0
+    cli_runs_count = 0
+    api_cost_sum = 0.0
+    cli_equiv_cost_sum = 0.0
+    cli_weekly_vals: list[float] = []
     cli_cur_week_runs = 0
     cli_cur_week_vals: list[float] = []
     cli_prior_weeks_runs = 0
     cli_prior_weeks_vals: list[float] = []
-    for r in cli_overview_runs:
-        w_val = ov_cli_meta[r.id]["cli_weekly_usage_pct"]
-        if weekly_window_start is None or is_run_in_weekly_window(
-            r.started_at, r.completed_at, weekly_window_start
-        ):
-            cli_cur_week_runs += 1
-            if w_val is not None:
-                cli_cur_week_vals.append(w_val)
-        else:
-            cli_prior_weeks_runs += 1
-            if w_val is not None:
-                cli_prior_weeks_vals.append(w_val)
-    prev_cli_weekly_vals = [
-        prev_cli_meta[r.id]["cli_weekly_usage_pct"]
-        for r in prev_cli_runs
-        if prev_cli_meta[r.id]["cli_weekly_usage_pct"] is not None
-    ]
-    cli_weekly_total = round(sum(cli_weekly_vals), 2) if cli_weekly_vals else None
-    cli_cur_week_total = round(sum(cli_cur_week_vals), 2) if cli_cur_week_vals else None
-    cli_prior_weeks_total = round(sum(cli_prior_weeks_vals), 2) if cli_prior_weeks_vals else None
-    prev_cli_weekly_total = round(sum(prev_cli_weekly_vals), 2) if prev_cli_weekly_vals else None
-    cli_pr_keys = {(r.repo_id, r.pr_number) for r in cli_overview_runs}
-    api_pr_keys = {(r.repo_id, r.pr_number) for r in api_overview_runs}
-
-    total_prompt = sum(r.prompt_tokens for r in bisect_overview_runs)
-    total_cached = sum(r.cached_tokens for r in bisect_overview_runs)
-    cache_hit_pct = round((total_cached / total_prompt) * 100.0, 1) if total_prompt > 0 else None
-    bisect_cache_savings = sum(
-        compute_cost_breakdown(r.model, _run_usage(r)).cache_savings_usd for r in api_overview_runs
-    )
-    overview_kb_rows = (
-        session.execute(
-            select(KbSnapshot.created_at, KbSnapshot.cost_usd).where(
-                KbSnapshot.repo_id.in_(repo_ids),
-                KbSnapshot.created_at >= start_utc,
-                KbSnapshot.created_at < end_utc,
-            )
-        ).all()
-        if repo_ids and filters.source != "greptile"
-        else []
-    )
-    overview_kb_cost = round(sum(float(cost or 0.0) for _, cost in overview_kb_rows), 4)
-
+    cli_pr_keys: set[tuple[int, int]] = set()
+    api_pr_keys: set[tuple[int, int]] = set()
+    total_prompt = 0
+    total_cached = 0
+    bisect_cache_savings = 0.0
+    budget_exhausted_runs = 0
     cost_series_map: dict[str, dict[str, Any]] = {}
     cost_by_pr: dict[tuple[int, int], dict[str, Any]] = {}
-    for r in bisect_overview_runs:
-        cli = ov_cli_meta[r.id]
+
+    for row in bisect_overview_runs:
+        (
+            r_id,
+            r_repo_id,
+            r_pr_id,
+            r_pr_num,
+            r_backend,
+            r_model,
+            r_prompt,
+            r_cached,
+            r_output,
+            r_thinking,
+            r_cost,
+            r_budget_ex,
+            r_started,
+            r_completed,
+            r_bmode,
+            r_wpct,
+            r_method,
+        ) = row
+        r_cost_f = float(r_cost or 0.0)
+        r_prompt_i = int(r_prompt or 0)
+        r_cached_i = int(r_cached or 0)
+        total_prompt += r_prompt_i
+        total_cached += r_cached_i
+        if r_budget_ex:
+            budget_exhausted_runs += 1
+
+        in_cw = (
+            is_run_in_weekly_window(r_started, r_completed, weekly_window_start)
+            if weekly_window_start is not None
+            else None
+        )
+        cli = extract_cli_usage_from_fields(
+            source="bisect",
+            backend=r_backend,
+            cost_usd=r_cost_f,
+            billing_mode=r_bmode,
+            stored_weekly_pct=r_wpct,
+            stored_method=r_method,
+            calibration=cli_cal,
+            in_current_weekly_window=in_cw,
+        )
         is_cli = cli["is_cli_plan"]
         w_pct = cli["cli_weekly_usage_pct"]
-        bk = _bucket_key(r.started_at, tz, gran)
+
+        bk = _bucket_key(r_started, tz, gran)
         crow = cost_series_map.setdefault(
             bk,
             {
@@ -768,21 +1693,45 @@ def get_analytics_overview(
             },
         )
         crow["bisect_runs"] += 1
+        pk = (int(r_repo_id), int(r_pr_num))
         if is_cli:
+            cli_runs_count += 1
+            cli_equiv_cost_sum += r_cost_f
+            cli_pr_keys.add(pk)
             crow["cli_runs"] += 1
             if w_pct is not None:
+                cli_weekly_vals.append(w_pct)
                 crow["cli_weekly_usage_pct"] += w_pct
                 crow["_has_cli_pct"] = True
+            if weekly_window_start is None or in_cw:
+                cli_cur_week_runs += 1
+                if w_pct is not None:
+                    cli_cur_week_vals.append(w_pct)
+            else:
+                cli_prior_weeks_runs += 1
+                if w_pct is not None:
+                    cli_prior_weeks_vals.append(w_pct)
         else:
+            api_runs_count += 1
+            api_cost_sum += r_cost_f
+            api_pr_keys.add(pk)
             crow["api_runs"] += 1
-            crow["review_cost_usd"] += r.cost_usd
-        pk = (r.repo_id, r.pr_number)
+            crow["review_cost_usd"] += r_cost_f
+            usage = TokenUsage(
+                prompt_tokens=r_prompt_i,
+                cached_tokens=r_cached_i,
+                output_tokens=int(r_output or 0),
+                thinking_tokens=int(r_thinking or 0),
+            )
+            bisect_cache_savings += compute_cost_breakdown(r_model, usage).cache_savings_usd
+
         entry = cost_by_pr.setdefault(
             pk,
             {
-                "repo_id": r.repo_id,
-                "repository": repo_map[r.repo_id].full_name,
-                "pr_number": r.pr_number,
+                "repo_id": pk[0],
+                "pull_request_id": r_pr_id,
+                "repository": repo_map[pk[0]].full_name,
+                "pr_number": pk[1],
                 "rounds": 0,
                 "api_rounds": 0,
                 "cli_rounds": 0,
@@ -790,12 +1739,14 @@ def get_analytics_overview(
                 "cli_weekly_usage_pct": 0.0,
                 "_has_cli_pct": False,
                 "equivalent_api_usd": 0.0,
-                "latest_run_id": r.id,
-                "_latest_at": _as_utc(r.started_at),
+                "latest_run_id": int(r_id),
+                "_latest_at": _as_utc(r_started),
             },
         )
+        if not entry["pull_request_id"] and r_pr_id:
+            entry["pull_request_id"] = r_pr_id
         entry["rounds"] += 1
-        entry["equivalent_api_usd"] += r.cost_usd
+        entry["equivalent_api_usd"] += r_cost_f
         if is_cli:
             entry["cli_rounds"] += 1
             if w_pct is not None:
@@ -803,10 +1754,19 @@ def get_analytics_overview(
                 entry["_has_cli_pct"] = True
         else:
             entry["api_rounds"] += 1
-            entry["cost_usd"] += r.cost_usd
-        if _as_utc(r.started_at) >= entry["_latest_at"]:
-            entry["_latest_at"] = _as_utc(r.started_at)
-            entry["latest_run_id"] = r.id
+            entry["cost_usd"] += r_cost_f
+        st_utc = _as_utc(r_started)
+        if st_utc >= entry["_latest_at"]:
+            entry["_latest_at"] = st_utc
+            entry["latest_run_id"] = int(r_id)
+
+    total_cost = round(api_cost_sum, 4) if api_runs_count > 0 else None
+    cli_weekly_total = round(sum(cli_weekly_vals), 2) if cli_weekly_vals else None
+    cli_cur_week_total = round(sum(cli_cur_week_vals), 2) if cli_cur_week_vals else None
+    cli_prior_weeks_total = round(sum(cli_prior_weeks_vals), 2) if cli_prior_weeks_vals else None
+    cache_hit_pct = round((total_cached / total_prompt) * 100.0, 1) if total_prompt > 0 else None
+    overview_kb_cost = round(sum(float(cost or 0.0) for _, cost in overview_kb_rows), 4)
+
     for snap_created_at, snap_cost in overview_kb_rows:
         bk = _bucket_key(snap_created_at, tz, gran)
         crow = cost_series_map.setdefault(
@@ -824,20 +1784,6 @@ def get_analytics_overview(
         )
         crow["kb_cost_usd"] += float(snap_cost or 0.0)
 
-    # Time series buckets
-    reviews_series: dict[str, dict[str, Any]] = {}
-    pr_keys_by_bucket: dict[str, set[tuple[int, int]]] = defaultdict(set)
-    findings_per_pr_bucket: dict[str, dict[tuple[int, int], int]] = defaultdict(
-        lambda: defaultdict(int)
-    )
-    for r in runs:
-        bk = _bucket_key(r.started_at, tz, gran)
-        row = reviews_series.setdefault(bk, {"bucket": bk, "total_reviews": 0, "prs_reviewed": 0})
-        row["total_reviews"] += 1
-        pr_keys_by_bucket[bk].add((r.repo_id, r.pr_number))
-    for f in findings:
-        bk = _bucket_key(f.created_at_github, tz, gran)
-        findings_per_pr_bucket[bk][(f.repo_id, f.pr_number)] += 1
     for bk, row in reviews_series.items():
         pr_cnt = len(pr_keys_by_bucket[bk])
         row["prs_reviewed"] = pr_cnt
@@ -845,24 +1791,6 @@ def get_analytics_overview(
         counts = [findings_per_pr_bucket[bk].get(k, 0) for k in pr_keys_by_bucket[bk]]
         row["median_comments_per_pr"] = round(statistics.median(counts), 2) if counts else 0.0
         row["mean_comments_per_pr"] = round(statistics.mean(counts), 2) if counts else 0.0
-
-    bugs_series: dict[str, dict[str, Any]] = {}
-    addressed_series: dict[str, dict[str, int]] = defaultdict(lambda: {"total": 0, "addressed": 0, "dismissed": 0})
-    ratings_series: dict[str, dict[str, int]] = defaultdict(lambda: {"upvotes": 0, "downvotes": 0})
-    for f in findings:
-        bk = _bucket_key(f.created_at_github, tz, gran)
-        b_row = bugs_series.setdefault(bk, {"bucket": bk, "P0": 0, "P1": 0, "P2": 0, "security": 0, "total": 0})
-        b_row[f.severity if f.severity in ("P0", "P1", "P2") else "P2"] += 1
-        if f.is_security:
-            b_row["security"] += 1
-        b_row["total"] += 1
-        addressed_series[bk]["total"] += 1
-        if f.status == "addressed":
-            addressed_series[bk]["addressed"] += 1
-        elif f.status == "dismissed":
-            addressed_series[bk]["dismissed"] += 1
-        ratings_series[bk]["upvotes"] += f.upvotes
-        ratings_series[bk]["downvotes"] += f.downvotes
 
     merge_buckets: dict[str, list[float]] = defaultdict(list)
     contrib_buckets: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
@@ -879,25 +1807,6 @@ def get_analytics_overview(
         contrib_buckets[bk][p.author_login] += 1
         contrib_repos[p.author_login][rname] += 1
 
-    # Leaderboards
-    reviews_by_repo: dict[str, int] = defaultdict(int)
-    for r in runs:
-        reviews_by_repo[repo_map[r.repo_id].full_name] += 1
-
-    bugs_by_repo: dict[str, int] = defaultdict(int)
-    addr_by_repo: dict[str, dict[str, int]] = defaultdict(lambda: {"total": 0, "addressed": 0})
-    comments_by_pr: dict[tuple[str, int], int] = defaultdict(int)
-    for f in findings:
-        rname = repo_map[f.repo_id].full_name
-        bugs_by_repo[rname] += 1
-        addr_by_repo[rname]["total"] += 1
-        if f.status == "addressed":
-            addr_by_repo[rname]["addressed"] += 1
-        comments_by_pr[(rname, f.pr_number)] += 1
-
-    top_upvoted = sorted(
-        (f for f in findings if f.upvotes > 0), key=lambda f: (-f.upvotes, f.created_at_github)
-    )[:10]
     top_cost_entries = sorted(
         cost_by_pr.values(),
         key=lambda x: (-x["equivalent_api_usd"], -x["cost_usd"], -x["rounds"]),
@@ -910,8 +1819,13 @@ def get_analytics_overview(
         (x for x in cost_by_pr.values() if x["api_rounds"] > 0),
         key=lambda x: (-x["cost_usd"], -x["api_rounds"]),
     )[:15]
-    _, cost_pr_meta = _load_pr_meta(
+    cost_pr_by_id, cost_pr_meta = _load_pr_meta(
         session,
+        pr_ids={
+            e["pull_request_id"]
+            for e in (*top_cost_entries, *top_cli_entries, *top_api_entries)
+            if e.get("pull_request_id")
+        },
         repo_pr_pairs={
             (e["repo_id"], e["pr_number"])
             for e in (*top_cost_entries, *top_cli_entries, *top_api_entries)
@@ -919,14 +1833,17 @@ def get_analytics_overview(
     )
 
     def _serialize_overview_pr(e: dict[str, Any]) -> dict[str, Any]:
+        meta = cost_pr_by_id.get(e.get("pull_request_id") or -1) or cost_pr_meta.get(
+            (e["repo_id"], e["pr_number"]), ("", "")
+        )
         return {
             "repository": e["repository"],
             "pr_number": e["pr_number"],
-            "pr_title": cost_pr_meta.get((e["repo_id"], e["pr_number"]), ("", ""))[0],
+            "pr_title": meta[0],
             "pr_url": github_pr_url(
                 e["repository"],
                 e["pr_number"],
-                cost_pr_meta.get((e["repo_id"], e["pr_number"]), ("", ""))[1],
+                meta[1],
             ),
             "rounds": e["rounds"],
             "api_rounds": e["api_rounds"],
@@ -949,25 +1866,27 @@ def get_analytics_overview(
         },
         "summary": {
             "merged_prs_all": len(prs),
-            "merged_prs_all_delta_pct": _pct_delta(len(prs), len(prev_prs)),
-            "merged_prs_reviewed": len(merged_reviewed),
-            "merged_prs_reviewed_delta_pct": _pct_delta(len(merged_reviewed), len(prev_merged_reviewed)),
+            "merged_prs_all_delta_pct": _pct_delta(len(prs), prev_prs_count),
+            "merged_prs_reviewed": merged_reviewed_count,
+            "merged_prs_reviewed_delta_pct": _pct_delta(
+                merged_reviewed_count, prev_merged_reviewed_count
+            ),
             "prs_reviewed": len(reviewed_pr_keys),
-            "prs_reviewed_delta_pct": _pct_delta(len(reviewed_pr_keys), len(prev_reviewed_keys)),
-            "total_reviews": len(runs),
-            "total_reviews_delta_pct": _pct_delta(len(runs), len(prev_runs)),
+            "prs_reviewed_delta_pct": _pct_delta(len(reviewed_pr_keys), prev_reviewed_prs_count),
+            "total_reviews": total_runs_count,
+            "total_reviews_delta_pct": _pct_delta(total_runs_count, prev_runs_count),
             "avg_merge_time_hours": avg_merge_h,
             "median_merge_time_hours": median_merge_h,
             "avg_merge_time_delta_pct": _pct_delta(avg_merge_h, prev_avg_merge_h),
-            "bugs_caught": len(findings),
-            "bugs_caught_repos": len({f.repo_id for f in findings}),
-            "bugs_caught_delta_pct": _pct_delta(len(findings), len(prev_findings)),
+            "bugs_caught": total_findings_count,
+            "bugs_caught_repos": len(findings_repo_ids),
+            "bugs_caught_delta_pct": _pct_delta(total_findings_count, prev_findings_count),
             "addressed_rate_pct": addressed_rate,
             "addressed_rate_delta_pct": _pct_delta(addressed_rate, prev_addressed_rate),
             "dismissed_count": dismissed,
             "bisect_runs": len(bisect_overview_runs),
-            "api_runs": len(api_overview_runs),
-            "cli_runs": len(cli_overview_runs),
+            "api_runs": api_runs_count,
+            "cli_runs": cli_runs_count,
             "total_cost_usd": total_cost,
             "prior_cost_usd": prev_total_cost,
             "total_cost_delta_pct": _pct_delta(total_cost, prev_total_cost),
@@ -989,12 +1908,12 @@ def get_analytics_overview(
                 else None
             ),
             "cli_equivalent_api_usd": (
-                round(sum(r.cost_usd for r in cli_overview_runs), 4) if cli_overview_runs else 0.0
+                round(cli_equiv_cost_sum, 4) if cli_runs_count > 0 else 0.0
             ),
             "kb_cost_usd": overview_kb_cost,
             "avg_cost_per_run_usd": (
-                round(total_cost / len(api_overview_runs), 4)
-                if total_cost is not None and api_overview_runs
+                round(total_cost / api_runs_count, 4)
+                if total_cost is not None and api_runs_count > 0
                 else None
             ),
             "cost_per_pr_usd": (
@@ -1003,8 +1922,8 @@ def get_analytics_overview(
                 else None
             ),
             "cache_hit_pct": cache_hit_pct,
-            "cache_savings_usd": round(bisect_cache_savings, 4) if api_overview_runs else None,
-            "budget_exhausted_runs": sum(1 for r in bisect_overview_runs if r.budget_exhausted),
+            "cache_savings_usd": round(bisect_cache_savings, 4) if api_runs_count > 0 else None,
+            "budget_exhausted_runs": budget_exhausted_runs,
         },
         "series": {
             "reviews": [reviews_series[k] for k in sorted(reviews_series)],
@@ -1117,21 +2036,21 @@ def get_analytics_overview(
             ],
             "most_upvoted_comments": [
                 {
-                    "id": f.id,
-                    "repository": repo_map[f.repo_id].full_name,
-                    "pr_number": f.pr_number,
-                    "pr_url": github_pr_url(repo_map[f.repo_id].full_name, f.pr_number),
-                    "title": f.title,
-                    "severity": f.severity,
-                    "upvotes": f.upvotes,
-                    "url": f.url,
+                    "id": int(u_row[0]),
+                    "repository": repo_map[int(u_row[1])].full_name,
+                    "pr_number": int(u_row[2]),
+                    "pr_url": github_pr_url(repo_map[int(u_row[1])].full_name, int(u_row[2])),
+                    "title": u_row[5],
+                    "severity": u_row[3],
+                    "upvotes": int(u_row[4] or 0),
+                    "url": u_row[6],
                 }
-                for f in top_upvoted
+                for u_row in top_upvoted
             ],
         },
         "feedback": {
-            "total_upvotes": sum(f.upvotes for f in findings),
-            "total_downvotes": sum(f.downvotes for f in findings),
+            "total_upvotes": total_upvotes,
+            "total_downvotes": total_downvotes,
             "reply_dispositions": dict(reply_dispositions),
         },
     }
@@ -1167,14 +2086,8 @@ def list_analytics_findings(
             "items": [],
         }
 
-    bot_logins = (
-        set(session.scalars(select(GitHubUser.login).where(GitHubUser.is_bot.is_(True))).all())
-        if filters.exclude_bots
-        else set()
-    )
-
     conditions: list[Any] = [
-        BotFinding.repo_id.in_(repo_ids),
+        _repo_scope_clause(BotFinding.repo_id, repo_ids, filters),
         BotFinding.created_at_github >= start_utc,
         BotFinding.created_at_github < end_utc,
     ]
@@ -1182,16 +2095,20 @@ def list_analytics_findings(
         conditions.append(BotFinding.source == filters.source)
     if author_scope is not None:
         conditions.append(BotFinding.pr_author_login.in_(author_scope))
-    if filters.exclude_bots and bot_logins:
-        conditions.append(BotFinding.pr_author_login.not_in(bot_logins))
+    if filters.exclude_bots:
+        conditions.append(BotFinding.pr_author_login.not_in(_bot_logins_subquery()))
     if severities:
-        sev_set = {s.upper() for s in severities}
-        conditions.append(func.upper(BotFinding.severity).in_(sev_set))
+        sev_variants: set[str] = set()
+        for s in severities:
+            sev_variants.update((s, s.upper(), s.lower()))
+        conditions.append(BotFinding.severity.in_(sev_variants))
     if security_only:
         conditions.append(BotFinding.is_security.is_(True))
     if statuses:
-        st_set = {s.lower() for s in statuses}
-        conditions.append(func.lower(BotFinding.status).in_(st_set))
+        st_variants: set[str] = set()
+        for s in statuses:
+            st_variants.update((s, s.lower(), s.upper()))
+        conditions.append(BotFinding.status.in_(st_variants))
 
     norm_pr_state = (pr_state or "all").strip().lower()
     if norm_pr_state not in ("all", "open", "closed"):
@@ -1201,8 +2118,8 @@ def list_analytics_findings(
         norm_sort = "newest"
 
     sev_rank_expr = case(
-        (func.upper(BotFinding.severity) == "P0", 0),
-        (func.upper(BotFinding.severity) == "P1", 1),
+        (BotFinding.severity.in_(("P0", "p0")), 0),
+        (BotFinding.severity.in_(("P1", "p1")), 1),
         else_=2,
     )
     if norm_sort == "oldest":
@@ -1228,99 +2145,92 @@ def list_analytics_findings(
 
     if search and search.strip():
         q = search.strip().lower()
-        rows = list(
-            session.execute(
-                select(BotFinding, PullRequest)
-                .outerjoin(PullRequest, pr_join_cond)
-                .where(*conditions)
-                .order_by(*order_clauses)
-            ).all()
+        pattern = f"%{_escape_like(q)}%"
+        search_ors: list[Any] = [
+            BotFinding.title.ilike(pattern, escape="\\"),
+            BotFinding.body.ilike(pattern, escape="\\"),
+            BotFinding.path.ilike(pattern, escape="\\"),
+            BotFinding.pr_author_login.ilike(pattern, escape="\\"),
+            BotFinding.status_reason.ilike(pattern, escape="\\"),
+            BotFinding.resolution_note.ilike(pattern, escape="\\"),
+            PullRequest.title.ilike(pattern, escape="\\"),
+        ]
+        matched_repo_ids = [rid for rid, r in repo_map.items() if q in r.full_name.lower()]
+        if matched_repo_ids:
+            # Always use a subquery (1-2 bound params) so combined repo scope + search
+            # predicates never exceed Cloudflare D1's 100-bind-parameter SQL cap.
+            repo_match_subq = select(Repo.id).where(Repo.full_name.ilike(pattern, escape="\\"))
+            if filters.strict_multi_org:
+                repo_match_subq = repo_match_subq.where(Repo.org_id == filters.org_id)
+            search_ors.append(BotFinding.repo_id.in_(repo_match_subq))
+        if q.startswith("#") and q[1:].isascii() and q[1:].isdigit():
+            digits = q[1:]
+            if len(digits) <= 10:
+                pr_num = int(digits)
+                if 1 <= pr_num <= 2_147_483_647:
+                    search_ors.append(BotFinding.pr_number == pr_num)
+        if q in ("p0", "p1", "p2"):
+            search_ors.append(BotFinding.severity.in_((q.upper(), q)))
+        if q in ("security", "security issue", "security issues"):
+            search_ors.append(BotFinding.is_security.is_(True))
+        conditions.append(or_(*search_ors))
+
+    counts_stmt = (
+        select(
+            PullRequest.state,
+            BotFinding.severity,
+            BotFinding.is_security,
+            func.count(BotFinding.id),
         )
-        matched_rows: list[tuple[BotFinding, PullRequest | None]] = []
-        for f, pr_row in rows:
-            pr_title = (pr_row.title if pr_row is not None else "") or ""
-            if (
-                q in f.title.lower()
-                or q in f.body.lower()
-                or q in f.path.lower()
-                or q in f.pr_author_login.lower()
-                or q in repo_map[f.repo_id].full_name.lower()
-                or q in pr_title.lower()
-                or q in (f.status_reason or "").lower()
-                or q in (f.resolution_note or "").lower()
-                or q == f"#{f.pr_number}"
-                or q == f.severity.lower()
-                or (q in ("security", "security issue", "security issues") and f.is_security)
-            ):
-                matched_rows.append((f, pr_row))
-                pr_state_counts["all"] += 1
-                if pr_row is not None:
-                    if pr_row.state == "OPEN":
-                        pr_state_counts["open"] += 1
-                    elif pr_row.state in ("MERGED", "CLOSED"):
-                        pr_state_counts["closed"] += 1
+        .select_from(BotFinding)
+        .outerjoin(PullRequest, pr_join_cond)
+        .where(*conditions)
+        .group_by(PullRequest.state, BotFinding.severity, BotFinding.is_security)
+    )
+    state_conds = list(conditions)
+    if norm_pr_state == "open":
+        state_conds.append(PullRequest.state == "OPEN")
+    elif norm_pr_state == "closed":
+        state_conds.append(PullRequest.state.in_(("MERGED", "CLOSED")))
 
-        if norm_pr_state == "open":
-            filtered_rows = [(f, pr) for f, pr in matched_rows if pr is not None and pr.state == "OPEN"]
-        elif norm_pr_state == "closed":
-            filtered_rows = [
-                (f, pr) for f, pr in matched_rows if pr is not None and pr.state in ("MERGED", "CLOSED")
-            ]
-        else:
-            filtered_rows = matched_rows
+    page_stmt = (
+        select(BotFinding, PullRequest)
+        .outerjoin(PullRequest, pr_join_cond)
+        .options(
+            defer(BotFinding.suggested_fix),
+            defer(PullRequest.body),
+            defer(PullRequest.labels),
+            defer(PullRequest.requested_reviewers),
+        )
+        .where(*state_conds)
+        .order_by(*order_clauses)
+        .offset(offset)
+        .limit(limit)
+    )
+    r_counts, r_page = execute_read_batch(session, [counts_stmt, page_stmt])
 
-        for f, _ in filtered_rows:
-            if f.severity in sev_counts:
-                sev_counts[f.severity] += 1
-            if f.is_security:
-                sec_count += 1
-        total = len(filtered_rows)
-        page_rows = filtered_rows[offset : offset + limit]
-    else:
-        for st_val, cnt in session.execute(
-            select(PullRequest.state, func.count(BotFinding.id))
-            .select_from(BotFinding)
-            .outerjoin(PullRequest, pr_join_cond)
-            .where(*conditions)
-            .group_by(PullRequest.state)
-        ).all():
-            c = int(cnt or 0)
-            pr_state_counts["all"] += c
-            if st_val == "OPEN":
-                pr_state_counts["open"] += c
-            elif st_val in ("MERGED", "CLOSED"):
-                pr_state_counts["closed"] += c
+    for st_val, sev, is_sec, cnt in r_counts.all():
+        c = int(cnt or 0)
+        pr_state_counts["all"] += c
+        if st_val == "OPEN":
+            pr_state_counts["open"] += c
+        elif st_val in ("MERGED", "CLOSED"):
+            pr_state_counts["closed"] += c
 
-        state_conds = list(conditions)
-        if norm_pr_state == "open":
-            state_conds.append(PullRequest.state == "OPEN")
-        elif norm_pr_state == "closed":
-            state_conds.append(PullRequest.state.in_(("MERGED", "CLOSED")))
-
-        for sev, is_sec, cnt in session.execute(
-            select(BotFinding.severity, BotFinding.is_security, func.count(BotFinding.id))
-            .select_from(BotFinding)
-            .outerjoin(PullRequest, pr_join_cond)
-            .where(*state_conds)
-            .group_by(BotFinding.severity, BotFinding.is_security)
-        ).all():
-            c = int(cnt or 0)
+        matches_state = (
+            norm_pr_state == "all"
+            or (norm_pr_state == "open" and st_val == "OPEN")
+            or (norm_pr_state == "closed" and st_val in ("MERGED", "CLOSED"))
+        )
+        if matches_state:
             total += c
-            if sev in sev_counts:
-                sev_counts[sev] += c
+            sev_key = (sev or "").upper()
+            if sev_key in sev_counts:
+                sev_counts[sev_key] += c
             if is_sec:
                 sec_count += c
 
-        page_rows = list(
-            session.execute(
-                select(BotFinding, PullRequest)
-                .outerjoin(PullRequest, pr_join_cond)
-                .where(*state_conds)
-                .order_by(*order_clauses)
-                .offset(offset)
-                .limit(limit)
-            ).all()
-        )
+    page_rows = list(r_page.all()) if total > offset else []
 
     # Load the latest BotReviewRun per (repo_id, pr_number) for open PRs on this page
     # so older-round findings and legacy run_id=None findings show the PR's current merge status.
@@ -1331,40 +2241,47 @@ def list_analytics_findings(
     }
     latest_run_by_pair: dict[tuple[int, int], tuple[str | None, str | None]] = {}
     if open_pr_pairs:
-        open_rids = {rid for rid, _ in open_pr_pairs}
-        open_nums = {num for _, num in open_pr_pairs}
-        rn_col = (
-            func.row_number()
-            .over(
-                partition_by=(BotReviewRun.repo_id, BotReviewRun.pr_number),
-                order_by=(BotReviewRun.started_at.desc(), BotReviewRun.id.desc()),
+        # Chunk pairs into <=40 so repo_ids + pr_numbers stay <=80 (well below D1's 100-param cap).
+        pair_batches = _chunked_seq(sorted(open_pr_pairs), 40)
+        latest_stmts: list[Any] = []
+        for pair_batch in pair_batches:
+            open_rids = {rid for rid, _ in pair_batch}
+            open_nums = {num for _, num in pair_batch}
+            rn_col = (
+                func.row_number()
+                .over(
+                    partition_by=(BotReviewRun.repo_id, BotReviewRun.pr_number),
+                    order_by=(BotReviewRun.started_at.desc(), BotReviewRun.id.desc()),
+                )
+                .label("rn")
             )
-            .label("rn")
-        )
-        latest_stmt = select(
-            BotReviewRun.repo_id.label("repo_id"),
-            BotReviewRun.pr_number.label("pr_number"),
-            BotReviewRun.head_sha.label("head_sha"),
-            BotReviewRun.status.label("status"),
-            rn_col,
-        ).where(
-            BotReviewRun.repo_id.in_(open_rids),
-            BotReviewRun.pr_number.in_(open_nums),
-        )
-        if filters.source != "all":
-            latest_stmt = latest_stmt.where(BotReviewRun.source == filters.source)
-        latest_subq = latest_stmt.subquery()
-        for rid, pnum, hsha, rst in session.execute(
-            select(
-                latest_subq.c.repo_id,
-                latest_subq.c.pr_number,
-                latest_subq.c.head_sha,
-                latest_subq.c.status,
-            ).where(latest_subq.c.rn == 1)
-        ).all():
-            pair = (int(rid), int(pnum))
-            if pair in open_pr_pairs:
-                latest_run_by_pair[pair] = (hsha, rst)
+            latest_stmt = select(
+                BotReviewRun.repo_id.label("repo_id"),
+                BotReviewRun.pr_number.label("pr_number"),
+                BotReviewRun.head_sha.label("head_sha"),
+                BotReviewRun.status.label("status"),
+                rn_col,
+            ).where(
+                BotReviewRun.repo_id.in_(open_rids),
+                BotReviewRun.pr_number.in_(open_nums),
+            )
+            if filters.source != "all":
+                latest_stmt = latest_stmt.where(BotReviewRun.source == filters.source)
+            latest_subq = latest_stmt.subquery()
+            latest_stmts.append(
+                select(
+                    latest_subq.c.repo_id,
+                    latest_subq.c.pr_number,
+                    latest_subq.c.head_sha,
+                    latest_subq.c.status,
+                ).where(latest_subq.c.rn == 1)
+            )
+        for pair_batch, res in zip(pair_batches, execute_read_batch(session, latest_stmts), strict=True):
+            batch_pair_set = set(pair_batch)
+            for rid, pnum, hsha, rst in res.all():
+                pair = (int(rid), int(pnum))
+                if pair in batch_pair_set:
+                    latest_run_by_pair[pair] = (hsha, rst)
 
     items_out: list[dict[str, Any]] = []
     for f, pr_row in page_rows:
@@ -1464,15 +2381,248 @@ def list_user_analytics(
     if not repo_ids or (author_scope is not None and not author_scope):
         return []
 
-    users_by_login = {u.login: u for u in session.scalars(select(GitHubUser)).all()}
+    author_scope_lower = {a.lower() for a in author_scope} if author_scope is not None else None
+    user_stmt = select(GitHubUser)
+    if author_scope is not None:
+        user_stmt = user_stmt.where(GitHubUser.login.in_(author_scope))
+
     now_utc = datetime.now(UTC)
-    mcp_by_login: dict[str, tuple[datetime | None, str | None]] = {}
-    for tok_login, tok_seen, tok_transport in session.execute(
-        select(McpToken.user_login, McpToken.last_seen_at, McpToken.last_transport).where(
-            McpToken.revoked_at.is_(None),
-            McpToken.expires_at > now_utc,
+    mcp_stmt = select(McpToken.user_login, McpToken.last_seen_at, McpToken.last_transport).where(
+        McpToken.revoked_at.is_(None),
+        McpToken.expires_at > now_utc,
+    )
+    if filters.strict_multi_org:
+        mcp_stmt = mcp_stmt.where(McpToken.org_id == filters.org_id)
+    if author_scope_lower is not None:
+        mcp_stmt = mcp_stmt.where(func.lower(McpToken.user_login).in_(author_scope_lower))
+
+    prereview_stmt = select(
+        func.lower(LocalPrereview.reviewer_login), func.count(LocalPrereview.id)
+    ).where(
+        _repo_scope_clause(LocalPrereview.repo_id, repo_ids, filters),
+        LocalPrereview.created_at >= start_utc,
+        LocalPrereview.created_at < end_utc,
+    )
+    if author_scope_lower is not None:
+        prereview_stmt = prereview_stmt.where(
+            func.lower(LocalPrereview.reviewer_login).in_(author_scope_lower)
         )
-    ).all():
+    prereview_stmt = prereview_stmt.group_by(func.lower(LocalPrereview.reviewer_login))
+
+    admin_stmt: Any | None = None
+    if admin_teams:
+        admin_stmt = (
+            select(GitHubUser.login)
+            .join(TeamMembership, TeamMembership.user_id == GitHubUser.id)
+            .join(GitHubTeam, GitHubTeam.id == TeamMembership.team_id)
+            .where(func.lower(GitHubTeam.slug).in_(admin_teams))
+        )
+        if filters.strict_multi_org:
+            admin_stmt = admin_stmt.where(GitHubTeam.org_id == filters.org_id)
+        if author_scope is not None:
+            admin_stmt = admin_stmt.where(GitHubUser.login.in_(author_scope))
+
+    bot_subq = _bot_logins_subquery() if (filters.exclude_bots and author_scope is None) else None
+
+    opened_stmt = select(PullRequest.author_login, func.count(PullRequest.id)).where(
+        _repo_scope_clause(PullRequest.repo_id, repo_ids, filters),
+        PullRequest.created_at_github >= start_utc,
+        PullRequest.created_at_github < end_utc,
+    )
+    if author_scope is not None:
+        opened_stmt = opened_stmt.where(PullRequest.author_login.in_(author_scope))
+    elif bot_subq is not None:
+        opened_stmt = opened_stmt.where(PullRequest.author_login.not_in(bot_subq))
+    opened_stmt = opened_stmt.group_by(PullRequest.author_login)
+
+    merged_stmt = select(
+        PullRequest.repo_id,
+        PullRequest.author_login,
+        PullRequest.is_revert_or_hotfix,
+        PullRequest.additions,
+        PullRequest.deletions,
+        PullRequest.merge_time_seconds,
+    ).where(
+        _repo_scope_clause(PullRequest.repo_id, repo_ids, filters),
+        PullRequest.merged_at.is_not(None),
+        PullRequest.merged_at >= start_utc,
+        PullRequest.merged_at < end_utc,
+    )
+    if author_scope is not None:
+        merged_stmt = merged_stmt.where(PullRequest.author_login.in_(author_scope))
+    elif bot_subq is not None:
+        merged_stmt = merged_stmt.where(PullRequest.author_login.not_in(bot_subq))
+
+    hr_stmt = select(
+        HumanReview.author_login, HumanReview.state, func.count(HumanReview.id)
+    ).where(
+        _repo_scope_clause(HumanReview.repo_id, repo_ids, filters),
+        HumanReview.submitted_at >= start_utc,
+        HumanReview.submitted_at < end_utc,
+    )
+    if author_scope is not None:
+        hr_stmt = hr_stmt.where(HumanReview.author_login.in_(author_scope))
+    elif bot_subq is not None:
+        hr_stmt = hr_stmt.where(HumanReview.author_login.not_in(bot_subq))
+    hr_stmt = hr_stmt.group_by(HumanReview.author_login, HumanReview.state)
+
+    hc_stmt = select(
+        HumanReviewComment.author_login, func.count(HumanReviewComment.id)
+    ).where(
+        _repo_scope_clause(HumanReviewComment.repo_id, repo_ids, filters),
+        HumanReviewComment.created_at_github >= start_utc,
+        HumanReviewComment.created_at_github < end_utc,
+    )
+    if author_scope is not None:
+        hc_stmt = hc_stmt.where(HumanReviewComment.author_login.in_(author_scope))
+    elif bot_subq is not None:
+        hc_stmt = hc_stmt.where(HumanReviewComment.author_login.not_in(bot_subq))
+    hc_stmt = hc_stmt.group_by(HumanReviewComment.author_login)
+
+    # SQL-aggregate BotReviewRun metrics (replaces transferring 1.3+ MB of 29-col run rows over D1):
+    # 1. authored runs count per pr_author_login (~20 rows)
+    # 2. min round_number to confidence_score=5 per (pr_author_login, repo_id, pr_number)
+    # 3. spender token/cost/model sums grouped by (spender, source, is_cli, model) (~30 rows)
+    # 4. slim 8-col CLI tuples ONLY for CLI plan runs (for exact active-week reconciliation)
+    run_base_conds: list[Any] = [
+        _repo_scope_clause(BotReviewRun.repo_id, repo_ids, filters),
+        BotReviewRun.started_at >= start_utc,
+        BotReviewRun.started_at < end_utc,
+        BotReviewRun.shadow_mode.is_(False),
+        BotReviewRun.status == "completed",
+    ]
+    if filters.source in ("bisect", "greptile"):
+        run_base_conds.append(BotReviewRun.source == filters.source)
+    if author_scope is not None:
+        run_base_conds.append(
+            or_(
+                BotReviewRun.pr_author_login.in_(author_scope),
+                BotReviewRun.triggered_by.in_(author_scope),
+            )
+        )
+
+    authored_runs_stmt = (
+        select(BotReviewRun.pr_author_login, func.count(BotReviewRun.id))
+        .where(
+            *run_base_conds,
+            BotReviewRun.pr_author_login.is_not(None),
+            BotReviewRun.pr_author_login != "",
+        )
+        .group_by(BotReviewRun.pr_author_login)
+    )
+    rounds_to_5_stmt = (
+        select(
+            BotReviewRun.pr_author_login,
+            BotReviewRun.repo_id,
+            BotReviewRun.pr_number,
+            func.min(BotReviewRun.round_number),
+        )
+        .where(
+            *run_base_conds,
+            BotReviewRun.confidence_score == 5,
+            BotReviewRun.pr_author_login.is_not(None),
+            BotReviewRun.pr_author_login != "",
+        )
+        .group_by(BotReviewRun.pr_author_login, BotReviewRun.repo_id, BotReviewRun.pr_number)
+    )
+
+    spender_expr = func.coalesce(
+        func.nullif(BotReviewRun.triggered_by, ""), BotReviewRun.pr_author_login
+    )
+    is_cli_case = case((_sql_is_cli_plan_expr(), 1), else_=0)
+    triggered_case = case(
+        (and_(BotReviewRun.triggered_by.is_not(None), BotReviewRun.triggered_by != ""), 1),
+        else_=0,
+    )
+    p_tok = func.coalesce(BotReviewRun.prompt_tokens, 0)
+    c_tok = func.coalesce(BotReviewRun.cached_tokens, 0)
+    uncached_expr = case((p_tok > c_tok, p_tok - c_tok), else_=0)
+    eff_cached_expr = case((c_tok < p_tok, c_tok), else_=p_tok)
+
+    spender_agg_stmt = (
+        select(
+            spender_expr,
+            BotReviewRun.source,
+            is_cli_case,
+            BotReviewRun.model,
+            func.count(BotReviewRun.id),
+            func.coalesce(func.sum(triggered_case), 0),
+            func.coalesce(func.sum(p_tok), 0),
+            func.coalesce(func.sum(c_tok), 0),
+            func.coalesce(func.sum(uncached_expr), 0),
+            func.coalesce(func.sum(eff_cached_expr), 0),
+            func.coalesce(func.sum(func.coalesce(BotReviewRun.output_tokens, 0)), 0),
+            func.coalesce(func.sum(func.coalesce(BotReviewRun.thinking_tokens, 0)), 0),
+            func.coalesce(func.sum(func.coalesce(BotReviewRun.cost_usd, 0.0)), 0.0),
+        )
+        .where(*run_base_conds, spender_expr.is_not(None), spender_expr != "")
+        .group_by(spender_expr, BotReviewRun.source, is_cli_case, BotReviewRun.model)
+    )
+    cli_pct_stmt = select(
+        spender_expr,
+        BotReviewRun.cost_usd,
+        BotReviewRun.billing_mode,
+        BotReviewRun.cli_weekly_usage_pct,
+        BotReviewRun.cli_5h_usage_pct,
+        BotReviewRun.cli_usage_method,
+        BotReviewRun.started_at,
+        BotReviewRun.completed_at,
+    ).where(
+        *run_base_conds,
+        _sql_is_cli_plan_expr(),
+        spender_expr.is_not(None),
+        spender_expr != "",
+    )
+
+    find_stmt = select(
+        BotFinding.pr_author_login,
+        BotFinding.severity,
+        BotFinding.status,
+        func.count(BotFinding.id),
+    ).where(
+        _repo_scope_clause(BotFinding.repo_id, repo_ids, filters),
+        BotFinding.created_at_github >= start_utc,
+        BotFinding.created_at_github < end_utc,
+    )
+    if filters.source in ("bisect", "greptile"):
+        find_stmt = find_stmt.where(BotFinding.source == filters.source)
+    if author_scope is not None:
+        find_stmt = find_stmt.where(BotFinding.pr_author_login.in_(author_scope))
+    elif bot_subq is not None:
+        find_stmt = find_stmt.where(BotFinding.pr_author_login.not_in(bot_subq))
+    find_stmt = find_stmt.group_by(
+        BotFinding.pr_author_login, BotFinding.severity, BotFinding.status
+    )
+
+    # Execute ALL independent user-analytics queries in ONE D1 /batch round-trip (~40 KB wire payload).
+    ua_stmts: list[Any] = [
+        user_stmt,
+        mcp_stmt,
+        prereview_stmt,
+        opened_stmt,
+        merged_stmt,
+        hr_stmt,
+        hc_stmt,
+        find_stmt,
+        authored_runs_stmt,
+        rounds_to_5_stmt,
+        spender_agg_stmt,
+    ]
+    idx_cli_pct: int | None = None
+    if filters.source != "greptile":
+        idx_cli_pct = len(ua_stmts)
+        ua_stmts.append(cli_pct_stmt)
+    idx_admin: int | None = None
+    if admin_stmt is not None:
+        idx_admin = len(ua_stmts)
+        ua_stmts.append(admin_stmt)
+
+    ua_res = execute_read_batch(session, ua_stmts)
+
+    users_by_login = {u.login: u for u in ua_res[0].scalars().all()}
+
+    mcp_by_login: dict[str, tuple[datetime | None, str | None]] = {}
+    for tok_login, tok_seen, tok_transport in ua_res[1].all():
         key = str(tok_login).lower()
         seen_utc = _as_utc(tok_seen) if tok_seen is not None else None
         prev = mcp_by_login.get(key)
@@ -1483,98 +2633,24 @@ def list_user_analytics(
 
     prereview_counts: dict[str, int] = {
         str(rev_login).lower(): int(cnt)
-        for rev_login, cnt in session.execute(
-            select(func.lower(LocalPrereview.reviewer_login), func.count(LocalPrereview.id))
-            .where(
-                LocalPrereview.repo_id.in_(repo_ids),
-                LocalPrereview.created_at >= start_utc,
-                LocalPrereview.created_at < end_utc,
-            )
-            .group_by(func.lower(LocalPrereview.reviewer_login))
-        ).all()
+        for rev_login, cnt in ua_res[2].all()
         if rev_login
     }
-
-    team_admin_logins: set[str] = set()
-    if admin_teams:
-        team_admin_logins = {
-            str(lg).lower()
-            for lg in session.scalars(
-                select(GitHubUser.login)
-                .join(TeamMembership, TeamMembership.user_id == GitHubUser.id)
-                .join(GitHubTeam, GitHubTeam.id == TeamMembership.team_id)
-                .where(func.lower(GitHubTeam.slug).in_(admin_teams))
-            ).all()
-        }
-
-    opened_pr_counts = session.execute(
-        select(PullRequest.author_login, func.count(PullRequest.id))
-        .where(
-            PullRequest.repo_id.in_(repo_ids),
-            PullRequest.created_at_github >= start_utc,
-            PullRequest.created_at_github < end_utc,
-        )
-        .group_by(PullRequest.author_login)
-    ).all()
-    merged_pr_rows = session.execute(
-        select(
-            PullRequest.repo_id,
-            PullRequest.author_login,
-            PullRequest.is_revert_or_hotfix,
-            PullRequest.additions,
-            PullRequest.deletions,
-            PullRequest.merge_time_seconds,
-        ).where(
-            PullRequest.repo_id.in_(repo_ids),
-            PullRequest.merged_at.is_not(None),
-            PullRequest.merged_at >= start_utc,
-            PullRequest.merged_at < end_utc,
-        )
-    ).all()
-    human_review_counts = session.execute(
-        select(HumanReview.author_login, HumanReview.state, func.count(HumanReview.id))
-        .where(
-            HumanReview.repo_id.in_(repo_ids),
-            HumanReview.submitted_at >= start_utc,
-            HumanReview.submitted_at < end_utc,
-        )
-        .group_by(HumanReview.author_login, HumanReview.state)
-    ).all()
-    human_comment_counts = session.execute(
-        select(HumanReviewComment.author_login, func.count(HumanReviewComment.id))
-        .where(
-            HumanReviewComment.repo_id.in_(repo_ids),
-            HumanReviewComment.created_at_github >= start_utc,
-            HumanReviewComment.created_at_github < end_utc,
-        )
-        .group_by(HumanReviewComment.author_login)
-    ).all()
-    bot_runs = _load_runs_light(
-        session,
-        repo_ids=repo_ids,
-        author_scope=None,
-        exclude_bots=False,
-        source=filters.source,
-        start_utc=start_utc,
-        end_utc=end_utc,
-        bot_logins=set(),
+    opened_pr_counts = ua_res[3].all()
+    merged_pr_rows = ua_res[4].all()
+    human_review_counts = ua_res[5].all()
+    human_comment_counts = ua_res[6].all()
+    bot_finding_counts = ua_res[7].all()
+    authored_run_counts = ua_res[8].all()
+    rounds_to_5_rows = ua_res[9].all()
+    spender_agg_rows = ua_res[10].all()
+    cli_pct_rows = ua_res[idx_cli_pct].all() if idx_cli_pct is not None else []
+    team_admin_logins: set[str] = (
+        {str(lg).lower() for lg in ua_res[idx_admin].scalars().all()}
+        if idx_admin is not None
+        else set()
     )
-    find_stmt = select(
-        BotFinding.pr_author_login,
-        BotFinding.severity,
-        BotFinding.status,
-        func.count(BotFinding.id),
-    ).where(
-        BotFinding.repo_id.in_(repo_ids),
-        BotFinding.created_at_github >= start_utc,
-        BotFinding.created_at_github < end_utc,
-    )
-    if filters.source in ("bisect", "greptile"):
-        find_stmt = find_stmt.where(BotFinding.source == filters.source)
-    bot_finding_counts = session.execute(
-        find_stmt.group_by(BotFinding.pr_author_login, BotFinding.severity, BotFinding.status)
-    ).all()
-    user_has_cli = any(_is_light_run_cli(r) for r in bot_runs)
+    user_has_cli = bool(cli_pct_rows)
     user_weekly_window_start = resolve_live_weekly_window_start(live_agy_quota)
     user_cli_cal = (
         resolve_cli_quota_calibration(session, live_quota=live_agy_quota)
@@ -1682,55 +2758,102 @@ def list_user_analytics(
     for hc_author, cnt in human_comment_counts:
         _entry(hc_author)["human_review_comments"] += int(cnt or 0)
 
-    for r in bot_runs:
-        if r.pr_author_login:
-            ea = _entry(r.pr_author_login)
-            ea["bot_runs_on_authored_prs"] += 1
-            if r.confidence_score == 5:
-                key = (r.repo_id, r.pr_number)
-                prev = ea["_rounds_to_5"].get(key)
-                if prev is None or r.round_number < prev:
-                    ea["_rounds_to_5"][key] = r.round_number
-        spender = r.triggered_by or r.pr_author_login
-        if spender:
-            es = _entry(spender)
-            if r.triggered_by:
-                es["bot_reviews_triggered"] += 1
-            es["prompt_tokens"] += r.prompt_tokens
-            es["cached_tokens"] += r.cached_tokens
-            es["output_tokens"] += r.output_tokens
-            es["thinking_tokens"] += r.thinking_tokens
-            if r.source == "bisect":
-                usage = _run_usage(r)
-                bd = compute_cost_breakdown(r.model, usage)
-                cli = _extract_light_run_cli_usage(
-                    r, user_cli_cal, weekly_window_start=user_weekly_window_start
-                )
-                es["bisect_runs_attributed"] += 1
-                es["uncached_prompt_tokens"] += usage.uncached_prompt_tokens
-                if cli["is_cli_plan"]:
-                    es["cli_runs_attributed"] += 1
-                    es["cli_equivalent_api_usd"] += r.cost_usd
-                    es["cli_uncached_equiv_usd"] += bd.uncached_input_usd
-                    es["cli_cached_equiv_usd"] += bd.cached_input_usd
-                    es["cli_output_equiv_usd"] += bd.output_usd
-                    es["cli_thinking_equiv_usd"] += bd.thinking_usd
-                    es["cli_cache_savings_equiv_usd"] += bd.cache_savings_usd
-                    if cli["cli_weekly_usage_pct"] is not None:
-                        es["cli_weekly_usage_pct"] += cli["cli_weekly_usage_pct"]
-                        es["_has_cli_pct"] = True
-                    if cli["cli_5h_usage_pct"] is not None:
-                        es["cli_5h_usage_pct"] += cli["cli_5h_usage_pct"]
-                        es["_has_cli_5h_pct"] = True
-                else:
-                    es["api_runs_attributed"] += 1
-                    es["cost_usd"] += r.cost_usd
-                    es["uncached_input_cost_usd"] += bd.uncached_input_usd
-                    es["cached_input_cost_usd"] += bd.cached_input_usd
-                    es["output_cost_usd"] += bd.output_usd
-                    es["thinking_cost_usd"] += bd.thinking_usd
-                    es["cache_savings_usd"] += bd.cache_savings_usd
-                    es["_has_bisect_cost"] = True
+    for author_login, cnt in authored_run_counts:
+        if author_login:
+            _entry(author_login)["bot_runs_on_authored_prs"] += int(cnt or 0)
+
+    for author_login, r_repo_id, r_pr_num, min_round in rounds_to_5_rows:
+        if author_login and min_round is not None:
+            ea = _entry(author_login)
+            key = (int(r_repo_id), int(r_pr_num))
+            mr = int(min_round)
+            prev_r = ea["_rounds_to_5"].get(key)
+            if prev_r is None or mr < prev_r:
+                ea["_rounds_to_5"][key] = mr
+
+    for (
+        spender,
+        r_source,
+        is_cli_int,
+        r_model,
+        cnt_raw,
+        trig_raw,
+        sum_p,
+        sum_c,
+        sum_uncached,
+        sum_eff_cached,
+        sum_out,
+        sum_think,
+        sum_cost,
+    ) in spender_agg_rows:
+        if not spender:
+            continue
+        es = _entry(spender)
+        cnt = int(cnt_raw or 0)
+        es["bot_reviews_triggered"] += int(trig_raw or 0)
+        es["prompt_tokens"] += int(sum_p or 0)
+        es["cached_tokens"] += int(sum_c or 0)
+        es["output_tokens"] += int(sum_out or 0)
+        es["thinking_tokens"] += int(sum_think or 0)
+        if r_source == "bisect":
+            rates = lookup_rates(r_model or "")
+            unc_i = int(sum_uncached or 0)
+            c_i = int(sum_c or 0)
+            eff_c_i = int(sum_eff_cached or 0)
+            out_i = int(sum_out or 0)
+            th_i = int(sum_think or 0)
+            cost_f = float(sum_cost or 0.0)
+            unc_usd = (unc_i * rates.input_usd) / 1_000_000.0
+            cad_usd = (c_i * rates.cached_input_usd) / 1_000_000.0
+            out_usd = (out_i * rates.output_usd) / 1_000_000.0
+            th_usd = (th_i * rates.output_usd) / 1_000_000.0
+            sav_usd = (eff_c_i * max(0.0, rates.input_usd - rates.cached_input_usd)) / 1_000_000.0
+            es["bisect_runs_attributed"] += cnt
+            es["uncached_prompt_tokens"] += unc_i
+            if int(is_cli_int or 0):
+                es["cli_runs_attributed"] += cnt
+                es["cli_equivalent_api_usd"] += cost_f
+                es["cli_uncached_equiv_usd"] += unc_usd
+                es["cli_cached_equiv_usd"] += cad_usd
+                es["cli_output_equiv_usd"] += out_usd
+                es["cli_thinking_equiv_usd"] += th_usd
+                es["cli_cache_savings_equiv_usd"] += sav_usd
+            else:
+                es["api_runs_attributed"] += cnt
+                es["cost_usd"] += cost_f
+                es["uncached_input_cost_usd"] += unc_usd
+                es["cached_input_cost_usd"] += cad_usd
+                es["output_cost_usd"] += out_usd
+                es["thinking_cost_usd"] += th_usd
+                es["cache_savings_usd"] += sav_usd
+                es["_has_bisect_cost"] = True
+
+    for spender, c_cost, c_bmode, c_wpct, c_hpct, c_method, c_started, c_completed in cli_pct_rows:
+        if not spender:
+            continue
+        es = _entry(spender)
+        in_cw = (
+            is_run_in_weekly_window(c_started, c_completed, user_weekly_window_start)
+            if user_weekly_window_start is not None
+            else None
+        )
+        cli = extract_cli_usage_from_fields(
+            source="bisect",
+            backend="agy",
+            cost_usd=float(c_cost or 0.0),
+            billing_mode=c_bmode,
+            stored_weekly_pct=c_wpct,
+            stored_5h_pct=c_hpct,
+            stored_method=c_method,
+            calibration=user_cli_cal,
+            in_current_weekly_window=in_cw,
+        )
+        if cli["cli_weekly_usage_pct"] is not None:
+            es["cli_weekly_usage_pct"] += cli["cli_weekly_usage_pct"]
+            es["_has_cli_pct"] = True
+        if cli["cli_5h_usage_pct"] is not None:
+            es["cli_5h_usage_pct"] += cli["cli_5h_usage_pct"]
+            es["_has_cli_5h_pct"] = True
 
     for f_author, f_sev, f_status, cnt in bot_finding_counts:
         if not f_author:
@@ -1834,6 +2957,7 @@ def _load_all_bisect_runs(
     start_utc: datetime,
     end_utc: datetime,
     bot_logins: set[str],
+    filters: AnalyticsFilters | None = None,
 ) -> list[_LightRun]:
     """Load every Bisect review run (including shadow and non-completed runs) for billed spend."""
     return _load_runs_light(
@@ -1847,19 +2971,30 @@ def _load_all_bisect_runs(
         bot_logins=bot_logins,
         include_all_bisect=True,
         order_desc=True,
+        filters=filters,
     )
 
 
-def _compute_org_budget_snapshot(
-    session: Session,
+@dataclass(slots=True)
+class _OrgBudgetBatchMeta:
+    now_utc: datetime
+    day_start: datetime
+    month_start: datetime
+    days_in_month: int
+    run_idxs: list[int]
+    kb_idxs: list[int]
+    audit_idxs: list[int]
+    autofix_idxs: list[int]
+    eval_idxs: list[int]
+
+
+def _build_org_budget_stmts(
     *,
-    daily_budget_usd: float,
-    monthly_budget_usd: float,
-    max_cost_usd_per_run: float,
     org_repo_ids: set[int] | None = None,
     org_repo_names: set[str] | None = None,
-) -> dict[str, Any]:
-    """Live UTC spend snapshot aligned with worker.check_org_spend_budget (API-billed runs only)."""
+    org_id: int | None = None,
+) -> tuple[list[Any], _OrgBudgetBatchMeta]:
+    """Build SQL-aggregated org budget queries so callers can co-batch them in 1 D1 RTT."""
     now_utc = datetime.now(UTC)
     day_start = now_utc.replace(hour=0, minute=0, second=0, microsecond=0)
     month_start = day_start.replace(day=1)
@@ -1867,6 +3002,160 @@ def _compute_org_budget_snapshot(
     week_start = now_utc - timedelta(days=7)
     earliest_since = min(month_start, week_start)
 
+    b_stmts: list[Any] = []
+    run_idxs: list[int] = []
+    kb_idxs: list[int] = []
+    audit_idxs: list[int] = []
+    autofix_idxs: list[int] = []
+    eval_idxs: list[int] = []
+
+    has_org_repos = org_repo_ids is None or len(org_repo_ids) > 0
+    if has_org_repos:
+        use_org_subq = (
+            org_repo_ids is not None
+            and len(org_repo_ids) > _REPO_SUBQUERY_THRESHOLD
+            and org_id is not None
+        )
+        repo_chunks: list[list[int] | None] = (
+            [None]
+            if (org_repo_ids is None or use_org_subq)
+            else _chunked_seq(org_repo_ids, 80)
+        )
+        for rchunk in repo_chunks:
+            runs_stmt = select(
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (BotReviewRun.started_at >= day_start, BotReviewRun.cost_usd),
+                            else_=0.0,
+                        )
+                    ),
+                    0.0,
+                ),
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (BotReviewRun.started_at >= week_start, BotReviewRun.cost_usd),
+                            else_=0.0,
+                        )
+                    ),
+                    0.0,
+                ),
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (BotReviewRun.started_at >= month_start, BotReviewRun.cost_usd),
+                            else_=0.0,
+                        )
+                    ),
+                    0.0,
+                ),
+                func.min(
+                    case(
+                        (BotReviewRun.started_at >= month_start, BotReviewRun.started_at),
+                        else_=None,
+                    )
+                ),
+            ).where(
+                BotReviewRun.source == "bisect",
+                BotReviewRun.started_at >= earliest_since,
+                not_(_sql_is_cli_plan_expr()),
+            )
+            kb_stmt = select(
+                func.coalesce(func.sum(KbSnapshot.cost_usd), 0.0),
+                func.coalesce(
+                    func.sum(
+                        case((KbSnapshot.created_at >= day_start, KbSnapshot.cost_usd), else_=0.0)
+                    ),
+                    0.0,
+                ),
+            ).where(KbSnapshot.created_at >= month_start)
+            audit_stmt = select(func.coalesce(func.sum(RepoAuditRun.cost_usd), 0.0)).where(
+                RepoAuditRun.created_at >= month_start,
+            )
+            autofix_stmt = select(func.coalesce(func.sum(AuditAutofixJob.cost_usd), 0.0)).where(
+                AuditAutofixJob.created_at >= month_start,
+            )
+            if use_org_subq:
+                org_subq = select(Repo.id).where(Repo.org_id == org_id)
+                runs_stmt = runs_stmt.where(BotReviewRun.repo_id.in_(org_subq))
+                kb_stmt = kb_stmt.where(KbSnapshot.repo_id.in_(org_subq))
+                audit_stmt = audit_stmt.where(RepoAuditRun.repo_id.in_(org_subq))
+                autofix_stmt = autofix_stmt.where(AuditAutofixJob.repo_id.in_(org_subq))
+            elif rchunk is not None:
+                runs_stmt = runs_stmt.where(BotReviewRun.repo_id.in_(rchunk))
+                kb_stmt = kb_stmt.where(KbSnapshot.repo_id.in_(rchunk))
+                audit_stmt = audit_stmt.where(RepoAuditRun.repo_id.in_(rchunk))
+                autofix_stmt = autofix_stmt.where(AuditAutofixJob.repo_id.in_(rchunk))
+            run_idxs.append(len(b_stmts))
+            b_stmts.append(runs_stmt)
+            kb_idxs.append(len(b_stmts))
+            b_stmts.append(kb_stmt)
+            audit_idxs.append(len(b_stmts))
+            b_stmts.append(audit_stmt)
+            autofix_idxs.append(len(b_stmts))
+            b_stmts.append(autofix_stmt)
+
+        if org_repo_names is None:
+            eval_idxs.append(len(b_stmts))
+            b_stmts.append(
+                select(
+                    func.coalesce(func.sum(EvalRun.cost_usd), 0.0),
+                    func.coalesce(func.sum(EvalRun.judge_cost_usd), 0.0),
+                ).where(EvalRun.created_at >= month_start)
+            )
+        elif org_repo_names:
+            if use_org_subq:
+                eval_idxs.append(len(b_stmts))
+                b_stmts.append(
+                    select(
+                        func.coalesce(func.sum(EvalRun.cost_usd), 0.0),
+                        func.coalesce(func.sum(EvalRun.judge_cost_usd), 0.0),
+                    )
+                    .join(EvalCase, EvalCase.id == EvalRun.case_id)
+                    .where(
+                        EvalRun.created_at >= month_start,
+                        func.lower(EvalCase.repo_full_name).in_(
+                            select(func.lower(Repo.full_name)).where(Repo.org_id == org_id)
+                        ),
+                    )
+                )
+            else:
+                for name_chunk in _chunked_seq(org_repo_names, 80):
+                    eval_idxs.append(len(b_stmts))
+                    b_stmts.append(
+                        select(
+                            func.coalesce(func.sum(EvalRun.cost_usd), 0.0),
+                            func.coalesce(func.sum(EvalRun.judge_cost_usd), 0.0),
+                        )
+                        .join(EvalCase, EvalCase.id == EvalRun.case_id)
+                        .where(
+                            EvalRun.created_at >= month_start,
+                            func.lower(EvalCase.repo_full_name).in_(name_chunk),
+                        )
+                    )
+
+    return b_stmts, _OrgBudgetBatchMeta(
+        now_utc=now_utc,
+        day_start=day_start,
+        month_start=month_start,
+        days_in_month=days_in_month,
+        run_idxs=run_idxs,
+        kb_idxs=kb_idxs,
+        audit_idxs=audit_idxs,
+        autofix_idxs=autofix_idxs,
+        eval_idxs=eval_idxs,
+    )
+
+
+def _assemble_org_budget_snapshot(
+    b_res: list[Any],
+    meta: _OrgBudgetBatchMeta,
+    *,
+    daily_budget_usd: float,
+    monthly_budget_usd: float,
+    max_cost_usd_per_run: float,
+) -> dict[str, Any]:
     today_utc_usd = 0.0
     mtd_utc_usd = 0.0
     rolling_7d_usd = 0.0
@@ -1876,78 +3165,30 @@ def _compute_org_budget_snapshot(
     mtd_eval_usd = 0.0
     mtd_audit_usd = 0.0
 
-    has_org_repos = org_repo_ids is None or len(org_repo_ids) > 0
-    if has_org_repos:
-        runs_stmt = select(
-            BotReviewRun.cost_usd,
-            BotReviewRun.backend,
-            BotReviewRun.trace_json["billing_mode"].as_string(),
-            BotReviewRun.started_at,
-        ).where(
-            BotReviewRun.source == "bisect",
-            BotReviewRun.started_at >= earliest_since,
-        )
-        if org_repo_ids is not None:
-            runs_stmt = runs_stmt.where(BotReviewRun.repo_id.in_(org_repo_ids))
+    for idx in meta.run_idxs:
+        r_row = b_res[idx].one()
+        today_utc_usd += float(r_row[0] or 0.0)
+        rolling_7d_usd += float(r_row[1] or 0.0)
+        mtd_utc_usd += float(r_row[2] or 0.0)
+        first_dt = _parse_sql_dt(r_row[3])
+        if first_dt is not None and (first_mtd_run is None or first_dt < first_mtd_run):
+            first_mtd_run = first_dt
+    for idx in meta.kb_idxs:
+        kb_row = b_res[idx].one()
+        mtd_kb_usd += float(kb_row[0] or 0.0)
+        today_kb_utc_usd += float(kb_row[1] or 0.0)
+    for idx in meta.audit_idxs:
+        mtd_audit_usd += float(b_res[idx].scalar() or 0.0)
+    for idx in meta.autofix_idxs:
+        mtd_audit_usd += float(b_res[idx].scalar() or 0.0)
+    for idx in meta.eval_idxs:
+        mtd_eval_row = b_res[idx].one()
+        mtd_eval_usd += float(mtd_eval_row[0] or 0.0) + float(mtd_eval_row[1] or 0.0)
 
-        for cost_raw, backend, billing_mode, started_at in session.execute(runs_stmt).all():
-            if is_cli_plan_run(backend, billing_mode=billing_mode, source="bisect"):
-                continue
-            cost_val = float(cost_raw or 0.0)
-            st_utc = _as_utc(started_at) if started_at is not None else None
-            if st_utc is None:
-                continue
-            if st_utc >= day_start:
-                today_utc_usd += cost_val
-            if st_utc >= week_start:
-                rolling_7d_usd += cost_val
-            if st_utc >= month_start:
-                mtd_utc_usd += cost_val
-                if first_mtd_run is None or st_utc < first_mtd_run:
-                    first_mtd_run = st_utc
-
-        kb_stmt = select(
-            func.coalesce(func.sum(KbSnapshot.cost_usd), 0.0),
-            func.coalesce(
-                func.sum(
-                    case((KbSnapshot.created_at >= day_start, KbSnapshot.cost_usd), else_=0.0)
-                ),
-                0.0,
-            ),
-        ).where(KbSnapshot.created_at >= month_start)
-        if org_repo_ids is not None:
-            kb_stmt = kb_stmt.where(KbSnapshot.repo_id.in_(org_repo_ids))
-        kb_row = session.execute(kb_stmt).one()
-        mtd_kb_usd = float(kb_row[0] or 0.0)
-        today_kb_utc_usd = float(kb_row[1] or 0.0)
-
-        if org_repo_names is None or len(org_repo_names) > 0:
-            eval_stmt = select(
-                func.coalesce(func.sum(EvalRun.cost_usd), 0.0),
-                func.coalesce(func.sum(EvalRun.judge_cost_usd), 0.0),
-            ).where(EvalRun.created_at >= month_start)
-            if org_repo_names is not None:
-                eval_stmt = eval_stmt.join(EvalCase, EvalCase.id == EvalRun.case_id).where(
-                    func.lower(EvalCase.repo_full_name).in_(org_repo_names)
-                )
-            mtd_eval_row = session.execute(eval_stmt).one()
-            mtd_eval_usd = float(mtd_eval_row[0] or 0.0) + float(mtd_eval_row[1] or 0.0)
-
-        audit_stmt = select(func.coalesce(func.sum(RepoAuditRun.cost_usd), 0.0)).where(
-            RepoAuditRun.created_at >= month_start,
-        )
-        autofix_stmt = select(func.coalesce(func.sum(AuditAutofixJob.cost_usd), 0.0)).where(
-            AuditAutofixJob.created_at >= month_start,
-        )
-        if org_repo_ids is not None:
-            audit_stmt = audit_stmt.where(RepoAuditRun.repo_id.in_(org_repo_ids))
-            autofix_stmt = autofix_stmt.where(AuditAutofixJob.repo_id.in_(org_repo_ids))
-        mtd_audit_usd = float(session.scalar(audit_stmt) or 0.0) + float(
-            session.scalar(autofix_stmt) or 0.0
-        )
-
+    now_utc = meta.now_utc
+    month_start = meta.month_start
     elapsed_month_days = max((now_utc - month_start).total_seconds() / 86400.0, 1e-6)
-    remaining_days = max(0.0, days_in_month - elapsed_month_days)
+    remaining_days = max(0.0, meta.days_in_month - elapsed_month_days)
     if first_mtd_run is not None:
         first_utc = _as_utc(first_mtd_run)
         if first_utc > month_start + timedelta(hours=12):
@@ -1997,6 +3238,30 @@ def _compute_org_budget_snapshot(
     }
 
 
+def _compute_org_budget_snapshot(
+    session: Session,
+    *,
+    daily_budget_usd: float,
+    monthly_budget_usd: float,
+    max_cost_usd_per_run: float,
+    org_repo_ids: set[int] | None = None,
+    org_repo_names: set[str] | None = None,
+    org_id: int | None = None,
+) -> dict[str, Any]:
+    """Live UTC spend snapshot aligned with worker.check_org_spend_budget (API-billed runs only)."""
+    b_stmts, meta = _build_org_budget_stmts(
+        org_repo_ids=org_repo_ids, org_repo_names=org_repo_names, org_id=org_id
+    )
+    b_res = execute_read_batch(session, b_stmts) if b_stmts else []
+    return _assemble_org_budget_snapshot(
+        b_res,
+        meta,
+        daily_budget_usd=daily_budget_usd,
+        monthly_budget_usd=monthly_budget_usd,
+        max_cost_usd_per_run=max_cost_usd_per_run,
+    )
+
+
 def list_cost_runs_export(
     session: Session,
     filters: AnalyticsFilters,
@@ -2024,6 +3289,7 @@ def list_cost_runs_export(
         start_utc=start_utc,
         end_utc=end_utc,
         bot_logins=bot_logins,
+        filters=filters,
     )
     export_has_cli = any(_is_light_run_cli(r) for r in runs)
     export_weekly_start = resolve_live_weekly_window_start(live_agy_quota)
@@ -2098,7 +3364,7 @@ def list_cost_runs_export(
     return out
 
 
-def _kb_usage(snap: KbSnapshot) -> TokenUsage:
+def _kb_usage(snap: KbSnapshot | _LightKbSnapshot) -> TokenUsage:
     return TokenUsage(
         prompt_tokens=snap.prompt_tokens or 0,
         cached_tokens=snap.cached_tokens or 0,
@@ -2113,19 +3379,65 @@ def _github_commit_url(repo_full_name: str, sha: str | None) -> str:
     return ""
 
 
-def _compute_kb_schedule_snapshot(
-    session: Session,
+def _build_kb_schedule_stmts(
+    *,
+    org_repo_ids: set[int] | None = None,
+    org_id: int | None = None,
+) -> tuple[list[Any], list[int], list[int]]:
+    sched_stmts: list[Any] = [
+        select(AppSetting.key, AppSetting.value_json).where(
+            AppSetting.key.in_(("scheduler_last_kb_refresh_date", "kb_dirty_repos"))
+        )
+    ]
+    indexed_idxs: list[int] = []
+    enabled_idxs: list[int] = []
+    if org_repo_ids is None or len(org_repo_ids) > 0:
+        use_org_filter = (
+            org_repo_ids is not None
+            and len(org_repo_ids) > _REPO_SUBQUERY_THRESHOLD
+            and org_id is not None
+        )
+        repo_chunks: list[list[int] | None] = (
+            [None]
+            if (org_repo_ids is None or use_org_filter)
+            else _chunked_seq(org_repo_ids, 80)
+        )
+        for rchunk in repo_chunks:
+            indexed_stmt = (
+                select(Repo.full_name)
+                .join(KbSnapshot, KbSnapshot.repo_id == Repo.id)
+                .where(KbSnapshot.is_current.is_(True), Repo.is_archived.is_(False))
+            )
+            enabled_stmt = select(Repo.full_name).where(
+                Repo.is_archived.is_(False), Repo.kb_enabled.is_(True)
+            )
+            if use_org_filter:
+                indexed_stmt = indexed_stmt.where(Repo.org_id == org_id)
+                enabled_stmt = enabled_stmt.where(Repo.org_id == org_id)
+            elif rchunk is not None:
+                indexed_stmt = indexed_stmt.where(Repo.id.in_(rchunk))
+                enabled_stmt = enabled_stmt.where(Repo.id.in_(rchunk))
+            indexed_idxs.append(len(sched_stmts))
+            sched_stmts.append(indexed_stmt)
+            enabled_idxs.append(len(sched_stmts))
+            sched_stmts.append(enabled_stmt)
+    return sched_stmts, indexed_idxs, enabled_idxs
+
+
+def _assemble_kb_schedule_snapshot(
+    sched_res: list[Any],
+    indexed_idxs: list[int],
+    enabled_idxs: list[int],
     *,
     kb_refresh_enabled: bool,
     kb_refresh_hour_utc: int,
     kb_model: str,
-    org_repo_ids: set[int] | None = None,
 ) -> dict[str, Any]:
     now_utc = datetime.now(UTC)
     today_str = now_utc.date().isoformat()
     hour = max(0, min(23, int(kb_refresh_hour_utc)))
-    last_row = session.get(AppSetting, "scheduler_last_kb_refresh_date")
-    last_val = last_row.value_json if (last_row and isinstance(last_row.value_json, dict)) else {}
+    app_map = {str(k): v for k, v in sched_res[0].all() if isinstance(v, dict)}
+    last_val = app_map.get("scheduler_last_kb_refresh_date") or {}
     last_date = str(last_val.get("value") or "") or None
     last_at = str(last_val.get("updated_at") or "") or None
 
@@ -2135,26 +3447,15 @@ def _compute_kb_schedule_snapshot(
         next_dt = today_slot + timedelta(days=1) if last_date == today_str else today_slot
         next_refresh_utc = next_dt.isoformat()
 
-    if org_repo_ids is not None and not org_repo_ids:
-        indexed_repos: list[str] = []
-        enabled_set: set[str] = set()
-    else:
-        indexed_stmt = (
-            select(Repo.full_name)
-            .join(KbSnapshot, KbSnapshot.repo_id == Repo.id)
-            .where(KbSnapshot.is_current.is_(True), Repo.is_archived.is_(False))
-        )
-        enabled_stmt = select(Repo.full_name).where(
-            Repo.is_archived.is_(False), Repo.kb_enabled.is_(True)
-        )
-        if org_repo_ids is not None:
-            indexed_stmt = indexed_stmt.where(Repo.id.in_(org_repo_ids))
-            enabled_stmt = enabled_stmt.where(Repo.id.in_(org_repo_ids))
-        indexed_repos = sorted(set(session.scalars(indexed_stmt).all()))
-        enabled_set = set(session.scalars(enabled_stmt).all())
+    indexed_acc: set[str] = set()
+    enabled_set: set[str] = set()
+    for idx in indexed_idxs:
+        indexed_acc.update(sched_res[idx].scalars().all())
+    for idx in enabled_idxs:
+        enabled_set.update(sched_res[idx].scalars().all())
+    indexed_repos = sorted(indexed_acc)
     indexed_set = set(indexed_repos)
-    dirty_row = session.get(AppSetting, "kb_dirty_repos")
-    dirty_raw = dirty_row.value_json if (dirty_row and isinstance(dirty_row.value_json, dict)) else {}
+    dirty_raw = app_map.get("kb_dirty_repos") or {}
     pending_dirty = sorted((set(dirty_raw) & enabled_set) | (enabled_set - indexed_set))
 
     return {
@@ -2172,26 +3473,249 @@ def _compute_kb_schedule_snapshot(
     }
 
 
-def _earliest_billed_kb_ids(session: Session, repo_ids: set[int]) -> dict[int, int]:
+def _compute_kb_schedule_snapshot(
+    session: Session,
+    *,
+    kb_refresh_enabled: bool,
+    kb_refresh_hour_utc: int,
+    kb_model: str,
+    org_repo_ids: set[int] | None = None,
+    org_id: int | None = None,
+) -> dict[str, Any]:
+    sched_stmts, indexed_idxs, enabled_idxs = _build_kb_schedule_stmts(
+        org_repo_ids=org_repo_ids, org_id=org_id
+    )
+    sched_res = execute_read_batch(session, sched_stmts)
+    return _assemble_kb_schedule_snapshot(
+        sched_res,
+        indexed_idxs,
+        enabled_idxs,
+        kb_refresh_enabled=kb_refresh_enabled,
+        kb_refresh_hour_utc=kb_refresh_hour_utc,
+        kb_model=kb_model,
+    )
+
+
+def _build_earliest_billed_kb_stmts(
+    repo_ids: set[int],
+    *,
+    filters: AnalyticsFilters | None = None,
+) -> list[Any]:
     if not repo_ids:
+        return []
+    use_subq = _should_use_repo_subquery(repo_ids, filters)
+    chunks: list[list[int]] = [[]] if use_subq else _chunked_seq(repo_ids, 80)
+    stmts: list[Any] = []
+    for chunk in chunks:
+        rcond = (
+            _repo_scope_clause(KbSnapshot.repo_id, repo_ids, filters)
+            if use_subq
+            else KbSnapshot.repo_id.in_(chunk)
+        )
+        rn_col = (
+            func.row_number()
+            .over(
+                partition_by=KbSnapshot.repo_id,
+                order_by=(KbSnapshot.created_at.asc(), KbSnapshot.id.asc()),
+            )
+            .label("rn")
+        )
+        subq = (
+            select(
+                KbSnapshot.repo_id.label("repo_id"),
+                KbSnapshot.id.label("id"),
+                rn_col,
+            )
+            .where(rcond, KbSnapshot.cost_usd > 0)
+            .subquery()
+        )
+        stmts.append(select(subq.c.repo_id, subq.c.id).where(subq.c.rn == 1))
+    return stmts
+
+
+def _earliest_billed_kb_ids(session: Session, repo_ids: set[int]) -> dict[int, int]:
+    stmts = _build_earliest_billed_kb_stmts(repo_ids)
+    if not stmts:
         return {}
-    rows = session.execute(
-        select(KbSnapshot.repo_id, KbSnapshot.id)
-        .where(KbSnapshot.repo_id.in_(repo_ids), KbSnapshot.cost_usd > 0)
-        .order_by(KbSnapshot.repo_id, KbSnapshot.created_at.asc(), KbSnapshot.id.asc())
-    ).all()
-    earliest: dict[int, int] = {}
-    for rid, sid in rows:
-        earliest.setdefault(rid, sid)
-    return earliest
+    out: dict[int, int] = {}
+    for res in execute_read_batch(session, stmts):
+        for rid, sid in res.all():
+            out[int(rid)] = int(sid)
+    return out
 
 
-def _classify_kb_snapshot(snap: KbSnapshot, earliest_billed: dict[int, int]) -> str:
+def _classify_kb_snapshot(
+    snap: KbSnapshot | _LightKbSnapshot, earliest_billed: dict[int, int]
+) -> str:
     if (snap.cost_usd or 0.0) <= 0 and (snap.prompt_tokens or 0) == 0:
         return "import"
     if earliest_billed.get(snap.repo_id) == snap.id:
         return "initial"
     return "refresh"
+
+
+def _build_kb_snaps_light_stmts(
+    session: Session,
+    *,
+    repo_ids: set[int],
+    start_utc: datetime,
+    end_utc: datetime,
+    filters: AnalyticsFilters | None = None,
+) -> tuple[bool, list[Any]]:
+    if not repo_ids:
+        return False, []
+    dialect_name = ""
+    try:
+        bind = session.get_bind()
+        dialect_name = getattr(getattr(bind, "dialect", None), "name", "") or ""
+    except Exception:
+        dialect_name = ""
+
+    is_sqlite = dialect_name == "sqlite"
+    use_subq = _should_use_repo_subquery(repo_ids, filters)
+    chunks: list[list[int]] = [[]] if use_subq else _chunked_seq(repo_ids, 80)
+    stmts: list[Any] = []
+    if is_sqlite:
+        domain_cnt_expr = case(
+            (
+                func.json_type(KbSnapshot.manifest_json, "$.domains") == "array",
+                func.json_array_length(KbSnapshot.manifest_json, "$.domains"),
+            ),
+            else_=0,
+        )
+        for chunk in chunks:
+            repo_cond = (
+                _repo_scope_clause(KbSnapshot.repo_id, repo_ids, filters)
+                if use_subq
+                else KbSnapshot.repo_id.in_(chunk)
+            )
+            stmts.append(
+                select(
+                    KbSnapshot.id,
+                    KbSnapshot.repo_id,
+                    KbSnapshot.version_id,
+                    KbSnapshot.commit_sha,
+                    KbSnapshot.is_current,
+                    KbSnapshot.prompt_tokens,
+                    KbSnapshot.cached_tokens,
+                    KbSnapshot.output_tokens,
+                    KbSnapshot.thinking_tokens,
+                    KbSnapshot.cost_usd,
+                    KbSnapshot.created_at,
+                    KbSnapshot.manifest_json["tier"].as_string(),
+                    domain_cnt_expr,
+                )
+                .where(
+                    repo_cond,
+                    KbSnapshot.created_at >= start_utc,
+                    KbSnapshot.created_at < end_utc,
+                )
+                .order_by(KbSnapshot.created_at.desc(), KbSnapshot.id.desc())
+            )
+    else:
+        for chunk in chunks:
+            repo_cond = (
+                _repo_scope_clause(KbSnapshot.repo_id, repo_ids, filters)
+                if use_subq
+                else KbSnapshot.repo_id.in_(chunk)
+            )
+            stmts.append(
+                select(
+                    KbSnapshot.id,
+                    KbSnapshot.repo_id,
+                    KbSnapshot.version_id,
+                    KbSnapshot.commit_sha,
+                    KbSnapshot.is_current,
+                    KbSnapshot.prompt_tokens,
+                    KbSnapshot.cached_tokens,
+                    KbSnapshot.output_tokens,
+                    KbSnapshot.thinking_tokens,
+                    KbSnapshot.cost_usd,
+                    KbSnapshot.created_at,
+                    KbSnapshot.manifest_json,
+                )
+                .where(
+                    repo_cond,
+                    KbSnapshot.created_at >= start_utc,
+                    KbSnapshot.created_at < end_utc,
+                )
+                .order_by(KbSnapshot.created_at.desc(), KbSnapshot.id.desc())
+            )
+    return is_sqlite, stmts
+
+
+def _parse_kb_snaps_light_results(
+    is_sqlite: bool, results: list[Any]
+) -> list[_LightKbSnapshot]:
+    out: list[_LightKbSnapshot] = []
+    if is_sqlite:
+        for res in results:
+            out.extend(
+                _LightKbSnapshot(
+                    id=int(r[0]),
+                    repo_id=int(r[1]),
+                    version_id=r[2],
+                    commit_sha=str(r[3] or ""),
+                    is_current=bool(r[4]),
+                    prompt_tokens=int(r[5] or 0),
+                    cached_tokens=int(r[6] or 0),
+                    output_tokens=int(r[7] or 0),
+                    thinking_tokens=int(r[8] or 0),
+                    cost_usd=float(r[9] or 0.0),
+                    created_at=r[10],
+                    tier=str(r[11] or ""),
+                    domain_count=int(r[12] or 0),
+                )
+                for r in res.all()
+            )
+    else:
+        for res in results:
+            for r in res.all():
+                manifest = r[11] if isinstance(r[11], dict) else {}
+                domains = (
+                    manifest.get("domains") if isinstance(manifest.get("domains"), list) else []
+                )
+                out.append(
+                    _LightKbSnapshot(
+                        id=int(r[0]),
+                        repo_id=int(r[1]),
+                        version_id=r[2],
+                        commit_sha=str(r[3] or ""),
+                        is_current=bool(r[4]),
+                        prompt_tokens=int(r[5] or 0),
+                        cached_tokens=int(r[6] or 0),
+                        output_tokens=int(r[7] or 0),
+                        thinking_tokens=int(r[8] or 0),
+                        cost_usd=float(r[9] or 0.0),
+                        created_at=r[10],
+                        tier=str(manifest.get("tier") or ""),
+                        domain_count=len(domains),
+                    )
+                )
+    if len(results) > 1:
+        out.sort(key=lambda s: (_as_utc(s.created_at), s.id), reverse=True)
+    return out
+
+
+def _load_kb_snaps_light(
+    session: Session,
+    *,
+    repo_ids: set[int],
+    start_utc: datetime,
+    end_utc: datetime,
+    filters: AnalyticsFilters | None = None,
+) -> list[_LightKbSnapshot]:
+    """Load KB snapshot metrics without transferring large `manifest_json` blobs over D1."""
+    is_sqlite, stmts = _build_kb_snaps_light_stmts(
+        session,
+        repo_ids=repo_ids,
+        start_utc=start_utc,
+        end_utc=end_utc,
+        filters=filters,
+    )
+    if not stmts:
+        return []
+    return _parse_kb_snaps_light_results(is_sqlite, execute_read_batch(session, stmts))
 
 
 def list_kb_snapshots_export(
@@ -2205,16 +3729,8 @@ def list_kb_snapshots_export(
     repo_ids = set(repo_map.keys())
     if not repo_ids or filters.source == "greptile":
         return []
-    snaps = list(
-        session.scalars(
-            select(KbSnapshot)
-            .where(
-                KbSnapshot.repo_id.in_(repo_ids),
-                KbSnapshot.created_at >= start_utc,
-                KbSnapshot.created_at < end_utc,
-            )
-            .order_by(KbSnapshot.created_at.desc(), KbSnapshot.id.desc())
-        ).all()
+    snaps = _load_kb_snaps_light(
+        session, repo_ids=repo_ids, start_utc=start_utc, end_utc=end_utc, filters=filters
     )
     earliest = _earliest_billed_kb_ids(session, {s.repo_id for s in snaps})
     out: list[dict[str, Any]] = []
@@ -2222,8 +3738,6 @@ def list_kb_snapshots_export(
         rname = repo_map[s.repo_id].full_name
         usage = _kb_usage(s)
         bd = compute_cost_breakdown(kb_model, usage)
-        manifest = s.manifest_json if isinstance(s.manifest_json, dict) else {}
-        domains = manifest.get("domains") if isinstance(manifest.get("domains"), list) else []
         out.append(
             {
                 "snapshot_id": s.id,
@@ -2231,8 +3745,8 @@ def list_kb_snapshots_export(
                 "repository": rname,
                 "kind": _classify_kb_snapshot(s, earliest),
                 "is_current": s.is_current,
-                "tier": str(manifest.get("tier") or repo_map[s.repo_id].kb_tier or ""),
-                "domain_count": len(domains),
+                "tier": s.tier or str(repo_map[s.repo_id].kb_tier or ""),
+                "domain_count": s.domain_count,
                 "version_id": s.version_id,
                 "commit_sha": s.commit_sha,
                 "commit_url": _github_commit_url(rname, s.commit_sha),
@@ -2277,101 +3791,151 @@ def get_usage_analytics(
     repo_map, author_scope = _resolve_scope(session, filters)
     repo_ids = set(repo_map.keys())
     repo_names_in_scope = {r.full_name for r in repo_map.values()}
-    bot_logins = (
-        set(session.scalars(select(GitHubUser.login).where(GitHubUser.is_bot.is_(True))).all())
-        if filters.exclude_bots
-        else set()
-    )
-    combined_runs = _load_runs_light(
-        session,
-        repo_ids=repo_ids,
-        author_scope=author_scope,
-        exclude_bots=filters.exclude_bots,
-        source=filters.source,
-        start_utc=start_utc,
-        end_utc=end_utc,
-        bot_logins=bot_logins,
-        include_all_bisect=True,
-        order_desc=True,
-    )
-    runs = [r for r in combined_runs if (not r.shadow_mode) and r.status == "completed"]
-    all_bisect_runs = (
-        [r for r in combined_runs if r.source == "bisect"]
-        if filters.source != "greptile"
-        else []
-    )
-    bisect_findings = (
-        _load_findings_light(
-            session,
+
+    # Batch ALL primary usage queries (bisect runs, slim external runs, SQL-grouped findings,
+    # 1-row prior review cost, KB snapshots, earliest billed KB, prior KB cost, eval/audit/autofix,
+    # org budget snapshot, and KB schedule snapshot) into ONE D1 /batch round-trip!
+    u_stmts: list[Any] = []
+    use_subq = _should_use_repo_subquery(repo_ids, filters)
+    repo_chunks: list[list[int]] = [[]] if use_subq else _chunked_seq(repo_ids, 80)
+    has_scope = bool(repo_ids) and (author_scope is None or bool(author_scope))
+
+    bisect_run_stmts = (
+        _build_runs_light_stmts(
             repo_ids=repo_ids,
             author_scope=author_scope,
             exclude_bots=filters.exclude_bots,
             source="bisect",
             start_utc=start_utc,
             end_utc=end_utc,
-            bot_logins=bot_logins,
+            bot_logins=None,
+            include_all_bisect=True,
+            order_desc=True,
+            filters=filters,
         )
         if filters.source != "greptile"
         else []
     )
+    bisect_run_slice = (len(u_stmts), len(u_stmts) + len(bisect_run_stmts))
+    u_stmts.extend(bisect_run_stmts)
 
-    prev_review_cost: float | None = None
-    if repo_ids and filters.source != "greptile" and (author_scope is None or author_scope):
+    # Non-Bisect (Greptile) completed runs only need 5 lightweight scalar columns for usage charts.
+    ext_run_stmts: list[Any] = []
+    if has_scope and filters.source != "bisect":
+        for chunk in repo_chunks:
+            rcond = (
+                _repo_scope_clause(BotReviewRun.repo_id, repo_ids, filters)
+                if use_subq
+                else BotReviewRun.repo_id.in_(chunk)
+            )
+            ext_stmt = select(
+                BotReviewRun.repo_id,
+                BotReviewRun.pr_author_login,
+                BotReviewRun.triggered_by,
+                BotReviewRun.started_at,
+                BotReviewRun.latency_ms,
+            ).where(
+                rcond,
+                BotReviewRun.source != "bisect",
+                BotReviewRun.shadow_mode.is_(False),
+                BotReviewRun.status == "completed",
+                BotReviewRun.started_at >= start_utc,
+                BotReviewRun.started_at < end_utc,
+            )
+            if filters.source == "greptile":
+                ext_stmt = ext_stmt.where(BotReviewRun.source == "greptile")
+            if author_scope is not None:
+                ext_stmt = ext_stmt.where(BotReviewRun.pr_author_login.in_(author_scope))
+            if filters.exclude_bots:
+                ext_stmt = ext_stmt.where(
+                    BotReviewRun.pr_author_login.not_in(_bot_logins_subquery())
+                )
+            ext_run_stmts.append(ext_stmt)
+    ext_run_slice = (len(u_stmts), len(u_stmts) + len(ext_run_stmts))
+    u_stmts.extend(ext_run_stmts)
+
+    # SQL-grouped Bisect findings (skips transferring title/url blobs over D1: ~600 KB -> ~30 KB).
+    find_agg_stmts: list[Any] = []
+    if has_scope and filters.source != "greptile":
+        for chunk in repo_chunks:
+            f_rcond = (
+                _repo_scope_clause(BotFinding.repo_id, repo_ids, filters)
+                if use_subq
+                else BotFinding.repo_id.in_(chunk)
+            )
+            f_stmt = (
+                select(
+                    BotFinding.repo_id,
+                    BotFinding.pr_number,
+                    BotFinding.run_id,
+                    func.count(BotFinding.id),
+                    func.coalesce(
+                        func.sum(case((BotFinding.status == "addressed", 1), else_=0)), 0
+                    ),
+                )
+                .where(
+                    f_rcond,
+                    BotFinding.source == "bisect",
+                    BotFinding.created_at_github >= start_utc,
+                    BotFinding.created_at_github < end_utc,
+                )
+                .group_by(BotFinding.repo_id, BotFinding.pr_number, BotFinding.run_id)
+            )
+            if author_scope is not None:
+                f_stmt = f_stmt.where(BotFinding.pr_author_login.in_(author_scope))
+            if filters.exclude_bots:
+                f_stmt = f_stmt.where(BotFinding.pr_author_login.not_in(_bot_logins_subquery()))
+            find_agg_stmts.append(f_stmt)
+    find_agg_slice = (len(u_stmts), len(u_stmts) + len(find_agg_stmts))
+    u_stmts.extend(find_agg_stmts)
+
+    idx_prev_runs: int | None = None
+    if has_scope and filters.source != "greptile":
         prev_stmt = select(
-            BotReviewRun.cost_usd,
-            BotReviewRun.backend,
-            BotReviewRun.trace_json["billing_mode"].as_string(),
+            func.count(BotReviewRun.id),
+            func.coalesce(func.sum(BotReviewRun.cost_usd), 0.0),
         ).where(
             BotReviewRun.source == "bisect",
-            BotReviewRun.repo_id.in_(repo_ids),
+            _repo_scope_clause(BotReviewRun.repo_id, repo_ids, filters),
             BotReviewRun.shadow_mode.is_(False),
             BotReviewRun.status == "completed",
             BotReviewRun.started_at >= prev_start,
             BotReviewRun.started_at < prev_end,
+            not_(_sql_is_cli_plan_expr()),
         )
         if author_scope is not None:
             prev_stmt = prev_stmt.where(BotReviewRun.pr_author_login.in_(author_scope))
-        if filters.exclude_bots and bot_logins:
-            prev_stmt = prev_stmt.where(BotReviewRun.pr_author_login.not_in(bot_logins))
-        prev_api_costs = [
-            float(cost or 0.0)
-            for cost, backend, bmode in session.execute(prev_stmt).all()
-            if not is_cli_plan_run(backend, billing_mode=bmode, source="bisect")
-        ]
-        if prev_api_costs:
-            prev_review_cost = round(sum(prev_api_costs), 4)
+        if filters.exclude_bots:
+            prev_stmt = prev_stmt.where(BotReviewRun.pr_author_login.not_in(_bot_logins_subquery()))
+        idx_prev_runs = len(u_stmts)
+        u_stmts.append(prev_stmt)
 
-    kb_snaps = (
-        list(
-            session.scalars(
-                select(KbSnapshot)
-                .where(
-                    KbSnapshot.repo_id.in_(repo_ids),
-                    KbSnapshot.created_at >= start_utc,
-                    KbSnapshot.created_at < end_utc,
-                )
-                .order_by(KbSnapshot.created_at.desc(), KbSnapshot.id.desc())
-            ).all()
+    kb_is_sqlite = False
+    kb_stmts: list[Any] = []
+    earliest_kb_stmts: list[Any] = []
+    if repo_ids and filters.source != "greptile":
+        kb_is_sqlite, kb_stmts = _build_kb_snaps_light_stmts(
+            session, repo_ids=repo_ids, start_utc=start_utc, end_utc=end_utc, filters=filters
         )
-        if (repo_ids and filters.source != "greptile")
-        else []
-    )
-    prev_kb_cost_raw = (
-        float(
-            session.scalar(
-                select(func.coalesce(func.sum(KbSnapshot.cost_usd), 0.0)).where(
-                    KbSnapshot.repo_id.in_(repo_ids),
-                    KbSnapshot.created_at >= prev_start,
-                    KbSnapshot.created_at < prev_end,
-                    KbSnapshot.cost_usd > 0,
-                )
+        earliest_kb_stmts = _build_earliest_billed_kb_stmts(repo_ids, filters=filters)
+    kb_slice = (len(u_stmts), len(u_stmts) + len(kb_stmts))
+    u_stmts.extend(kb_stmts)
+    earliest_kb_slice = (len(u_stmts), len(u_stmts) + len(earliest_kb_stmts))
+    u_stmts.extend(earliest_kb_stmts)
+
+    idx_prev_kb: int | None = None
+    if repo_ids and filters.source != "greptile":
+        idx_prev_kb = len(u_stmts)
+        u_stmts.append(
+            select(func.coalesce(func.sum(KbSnapshot.cost_usd), 0.0)).where(
+                _repo_scope_clause(KbSnapshot.repo_id, repo_ids, filters),
+                KbSnapshot.created_at >= prev_start,
+                KbSnapshot.created_at < prev_end,
+                KbSnapshot.cost_usd > 0,
             )
-            or 0.0
         )
-        if (repo_ids and filters.source != "greptile")
-        else 0.0
-    )
-    eval_rows: list[tuple[float, float, datetime]] = []
+
+    eval_stmts: list[Any] = []
     if filters.source != "greptile" and author_scope is None and repo_names_in_scope:
         eval_stmt = (
             select(EvalRun.cost_usd, EvalRun.judge_cost_usd, EvalRun.created_at)
@@ -2381,40 +3945,137 @@ def get_usage_analytics(
                 EvalRun.created_at < end_utc,
             )
         )
-        if filters.repository_names:
-            eval_stmt = eval_stmt.where(EvalCase.repo_full_name.in_(repo_names_in_scope))
-        eval_rows = [
-            (float(c or 0.0), float(jc or 0.0), created_at)
-            for c, jc, created_at in session.execute(eval_stmt).all()
-        ]
-
-    audit_run_rows: list[tuple[float, datetime]] = (
-        [
-            (float(c or 0.0), created_at)
-            for c, created_at in session.execute(
-                select(RepoAuditRun.cost_usd, RepoAuditRun.created_at).where(
-                    RepoAuditRun.repo_id.in_(repo_ids),
-                    RepoAuditRun.created_at >= start_utc,
-                    RepoAuditRun.created_at < end_utc,
+        if filters.repository_names or filters.strict_multi_org:
+            if use_subq and filters.strict_multi_org and not filters.repository_names:
+                eval_stmts.append(
+                    eval_stmt.where(
+                        func.lower(EvalCase.repo_full_name).in_(
+                            select(func.lower(Repo.full_name)).where(
+                                Repo.org_id == filters.org_id
+                            )
+                        )
+                    )
                 )
-            ).all()
-        ]
-        if (repo_ids and filters.source != "greptile")
+            else:
+                lower_names = list({n.lower() for n in repo_names_in_scope})
+                for chunk in _chunked_seq(lower_names, 80):
+                    eval_stmts.append(eval_stmt.where(func.lower(EvalCase.repo_full_name).in_(chunk)))
+        else:
+            eval_stmts.append(eval_stmt)
+    eval_slice = (len(u_stmts), len(u_stmts) + len(eval_stmts))
+    u_stmts.extend(eval_stmts)
+
+    idx_audit: int | None = None
+    idx_autofix: int | None = None
+    if repo_ids and filters.source != "greptile":
+        idx_audit = len(u_stmts)
+        u_stmts.append(
+            select(RepoAuditRun.cost_usd, RepoAuditRun.created_at).where(
+                _repo_scope_clause(RepoAuditRun.repo_id, repo_ids, filters),
+                RepoAuditRun.created_at >= start_utc,
+                RepoAuditRun.created_at < end_utc,
+            )
+        )
+        idx_autofix = len(u_stmts)
+        u_stmts.append(
+            select(AuditAutofixJob.cost_usd, AuditAutofixJob.created_at).where(
+                _repo_scope_clause(AuditAutofixJob.repo_id, repo_ids, filters),
+                AuditAutofixJob.created_at >= start_utc,
+                AuditAutofixJob.created_at < end_utc,
+            )
+        )
+
+    # Co-batch org budget snapshot & KB schedule snapshot right into Batch 1 (eliminates 2 RTTs!).
+    budget_org_id = filters.org_id if filters.strict_multi_org else None
+    budget_stmts, budget_meta = _build_org_budget_stmts(
+        org_repo_ids=org_repo_ids, org_repo_names=org_repo_names, org_id=budget_org_id
+    )
+    budget_slice = (len(u_stmts), len(u_stmts) + len(budget_stmts))
+    u_stmts.extend(budget_stmts)
+
+    sched_stmts, sched_indexed_idxs, sched_enabled_idxs = _build_kb_schedule_stmts(
+        org_repo_ids=org_repo_ids, org_id=budget_org_id
+    )
+    sched_slice = (len(u_stmts), len(u_stmts) + len(sched_stmts))
+    u_stmts.extend(sched_stmts)
+
+    u_res = execute_read_batch(session, u_stmts) if u_stmts else []
+
+    all_bisect_runs: list[_LightRun] = []
+    for res in u_res[bisect_run_slice[0] : bisect_run_slice[1]]:
+        all_bisect_runs.extend(_LightRun(*row) for row in res.all())
+    if len(bisect_run_stmts) > 1:
+        all_bisect_runs.sort(key=lambda r: _as_utc(r.started_at), reverse=True)
+
+    ext_usage_runs: list[tuple[int, str | None, str | None, datetime, int | None]] = []
+    for res in u_res[ext_run_slice[0] : ext_run_slice[1]]:
+        ext_usage_runs.extend(res.all())
+
+    completed_bisect_runs = [
+        r for r in all_bisect_runs if (not r.shadow_mode) and r.status == "completed"
+    ]
+    total_completed_runs_count = len(completed_bisect_runs) + len(ext_usage_runs)
+
+    find_agg_rows: list[tuple[int, int, int | None, int, int]] = []
+    for res in u_res[find_agg_slice[0] : find_agg_slice[1]]:
+        for rid_f, pnum_f, run_id_f, tot_f, addr_f in res.all():
+            find_agg_rows.append(
+                (
+                    int(rid_f),
+                    int(pnum_f),
+                    int(run_id_f) if run_id_f is not None else None,
+                    int(tot_f or 0),
+                    int(addr_f or 0),
+                )
+            )
+
+    prev_review_cost: float | None = None
+    if idx_prev_runs is not None:
+        prev_cnt_raw, prev_sum_raw = u_res[idx_prev_runs].one()
+        if int(prev_cnt_raw or 0) > 0:
+            prev_review_cost = round(float(prev_sum_raw or 0.0), 4)
+
+    kb_snaps = (
+        _parse_kb_snaps_light_results(kb_is_sqlite, u_res[kb_slice[0] : kb_slice[1]])
+        if kb_stmts
+        else []
+    )
+    earliest_kb_billed: dict[int, int] = {}
+    for res in u_res[earliest_kb_slice[0] : earliest_kb_slice[1]]:
+        for rid_k, sid_k in res.all():
+            earliest_kb_billed[int(rid_k)] = int(sid_k)
+
+    prev_kb_cost_raw = float(u_res[idx_prev_kb].scalar() or 0.0) if idx_prev_kb is not None else 0.0
+    eval_rows: list[tuple[float, float, datetime]] = []
+    for res in u_res[eval_slice[0] : eval_slice[1]]:
+        eval_rows.extend(
+            (float(c or 0.0), float(jc or 0.0), created_at)
+            for c, jc, created_at in res.all()
+        )
+    audit_run_rows: list[tuple[float, datetime]] = (
+        [(float(c or 0.0), created_at) for c, created_at in u_res[idx_audit].all()]
+        if idx_audit is not None
         else []
     )
     autofix_job_rows: list[tuple[float, datetime]] = (
-        [
-            (float(c or 0.0), created_at)
-            for c, created_at in session.execute(
-                select(AuditAutofixJob.cost_usd, AuditAutofixJob.created_at).where(
-                    AuditAutofixJob.repo_id.in_(repo_ids),
-                    AuditAutofixJob.created_at >= start_utc,
-                    AuditAutofixJob.created_at < end_utc,
-                )
-            ).all()
-        ]
-        if (repo_ids and filters.source != "greptile")
+        [(float(c or 0.0), created_at) for c, created_at in u_res[idx_autofix].all()]
+        if idx_autofix is not None
         else []
+    )
+    budget_snapshot = _assemble_org_budget_snapshot(
+        u_res[budget_slice[0] : budget_slice[1]],
+        budget_meta,
+        daily_budget_usd=daily_budget_usd,
+        monthly_budget_usd=monthly_budget_usd,
+        max_cost_usd_per_run=max_cost_usd_per_run,
+    )
+    kb_schedule_snapshot = _assemble_kb_schedule_snapshot(
+        u_res[sched_slice[0] : sched_slice[1]],
+        sched_indexed_idxs,
+        sched_enabled_idxs,
+        kb_refresh_enabled=kb_refresh_enabled,
+        kb_refresh_hour_utc=kb_refresh_hour_utc,
+        kb_model=kb_model,
     )
 
     has_cli_runs = any(_is_light_run_cli(r) for r in all_bisect_runs)
@@ -2574,21 +4235,25 @@ def get_usage_analytics(
     latencies: list[float] = []
 
     findings_by_pr: dict[tuple[int, int], int] = defaultdict(int)
-    for f in bisect_findings:
-        findings_by_pr[(f.repo_id, f.pr_number)] += 1
-        by_repo[repo_map[f.repo_id].full_name]["findings"] += 1
+    bisect_findings_count = 0
+    api_findings_count = 0
+    cli_findings_count = 0
+    addressed_bisect = 0
+    addressed_api = 0
+    addressed_cli = 0
+    for f_rid, f_pnum, f_run_id, f_cnt, f_addr in find_agg_rows:
+        findings_by_pr[(f_rid, f_pnum)] += f_cnt
+        by_repo[repo_map[f_rid].full_name]["findings"] += f_cnt
+        bisect_findings_count += f_cnt
+        addressed_bisect += f_addr
+        if f_run_id is not None and f_run_id in cli_run_ids:
+            cli_findings_count += f_cnt
+            addressed_cli += f_addr
+        else:
+            api_findings_count += f_cnt
+            addressed_api += f_addr
 
-    all_bisect_ids = [r.id for r in all_bisect_runs]
-    findings_by_run: dict[int, int] = {}
-    for rid_chunk in _chunked_seq(all_bisect_ids, 80):
-        for run_id_val, cnt_val in session.execute(
-            select(BotFinding.run_id, func.count(BotFinding.id))
-            .where(BotFinding.run_id.in_(rid_chunk))
-            .group_by(BotFinding.run_id)
-        ).all():
-            findings_by_run[int(run_id_val)] = int(cnt_val or 0)
-
-    for r in runs:
+    for r in completed_bisect_runs:
         bk = _bucket_key(r.started_at, tz, gran)
         row = daily.setdefault(bk, _empty_bucket(bk))
         row["runs"] += 1
@@ -2598,6 +4263,17 @@ def get_usage_analytics(
         by_user[actor]["runs"] += 1
         if r.latency_ms is not None:
             latencies.append(r.latency_ms / 1000.0)
+
+    for e_rid, e_author, e_trig, e_started, e_lat in ext_usage_runs:
+        bk = _bucket_key(e_started, tz, gran)
+        row = daily.setdefault(bk, _empty_bucket(bk))
+        row["runs"] += 1
+        rname = repo_map[int(e_rid)].full_name
+        by_repo[rname]["runs"] += 1
+        actor = e_trig or e_author or "unknown"
+        by_user[actor]["runs"] += 1
+        if e_lat is not None:
+            latencies.append(e_lat / 1000.0)
 
     completed_live_cost = 0.0
     shadow_cost = 0.0
@@ -2967,7 +4643,6 @@ def get_usage_analytics(
             pr_row["latest_run_id"] = r.id
             pr_row["latest_confidence_score"] = r.confidence_score
 
-    earliest_kb_billed = _earliest_billed_kb_ids(session, {s.repo_id for s in kb_snaps})
     kb_tot_prompt = 0
     kb_tot_uncached = 0
     kb_tot_cached = 0
@@ -2993,9 +4668,7 @@ def get_usage_analytics(
         kusage = _kb_usage(snap)
         kbd = compute_cost_breakdown(kb_model, kusage)
         kind = _classify_kb_snapshot(snap, earliest_kb_billed)
-        manifest = snap.manifest_json if isinstance(snap.manifest_json, dict) else {}
-        domains = manifest.get("domains") if isinstance(manifest.get("domains"), list) else []
-        domain_cnt = len(domains)
+        domain_cnt = snap.domain_count
         if snap.cost_usd > 0:
             kb_billed_count += 1
         kb_tot_prompt += kusage.prompt_tokens
@@ -3052,7 +4725,7 @@ def get_usage_analytics(
                     "repository": rname,
                     "kind": kind,
                     "is_current": snap.is_current,
-                    "tier": str(manifest.get("tier") or repo_map[snap.repo_id].kb_tier or ""),
+                    "tier": snap.tier or str(repo_map[snap.repo_id].kb_tier or ""),
                     "domain_count": domain_cnt,
                     "version_id": snap.version_id,
                     "commit_sha": snap.commit_sha,
@@ -3178,7 +4851,6 @@ def get_usage_analytics(
 
     kb_cost = sum(s.cost_usd for s in kb_snaps)
     eval_cost = eval_review_cost + eval_judge_cost
-    completed_bisect_runs = [r for r in runs if r.source == "bisect"]
     billed_review_cost = completed_live_cost + shadow_cost + failed_cost
     has_billed = len(api_bisect_runs) > 0
     has_completed_api = api_completed_runs > 0
@@ -3189,11 +4861,6 @@ def get_usage_analytics(
     p90_raw = _percentile(sorted_lat, 0.9)
     p90 = round(p90_raw, 2) if p90_raw is not None else None
     sorted_costs = sorted(billed_run_costs)
-    api_findings = [f for f in bisect_findings if f.run_id not in cli_run_ids]
-    cli_findings = [f for f in bisect_findings if f.run_id in cli_run_ids]
-    addressed_bisect = sum(1 for f in bisect_findings if f.status == "addressed")
-    addressed_api = sum(1 for f in api_findings if f.status == "addressed")
-    addressed_cli = sum(1 for f in cli_findings if f.status == "addressed")
     total_api_spend = billed_review_cost + kb_cost + eval_cost + audit_cost
 
     top_prs_raw = sorted(
@@ -3234,7 +4901,78 @@ def get_usage_analytics(
             for r in (*expensive_raw, *cli_top_runs_raw, *cli_timeline_raw)
         }
     )
-    pr_by_id, pr_by_pair = _load_pr_meta(session, pr_ids=pr_ids_needed, repo_pr_pairs=pr_pairs_needed)
+    serialized_run_ids = {
+        r.id for r in (*expensive_raw, *cli_top_runs_raw, *cli_timeline_raw)
+    }
+
+    # Batch 2 (1 single D1 RTT): PR metadata + per-run finding counts for top/timeline runs.
+    b2_stmts: list[Any] = []
+    for id_chunk in _chunked_seq(pr_ids_needed, 80):
+        b2_stmts.append(
+            select(
+                PullRequest.id,
+                PullRequest.repo_id,
+                PullRequest.number,
+                PullRequest.title,
+                PullRequest.url,
+            ).where(PullRequest.id.in_(id_chunk))
+        )
+    n_pr_id_stmts = len(b2_stmts)
+
+    null_pr_pairs = {
+        (x["repo_id"], x["pr_number"])
+        for x in (*top_prs_raw, *cli_top_prs_raw)
+        if not x["pull_request_id"]
+    } | {
+        (r.repo_id, r.pr_number)
+        for r in (*expensive_raw, *cli_top_runs_raw, *cli_timeline_raw)
+        if r.pull_request_id is None
+    }
+    by_null_repo: dict[int, list[int]] = defaultdict(list)
+    for rid_p, num_p in null_pr_pairs:
+        by_null_repo[rid_p].append(num_p)
+    for rid_p, nums_p in by_null_repo.items():
+        for num_chunk in _chunked_seq(nums_p, 80):
+            b2_stmts.append(
+                select(
+                    PullRequest.id,
+                    PullRequest.repo_id,
+                    PullRequest.number,
+                    PullRequest.title,
+                    PullRequest.url,
+                ).where(PullRequest.repo_id == rid_p, PullRequest.number.in_(num_chunk))
+            )
+    n_pr_stmts = len(b2_stmts)
+
+    for rid_chunk in _chunked_seq(serialized_run_ids, 80):
+        b2_stmts.append(
+            select(BotFinding.run_id, func.count(BotFinding.id))
+            .where(BotFinding.run_id.in_(rid_chunk))
+            .group_by(BotFinding.run_id)
+        )
+
+    b2_res = execute_read_batch(session, b2_stmts) if b2_stmts else []
+    pr_by_id: dict[int, tuple[str, str]] = {}
+    pr_by_pair: dict[tuple[int, int], tuple[str, str]] = {}
+    for res_p in b2_res[:n_pr_id_stmts]:
+        for pid, r_id, num, title, url in res_p.all():
+            pr_by_id[int(pid)] = (title or "", url or "")
+            pr_by_pair[(int(r_id), int(num))] = (title or "", url or "")
+    for res_p in b2_res[n_pr_id_stmts:n_pr_stmts]:
+        for pid, r_id, num, title, url in res_p.all():
+            if (int(r_id), int(num)) in pr_pairs_needed:
+                pr_by_id[int(pid)] = (title or "", url or "")
+                pr_by_pair[(int(r_id), int(num))] = (title or "", url or "")
+    missing_pr_pairs = pr_pairs_needed - set(pr_by_pair.keys())
+    if missing_pr_pairs:
+        extra_by_id, extra_by_pair = _load_pr_meta(session, repo_pr_pairs=missing_pr_pairs)
+        pr_by_id.update(extra_by_id)
+        pr_by_pair.update(extra_by_pair)
+
+    findings_by_run: dict[int, int] = {}
+    for res_f in b2_res[n_pr_stmts:]:
+        for run_id_val, cnt_val in res_f.all():
+            findings_by_run[int(run_id_val)] = int(cnt_val or 0)
 
     effort_order = {"low": 0, "medium": 1, "high": 2, "xhigh": 3, "unspecified": 4}
     effort_rows = []
@@ -3572,14 +5310,6 @@ def get_usage_analytics(
         for r in cli_timeline_raw
     ]
 
-    budget_snapshot = _compute_org_budget_snapshot(
-        session,
-        daily_budget_usd=daily_budget_usd,
-        monthly_budget_usd=monthly_budget_usd,
-        max_cost_usd_per_run=max_cost_usd_per_run,
-        org_repo_ids=org_repo_ids,
-        org_repo_names=org_repo_names,
-    )
     today_kb_utc_usd = float(budget_snapshot["today_kb_utc_usd"])
     prev_kb_cost = round(prev_kb_cost_raw, 4) if prev_kb_cost_raw > 0 else None
     p90_cost_raw = _percentile(sorted_costs, 0.9)
@@ -3656,7 +5386,7 @@ def get_usage_analytics(
                 else None,
                 "prior_weeks_equivalent_api_usd": round(cli_prior_weeks_equiv_usd, 4),
                 "prs_reviewed": len(cli_pr_keys),
-                "findings_count": len(cli_findings),
+                "findings_count": cli_findings_count,
                 "addressed_findings_count": addressed_cli,
                 "weekly_usage_pct": round(cli_weekly_pct_total, 2) if has_cli_w else None,
                 "five_hour_usage_pct": round(cli_5h_pct_total, 2) if has_cli_h else None,
@@ -3669,8 +5399,8 @@ def get_usage_analytics(
                 "weekly_pct_per_reviewed_pr": round(cli_weekly_pct_total / len(cli_pr_keys), 2)
                 if (has_cli_w and cli_pr_keys)
                 else None,
-                "weekly_pct_per_finding": round(cli_completed_weekly_pct / len(cli_findings), 2)
-                if (has_cli_w and cli_completed_runs > 0 and cli_findings)
+                "weekly_pct_per_finding": round(cli_completed_weekly_pct / cli_findings_count, 2)
+                if (has_cli_w and cli_completed_runs > 0 and cli_findings_count > 0)
                 else None,
                 "weekly_pct_per_addressed_finding": round(cli_completed_weekly_pct / addressed_cli, 2)
                 if (has_cli_w and cli_completed_runs > 0 and addressed_cli > 0)
@@ -3726,18 +5456,12 @@ def get_usage_analytics(
                 "today_utc_usd": round(today_kb_utc_usd, 4),
                 "mtd_utc_usd": budget_snapshot["mtd_kb_usd"],
             },
-            "schedule": _compute_kb_schedule_snapshot(
-                session,
-                kb_refresh_enabled=kb_refresh_enabled,
-                kb_refresh_hour_utc=kb_refresh_hour_utc,
-                kb_model=kb_model,
-                org_repo_ids=org_repo_ids,
-            ),
+            "schedule": kb_schedule_snapshot,
             "by_repository": kb_by_repository,
             "snapshots": kb_snapshot_rows,
         },
         "totals": {
-            "runs": len(runs),
+            "runs": total_completed_runs_count,
             "bisect_runs": len(completed_bisect_runs),
             "api_completed_runs": api_completed_runs,
             "billed_bisect_runs": len(api_bisect_runs),
@@ -3784,11 +5508,11 @@ def get_usage_analytics(
             "prs_reviewed_by_bisect": len(pr_rollups),
             "api_prs_reviewed_by_bisect": len(api_pr_keys),
             "cost_per_reviewed_pr_usd": round(billed_review_cost / len(api_pr_keys), 4) if api_pr_keys else None,
-            "findings_count": len(bisect_findings),
-            "api_findings_count": len(api_findings),
+            "findings_count": bisect_findings_count,
+            "api_findings_count": api_findings_count,
             "addressed_findings_count": addressed_bisect,
-            "cost_per_finding_usd": round(completed_live_cost / len(api_findings), 4)
-            if (has_completed_api and api_findings)
+            "cost_per_finding_usd": round(completed_live_cost / api_findings_count, 4)
+            if (has_completed_api and api_findings_count > 0)
             else None,
             "cost_per_addressed_finding_usd": round(completed_live_cost / addressed_api, 4)
             if (has_completed_api and addressed_api > 0)

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import fcntl
+import logging
 import os
 import re
 import shlex
@@ -14,6 +15,8 @@ import uuid
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 SENSITIVE_ENV_KEYS = frozenset(
     {
@@ -46,8 +49,70 @@ SENSITIVE_ENV_KEYS = frozenset(
         "BISECT_STRIPE_WEBHOOK_SECRET",
         "BISECT_R2_ACCESS_KEY_ID",
         "BISECT_R2_SECRET_ACCESS_KEY",
+        "BISECT_CF_SAAS_API_TOKEN",
+        "BISECT_CF_SAAS_ZONE_ID",
+        "CLOUDFLARE_API_TOKEN",
+        "CLOUDFLARE_API_KEY",
+        "CLOUDFLARE_ACCOUNT_ID",
+        "CF_API_TOKEN",
+        "CF_API_KEY",
         "BISECT_SANDBOX_RUNNER_URL",
         "BISECT_CLOUDFLARE_COORDINATOR_URL",
+    }
+)
+
+# Strict allowlist of non-secret runtime environment variables forwarded into
+# subprocesses (git, scanners, local test runners). Everything else (including
+# any newly added API keys, cloud tokens, or database URLs) is stripped by default.
+SAFE_SUBPROCESS_ENV_KEYS = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "LANG",
+        "LANGUAGE",
+        "LC_ALL",
+        "LC_CTYPE",
+        "LC_MESSAGES",
+        "TERM",
+        "TZ",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        "CI",
+        "NO_COLOR",
+        "FORCE_COLOR",
+        "XDG_CACHE_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_RUNTIME_DIR",
+        "XDG_STATE_HOME",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "NODE_EXTRA_CA_CERTS",
+        "VIRTUAL_ENV",
+        "PYTHONUTF8",
+        "PYTHONIOENCODING",
+        "PYTHONDONTWRITEBYTECODE",
+        "UV_CACHE_DIR",
+        "UV_PYTHON_INSTALL_DIR",
+        "UV_NO_PROGRESS",
+        "NODE_ENV",
+        "NPM_CONFIG_CACHE",
+        "PNPM_HOME",
+        "COREPACK_HOME",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "GOPATH",
+        "GOMODCACHE",
+        "GOCACHE",
+        "GOROOT",
+        "TRIVY_CACHE_DIR",
+        "SEMGREP_USER_AGENT_APPEND",
     }
 )
 
@@ -77,7 +142,11 @@ _UNTRUSTED_GIT_CONFIG_ARGS: tuple[str, ...] = (
 
 
 def _sanitized_env() -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if k not in SENSITIVE_ENV_KEYS}
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k in SAFE_SUBPROCESS_ENV_KEYS and k not in SENSITIVE_ENV_KEYS
+    }
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["GIT_CONFIG_NOSYSTEM"] = "1"
     env["GIT_CONFIG_GLOBAL"] = "/dev/null"
@@ -93,6 +162,10 @@ def _git_fetch_args(_token: str | None = None) -> list[str]:
         "protocol.version=2",
         "-c",
         "credential.helper=",
+        "-c",
+        "http.lowSpeedLimit=1000",
+        "-c",
+        "http.lowSpeedTime=30",
     ]
 
 
@@ -147,6 +220,50 @@ class WorktreeSandbox:
         self.base_sha = base_sha
         self.head_sha = head_sha
         self._env = _sanitized_env()
+        self._merge_base_cache: tuple[str, str, str] | None = None
+
+    @property
+    def effective_base_sha(self) -> str:
+        """Resolve `git merge-base <base_sha> <head_sha>` so PR diffs match GitHub's 3-dot view.
+
+        Falls back to `self.base_sha` when commits share no common ancestor or SHAs are symbolic/invalid.
+        """
+        if (
+            self._merge_base_cache is not None
+            and self._merge_base_cache[0] == self.base_sha
+            and self._merge_base_cache[1] == self.head_sha
+        ):
+            return self._merge_base_cache[2]
+        resolved = self.base_sha
+        if SHA_RE.match(self.base_sha) and SHA_RE.match(self.head_sha):
+            try:
+                proc = subprocess.run(
+                    [
+                        "git",
+                        "-c",
+                        "core.hooksPath=/dev/null",
+                        "merge-base",
+                        self.base_sha,
+                        self.head_sha,
+                    ],
+                    cwd=self.root,
+                    env=self._env,
+                    capture_output=True,
+                    text=True,
+                    timeout=10.0,
+                    check=False,
+                )
+                cand = proc.stdout.strip()
+                if proc.returncode == 0 and SHA_RE.match(cand):
+                    resolved = cand
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        self._merge_base_cache = (self.base_sha, self.head_sha, resolved)
+        return resolved
+
+    def _diff_range(self, since_sha: str | None = None) -> str:
+        base = since_sha or self.effective_base_sha
+        return f"{base}..{self.head_sha}"
 
     def _run(self, cmd: list[str], *, max_chars: int = 40_000, timeout: float = 20.0) -> str:
         proc = subprocess.run(
@@ -176,9 +293,9 @@ class WorktreeSandbox:
         return candidate
 
     def list_changed_files(self, *, since_sha: str | None = None) -> list[str]:
-        base = since_sha or self.base_sha
+        diff_range = self._diff_range(since_sha)
         out = self._run(
-            ["git", "-c", "core.hooksPath=/dev/null", "diff", "--name-only", f"{base}..{self.head_sha}"],
+            ["git", "-c", "core.hooksPath=/dev/null", "diff", "--name-only", diff_range],
             max_chars=200_000,
         )
         return sorted(line.strip() for line in out.splitlines() if line.strip())
@@ -186,7 +303,7 @@ class WorktreeSandbox:
     def diff_stat(
         self, *, since_sha: str | None = None, paths: list[str] | None = None
     ) -> tuple[int, int, str]:
-        base = since_sha or self.base_sha
+        diff_range = self._diff_range(since_sha)
         tail: list[str] = []
         if paths is not None:
             safe_paths = [str(self.resolve_safe(p).relative_to(self.root)) for p in paths[:200]]
@@ -194,7 +311,7 @@ class WorktreeSandbox:
                 return 0, 0, ""
             tail = ["--", *safe_paths]
         numstat = self._run(
-            ["git", "-c", "core.hooksPath=/dev/null", "diff", "--numstat", f"{base}..{self.head_sha}", *tail],
+            ["git", "-c", "core.hooksPath=/dev/null", "diff", "--numstat", diff_range, *tail],
             max_chars=100_000,
         )
         adds = 0
@@ -205,7 +322,7 @@ class WorktreeSandbox:
                 adds += int(parts[0])
                 dels += int(parts[1])
         stat = self._run(
-            ["git", "-c", "core.hooksPath=/dev/null", "diff", "--stat", f"{base}..{self.head_sha}", *tail],
+            ["git", "-c", "core.hooksPath=/dev/null", "diff", "--stat", diff_range, *tail],
             max_chars=30_000,
         )
         return adds, dels, stat.strip()
@@ -216,7 +333,7 @@ class WorktreeSandbox:
         """Count added/deleted lines across `paths` excluding lockfiles, maps, and snapshots."""
         if not paths:
             return 0, 0
-        base = since_sha or self.base_sha
+        diff_range = self._diff_range(since_sha)
         safe_paths = [str(self.resolve_safe(p).relative_to(self.root)) for p in paths[:200]]
         if not safe_paths:
             return 0, 0
@@ -226,7 +343,7 @@ class WorktreeSandbox:
             "core.hooksPath=/dev/null",
             "diff",
             "--numstat",
-            f"{base}..{self.head_sha}",
+            diff_range,
             "--",
             *safe_paths,
             *(f":(exclude){pat}" for pat in DEFAULT_DIFF_EXCLUDES),
@@ -251,7 +368,7 @@ class WorktreeSandbox:
         max_chars: int = 45_000,
         exclude_generated: bool | None = None,
     ) -> str:
-        base = since_sha or self.base_sha
+        diff_range = self._diff_range(since_sha)
         cmd = [
             "git",
             "-c",
@@ -259,7 +376,7 @@ class WorktreeSandbox:
             "diff",
             f"-U{max(0, min(context_lines, 15))}",
             "--no-ext-diff",
-            f"{base}..{self.head_sha}",
+            diff_range,
         ]
         drop_noise = (paths is None) if exclude_generated is None else exclude_generated
         cmd.append("--")
@@ -698,6 +815,7 @@ class MirrorManager:
             ["git", "--git-dir", str(git_dir), "cat-file", "-e", f"{sha}^{{commit}}"],
             env=_sanitized_env(),
             capture_output=True,
+            timeout=15.0,
             check=False,
         )
         return proc.returncode == 0
@@ -709,6 +827,8 @@ class MirrorManager:
         *,
         pr_number: int | None = None,
         local_source_repo: Path | None = None,
+        clone_timeout_seconds: float = 180.0,
+        fetch_timeout_seconds: float = 120.0,
     ) -> Path:
         if local_source_repo and (local_source_repo / ".git").exists():
             git_dir = local_source_repo
@@ -718,7 +838,20 @@ class MirrorManager:
             if not git_dir.exists():
                 cmd = [*_git_fetch_args(), "clone", "--bare", url, str(git_dir)]
                 with git_network_env(self.github_token) as net_env:
-                    proc = subprocess.run(cmd, env=net_env, capture_output=True, text=True, check=False)
+                    try:
+                        proc = subprocess.run(
+                            cmd,
+                            env=net_env,
+                            capture_output=True,
+                            text=True,
+                            timeout=clone_timeout_seconds,
+                            check=False,
+                        )
+                    except subprocess.TimeoutExpired as exc:
+                        shutil.rmtree(git_dir, ignore_errors=True)
+                        raise RuntimeError(
+                            f"git clone --bare timed out after {int(clone_timeout_seconds)}s for {repo_full_name}"
+                        ) from exc
                 if proc.returncode != 0:
                     shutil.rmtree(git_dir, ignore_errors=True)
                     raise RuntimeError(
@@ -737,6 +870,7 @@ class MirrorManager:
                 ],
                 env=_sanitized_env(),
                 capture_output=True,
+                timeout=15.0,
                 check=True,
             )
 
@@ -748,10 +882,34 @@ class MirrorManager:
                 fetch_targets.append(f"+refs/pull/{pr_number}/head:refs/bisect/pr-{pr_number}")
             cmd = [*_git_fetch_args(), *flag, "fetch", "--no-tags", "origin", *fetch_targets]
             with git_network_env(self.github_token) as net_env:
-                proc = subprocess.run(cmd, env=net_env, capture_output=True, text=True, check=False)
+                try:
+                    proc = subprocess.run(
+                        cmd,
+                        env=net_env,
+                        capture_output=True,
+                        text=True,
+                        timeout=fetch_timeout_seconds,
+                        check=False,
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    raise RuntimeError(
+                        f"git fetch timed out after {int(fetch_timeout_seconds)}s for {repo_full_name}"
+                    ) from exc
                 if proc.returncode != 0:
                     fallback = [*_git_fetch_args(), *flag, "fetch", "--no-tags", "origin"]
-                    fb = subprocess.run(fallback, env=net_env, capture_output=True, text=True, check=False)
+                    try:
+                        fb = subprocess.run(
+                            fallback,
+                            env=net_env,
+                            capture_output=True,
+                            text=True,
+                            timeout=fetch_timeout_seconds,
+                            check=False,
+                        )
+                    except subprocess.TimeoutExpired as exc:
+                        raise RuntimeError(
+                            f"git fetch fallback timed out after {int(fetch_timeout_seconds)}s for {repo_full_name}"
+                        ) from exc
                     if fb.returncode != 0:
                         raise RuntimeError(
                             f"git fetch failed for {repo_full_name} (exit {fb.returncode}): "
@@ -870,20 +1028,55 @@ class MirrorManager:
                         head_sha,
                     ],
                     env=_sanitized_env(),
+                    timeout=60.0,
                     check=True,
                     capture_output=True,
                 )
             yield WorktreeSandbox(wt_path, base_sha=base_sha, head_sha=head_sha)
         finally:
-            if wt_path.exists() and flag:
+            self._cleanup_worktree(repo_full_name, flag, wt_path)
+
+    def _cleanup_worktree(self, repo_full_name: str, flag: list[str], wt_path: Path) -> None:
+        if not wt_path.exists():
+            return
+        try:
+            if flag:
                 with self._locked_repo(repo_full_name):
-                    subprocess.run(
-                        ["git", *_UNTRUSTED_GIT_CONFIG_ARGS, *flag, "worktree", "remove", "--force", str(wt_path)],
-                        env=_sanitized_env(),
-                        capture_output=True,
-                        check=False,
-                    )
-                    shutil.rmtree(wt_path, ignore_errors=True)
+                    try:
+                        subprocess.run(
+                            [
+                                "git",
+                                *_UNTRUSTED_GIT_CONFIG_ARGS,
+                                *flag,
+                                "worktree",
+                                "remove",
+                                "--force",
+                                str(wt_path),
+                            ],
+                            env=_sanitized_env(),
+                            capture_output=True,
+                            timeout=60.0,
+                            check=False,
+                        )
+                    except (OSError, subprocess.TimeoutExpired) as exc:
+                        logger.warning(
+                            "git worktree remove failed/timed out for %s (%s): %s; removing directory directly.",
+                            repo_full_name,
+                            wt_path,
+                            exc,
+                        )
+                    finally:
+                        shutil.rmtree(wt_path, ignore_errors=True)
+            else:
+                shutil.rmtree(wt_path, ignore_errors=True)
+        except OSError as exc:
+            logger.warning(
+                "Worktree cleanup lock/IO error for %s (%s): %s; removing directory directly.",
+                repo_full_name,
+                wt_path,
+                exc,
+            )
+            shutil.rmtree(wt_path, ignore_errors=True)
 
     @contextmanager
     def writable_worktree(
@@ -927,20 +1120,13 @@ class MirrorManager:
                         start_ref,
                     ],
                     env=_sanitized_env(),
+                    timeout=60.0,
                     check=True,
                     capture_output=True,
                 )
             yield wt_path
         finally:
-            if wt_path.exists() and flag:
-                with self._locked_repo(repo_full_name):
-                    subprocess.run(
-                        ["git", *_UNTRUSTED_GIT_CONFIG_ARGS, *flag, "worktree", "remove", "--force", str(wt_path)],
-                        env=_sanitized_env(),
-                        capture_output=True,
-                        check=False,
-                    )
-                    shutil.rmtree(wt_path, ignore_errors=True)
+            self._cleanup_worktree(repo_full_name, flag, wt_path)
 
     def push_branch(self, worktree_root: Path, branch_name: str) -> str:
         """Push HEAD of `worktree_root` to `origin/refs/heads/<branch_name>` and return HEAD SHA."""
@@ -952,6 +1138,7 @@ class MirrorManager:
             env=_sanitized_env(),
             capture_output=True,
             text=True,
+            timeout=15.0,
             check=True,
         )
         head_sha = sha_proc.stdout.strip()
@@ -1016,20 +1203,13 @@ class MirrorManager:
                         start_ref,
                     ],
                     env=_sanitized_env(),
+                    timeout=60.0,
                     check=True,
                     capture_output=True,
                 )
             yield wt_path
         finally:
-            if wt_path.exists() and flag:
-                with self._locked_repo(repo_full_name):
-                    subprocess.run(
-                        ["git", *_UNTRUSTED_GIT_CONFIG_ARGS, *flag, "worktree", "remove", "--force", str(wt_path)],
-                        env=_sanitized_env(),
-                        capture_output=True,
-                        check=False,
-                    )
-                    shutil.rmtree(wt_path, ignore_errors=True)
+            self._cleanup_worktree(repo_full_name, flag, wt_path)
 
     def push_pr_branch(
         self,
@@ -1065,6 +1245,7 @@ class MirrorManager:
             env=_sanitized_env(),
             capture_output=True,
             text=True,
+            timeout=15.0,
             check=True,
         )
         head_sha = sha_proc.stdout.strip()

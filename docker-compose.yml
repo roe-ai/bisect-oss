@@ -35,7 +35,7 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-    command: ["sh", "-c", "alembic upgrade head && uvicorn roe_bisect.server.app:app --host 0.0.0.0 --port 8000"]
+    command: ["sh", "-c", "alembic upgrade head && uvicorn roe_bisect.server.app:app --host 0.0.0.0 --port 8000 --no-proxy-headers"]
 
   web:
     build:

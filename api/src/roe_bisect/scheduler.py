@@ -17,7 +17,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import or_, select, update
+from sqlalchemy import case, func, or_, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from roe_bisect.audits import AUDIT_KIND_CI_TESTS, AUDIT_KIND_SECURITY
@@ -60,6 +60,7 @@ from roe_bisect.models import (
     KbRefreshJob,
     KbSnapshot,
     Organization,
+    OrgSetting,
     PullRequest,
     Repo,
     RepoAuditFinding,
@@ -67,6 +68,7 @@ from roe_bisect.models import (
     ReviewJob,
 )
 from roe_bisect.notification_settings import (
+    NOTIFICATION_SETTINGS_KEY,
     effective_notification_settings,
     resolve_notification_config,
 )
@@ -115,6 +117,25 @@ def _set_setting_str(session: Session, key: str, value: str) -> None:
         session.add(AppSetting(key=key, value_json=payload))
     else:
         row.value_json = payload
+
+
+def _get_org_setting_str(session: Session, org_id: int, key: str) -> str | None:
+    row = session.get(OrgSetting, (org_id, key))
+    if row is None or not isinstance(row.value_json, dict):
+        return None
+    val = row.value_json.get("value")
+    return str(val) if val is not None else None
+
+
+def _set_org_setting_str(session: Session, org_id: int, key: str, value: str) -> None:
+    now = datetime.now(UTC)
+    row = session.get(OrgSetting, (org_id, key))
+    payload = {"value": value, "updated_at": now.isoformat()}
+    if row is None:
+        session.add(OrgSetting(org_id=org_id, key=key, value_json=payload, updated_at=now))
+    else:
+        row.value_json = payload
+        row.updated_at = now
 
 
 _SAFE_PATH_SEG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -283,9 +304,11 @@ def _open_scheduler_github_client(
     session_factory: sessionmaker[Session] | None = None,
     org_id: int | None = None,
     installation_id: int | None = None,
+    repositories: Sequence[str] | None = None,
 ) -> GitHubClient:
-    """Build a GitHub client for scheduler tasks using per-org `installation_id` and DB `platform_github_app`."""
+    """Build a GitHub client for scheduler tasks using per-org `installation_id` and optional repo scope."""
     factory = session_factory or get_session_factory()
+    repo_kwargs: dict[str, Any] = {"repositories": list(repositories)} if repositories else {}
     with factory() as db:
         inst_id = (
             installation_id
@@ -297,8 +320,20 @@ def _open_scheduler_github_client(
             and not settings.github_token
             and has_configured_github_app(settings, db=db)
         ):
-            return create_github_client(settings, installation_id=inst_id, db=db)
-    return create_github_client(settings)
+            try:
+                return create_github_client(
+                    settings, installation_id=inst_id, db=db, **repo_kwargs
+                )
+            except TypeError:
+                if repo_kwargs:
+                    return create_github_client(settings, installation_id=inst_id, db=db)
+                raise
+    try:
+        return create_github_client(settings, **repo_kwargs)
+    except TypeError:
+        if repo_kwargs:
+            return create_github_client(settings)
+        raise
 
 
 def run_daily_kb_maintenance(
@@ -637,6 +672,7 @@ def _process_kb_refresh_job_impl(
                 session_factory=session_factory,
                 org_id=repo_org_id,
                 installation_id=repo_inst_id,
+                repositories=[name],
             )
         mirrors = MirrorManager(
             settings.mirrors_dir, settings.worktrees_dir, github_token=active_gh.token
@@ -792,6 +828,7 @@ def _process_audit_run_by_id_impl(
                 session_factory=session_factory,
                 org_id=repo_org_id,
                 installation_id=repo_inst_id,
+                repositories=[repo_full_name.rsplit("/", 1)[-1]],
             )
         with session_factory() as session:
             run_row = session.get(RepoAuditRun, run_id)
@@ -804,6 +841,7 @@ def _process_audit_run_by_id_impl(
                 run_row.completed_at = datetime.now(UTC)
                 session.commit()
                 return {"run_id": run_id, "status": "failed"}
+            req_scan_mode = str((run_row.metrics_json or {}).get("requested_scan_mode") or "auto")
             completed = run_repo_audit(
                 session,
                 settings,
@@ -814,14 +852,67 @@ def _process_audit_run_by_id_impl(
                 requested_by=run_row.requested_by,
                 existing_run=run_row,
                 force_llm=(run_row.trigger_type == "manual"),
+                scan_mode=req_scan_mode,
             )
-            return {
+            alert_payload: tuple[Settings, str] | None = None
+            if (
+                completed.trigger_type == "scheduled"
+                and completed.audit_kind == AUDIT_KIND_SECURITY
+                and completed.status == "completed"
+            ):
+                new_high = list(
+                    session.scalars(
+                        select(RepoAuditFinding).where(
+                            RepoAuditFinding.repo_id == repo.id,
+                            RepoAuditFinding.audit_kind == AUDIT_KIND_SECURITY,
+                            RepoAuditFinding.first_seen_run_id == completed.id,
+                            RepoAuditFinding.status == "open",
+                            RepoAuditFinding.severity.in_(("P0", "P1")),
+                        )
+                    ).all()
+                )
+                if new_high:
+                    strict_alert = is_multi_org_strict(session, settings)
+                    if not strict_alert or repo.org_id is not None:
+                        notif_settings = effective_notification_settings(
+                            session,
+                            settings,
+                            org_id=repo.org_id,
+                            allow_app_fallback=(not strict_alert),
+                            allow_env_fallback=(not strict_alert),
+                        )
+                        if notif_settings.audit_slack_enabled and (
+                            notif_settings.oncall_slack_webhook_url
+                            or (
+                                notif_settings.slack_bot_token
+                                and notif_settings.oncall_slack_channel
+                            )
+                        ):
+                            alert_payload = (
+                                notif_settings,
+                                format_security_oncall_alert(
+                                    notif_settings,
+                                    [(repo.full_name, f) for f in new_high],
+                                ),
+                            )
+            result_payload = {
                 "run_id": completed.id,
                 "repo": repo.full_name,
                 "audit_kind": completed.audit_kind,
                 "status": completed.status,
                 "cost_usd": round(float(completed.cost_usd or 0.0), 4),
             }
+        if alert_payload is not None:
+            try:
+                send_oncall_slack_message(alert_payload[0], alert_payload[1])
+            except Exception:
+                logger.warning(
+                    "Failed delivering scheduled security Slack alert for %s (run #%d)",
+                    repo_full_name,
+                    run_id,
+                    exc_info=True,
+                )
+        return result_payload
     except Exception as exc:
         logger.exception(
             "Repo %s audit failed for %s (run #%d)", audit_kind, repo_full_name, run_id
@@ -1237,53 +1328,79 @@ def format_weekly_pr_digest(
 ) -> tuple[str, dict[str, Any]]:
     """Build a concise 7-day engineering PR & Bisect review Slack digest."""
     cutoff = datetime.now(UTC) - timedelta(days=days)
-    repo_stmt = select(Repo)
-    if org_id is not None:
-        repo_stmt = repo_stmt.where(Repo.org_id == org_id)
-    repos = {r.id: r.full_name for r in session.scalars(repo_stmt).all()}
-    if org_id is not None and not repos:
-        runs: list[BotReviewRun] = []
-        findings: list[BotFinding] = []
-        merged_prs: list[PullRequest] = []
-    else:
-        run_stmt = select(BotReviewRun).where(
-            BotReviewRun.source == "bisect",
-            BotReviewRun.status == "completed",
-            BotReviewRun.started_at >= cutoff,
+
+    run_stmt = select(
+        func.count(BotReviewRun.id),
+        func.coalesce(
+            func.sum(case((BotReviewRun.confidence_score == 5, 1), else_=0)), 0
+        ),
+    ).where(
+        BotReviewRun.source == "bisect",
+        BotReviewRun.status == "completed",
+        BotReviewRun.shadow_mode.is_(False),
+        BotReviewRun.started_at >= cutoff,
+    )
+    finding_stmt = (
+        select(
+            Repo.full_name,
+            BotFinding.severity,
+            BotFinding.status,
+            func.count(BotFinding.id),
         )
-        finding_stmt = select(BotFinding).where(
+        .join(Repo, Repo.id == BotFinding.repo_id)
+        .where(
             BotFinding.source == "bisect",
             BotFinding.created_at_github >= cutoff,
         )
-        pr_stmt = select(PullRequest).where(
-            PullRequest.state == "MERGED",
-            PullRequest.merged_at >= cutoff,
+    )
+    pr_stmt = select(func.count(PullRequest.id)).where(
+        PullRequest.state == "MERGED",
+        PullRequest.merged_at.is_not(None),
+        PullRequest.merged_at >= cutoff,
+    )
+    if org_id is not None:
+        run_stmt = run_stmt.join(Repo, Repo.id == BotReviewRun.repo_id).where(
+            Repo.org_id == org_id
         )
-        if org_id is not None:
-            repo_ids = list(repos.keys())
-            run_stmt = run_stmt.where(BotReviewRun.repo_id.in_(repo_ids))
-            finding_stmt = finding_stmt.where(BotFinding.repo_id.in_(repo_ids))
-            pr_stmt = pr_stmt.where(PullRequest.repo_id.in_(repo_ids))
-        runs = list(session.scalars(run_stmt).all())
-        findings = list(session.scalars(finding_stmt).all())
-        merged_prs = list(session.scalars(pr_stmt).all())
-    p0 = sum(1 for f in findings if f.severity == "P0")
-    p1 = sum(1 for f in findings if f.severity == "P1")
-    p2 = sum(1 for f in findings if f.severity == "P2")
-    addressed = sum(1 for f in findings if f.status == "addressed")
-    total_f = len(findings)
-    addr_pct = round(100.0 * addressed / total_f, 1) if total_f else 0.0
-    clean_5 = sum(1 for r in runs if r.confidence_score == 5)
+        finding_stmt = finding_stmt.where(Repo.org_id == org_id)
+        pr_stmt = pr_stmt.join(Repo, Repo.id == PullRequest.repo_id).where(
+            Repo.org_id == org_id
+        )
+
+    run_row = session.execute(run_stmt).one()
+    review_runs = int(run_row[0] or 0)
+    clean_5 = int(run_row[1] or 0)
+    merged_prs_count = int(session.scalar(pr_stmt) or 0)
+    finding_rows = session.execute(
+        finding_stmt.group_by(Repo.full_name, BotFinding.severity, BotFinding.status)
+    ).all()
+
+    p0 = 0
+    p1 = 0
+    p2 = 0
+    addressed = 0
+    total_f = 0
     counts_by_repo: dict[str, int] = {}
-    for f in findings:
-        if f.severity in ("P0", "P1"):
-            rname = repos.get(f.repo_id, f"repo#{f.repo_id}")
-            counts_by_repo[rname] = counts_by_repo.get(rname, 0) + 1
+    for rname, sev, st, cnt_raw in finding_rows:
+        cnt = int(cnt_raw or 0)
+        total_f += cnt
+        if sev == "P0":
+            p0 += cnt
+        elif sev == "P1":
+            p1 += cnt
+        elif sev == "P2":
+            p2 += cnt
+        if st == "addressed":
+            addressed += cnt
+        if sev in ("P0", "P1"):
+            counts_by_repo[str(rname)] = counts_by_repo.get(str(rname), 0) + cnt
+
+    addr_pct = round(100.0 * addressed / total_f, 1) if total_f else 0.0
     top_repos = sorted(counts_by_repo.items(), key=lambda kv: (-kv[1], kv[0]))[:4]
     stats = {
         "days": days,
-        "merged_prs": len(merged_prs),
-        "review_runs": len(runs),
+        "merged_prs": merged_prs_count,
+        "review_runs": review_runs,
         "clean_5_runs": clean_5,
         "findings_total": total_f,
         "p0": p0,
@@ -1301,7 +1418,7 @@ def format_weekly_pr_digest(
     base_url = (settings.public_url or "").rstrip("/")
     lines = [
         f"*Bisect Weekly PR Digest ({display_org}, last {days}d)*",
-        f"• *Merged PRs:* {len(merged_prs)} · *Bisect reviews:* {len(runs)} ({clean_5} clean 5/5)",
+        f"• *Merged PRs:* {merged_prs_count} · *Bisect reviews:* {review_runs} ({clean_5} clean 5/5)",
         f"• *Bugs caught:* {total_f} total ({p0} P0, {p1} P1, {p2} P2) · *Addressed:* {addr_pct:.1f}%",
     ]
     if top_repos:
@@ -1313,32 +1430,159 @@ def format_weekly_pr_digest(
 
 
 def run_weekly_pr_digest(
-    session: Session, settings: Settings, *, force: bool = False
+    session: Session,
+    settings: Settings,
+    *,
+    force: bool = False,
+    org_id: int | None = None,
+    org_login: str | None = None,
 ) -> dict[str, Any]:
     """Send the weekly PR & review summary digest to Slack when enabled."""
-    if is_multi_org_strict(session, settings):
+    strict = is_multi_org_strict(session, settings)
+    if strict and org_id is None:
         return {"sent": False, "reason": "disabled_in_multi_org"}
+    allow_fallback = not strict
     now = datetime.now(UTC)
     iso_year, iso_week, _ = now.isocalendar()
     week_tag = f"{iso_year}-W{iso_week:02d}"
-    resolved = resolve_notification_config(session, settings)
+    resolved = resolve_notification_config(
+        session,
+        settings,
+        org_id=org_id,
+        allow_app_fallback=allow_fallback,
+        allow_env_fallback=allow_fallback,
+    )
+    last_sent = (
+        _get_org_setting_str(session, org_id, LAST_WEEKLY_PR_DIGEST_KEY)
+        if (strict and org_id is not None)
+        else _get_setting_str(session, LAST_WEEKLY_PR_DIGEST_KEY)
+    )
     if not force:
         if not resolved.weekly_digest_enabled:
             return {"sent": False, "reason": "disabled"}
-        if _get_setting_str(session, LAST_WEEKLY_PR_DIGEST_KEY) == week_tag:
+        if last_sent == week_tag:
             return {"sent": False, "reason": "already_sent"}
-    eff = effective_notification_settings(session, settings)
+    eff = effective_notification_settings(
+        session,
+        settings,
+        org_id=org_id,
+        allow_app_fallback=allow_fallback,
+        allow_env_fallback=allow_fallback,
+    )
     if not (eff.oncall_slack_webhook_url or (eff.slack_bot_token and eff.oncall_slack_channel)):
         return {"sent": False, "reason": "no_slack_destination"}
-    text, stats = format_weekly_pr_digest(session, settings)
+    text, stats = format_weekly_pr_digest(
+        session, settings, org_id=org_id, org_login=org_login
+    )
     # Release any read transaction before outbound Slack HTTP delivery.
     session.rollback()
     # Force-allow sending digest via configured Slack destination even if audit alerts toggle is off.
     send_cfg = eff.model_copy(update={"audit_slack_enabled": True})
     sent = send_oncall_slack_message(send_cfg, text)
     if sent:
-        _set_setting_str(session, LAST_WEEKLY_PR_DIGEST_KEY, week_tag)
+        if strict and org_id is not None:
+            _set_org_setting_str(session, org_id, LAST_WEEKLY_PR_DIGEST_KEY, week_tag)
+        else:
+            _set_setting_str(session, LAST_WEEKLY_PR_DIGEST_KEY, week_tag)
     return {"sent": sent, "week": week_tag, "stats": stats}
+
+
+def _run_multi_org_weekly_digests(
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    *,
+    week_tag: str,
+) -> tuple[int, int]:
+    """Deliver org-scoped weekly Repo Health and PR digests for active orgs with Slack configured."""
+    oncall_sent = 0
+    pr_sent = 0
+    with session_factory() as session:
+        orgs = list(
+            session.execute(
+                select(Organization.id, Organization.github_login)
+                .join(OrgSetting, OrgSetting.org_id == Organization.id)
+                .where(
+                    Organization.installation_status == "active",
+                    OrgSetting.key == NOTIFICATION_SETTINGS_KEY,
+                )
+                .order_by(Organization.id.asc())
+            ).all()
+        )
+
+    for org_id_raw, org_login_raw in orgs:
+        oid = int(org_id_raw)
+        ologin = str(org_login_raw or "").strip() or None
+        with session_factory() as session:
+            last_oncall_week = _get_org_setting_str(session, oid, LAST_WEEKLY_ONCALL_DIGEST_KEY)
+            last_pr_week = _get_org_setting_str(session, oid, LAST_WEEKLY_PR_DIGEST_KEY)
+            notif_cfg = resolve_notification_config(
+                session,
+                settings,
+                org_id=oid,
+                allow_app_fallback=False,
+                allow_env_fallback=False,
+            )
+
+        if (
+            last_oncall_week != week_tag
+            and notif_cfg.enabled
+            and notif_cfg.effective_source != "none"
+        ):
+            try:
+                with session_factory() as session:
+                    notif_settings = effective_notification_settings(
+                        session,
+                        settings,
+                        org_id=oid,
+                        allow_app_fallback=False,
+                        allow_env_fallback=False,
+                    )
+                    digest_text = format_weekly_oncall_digest(
+                        session, notif_settings, org_id=oid, org_login=ologin
+                    )
+                delivered = True if digest_text is None else send_oncall_slack_message(
+                    notif_settings, digest_text
+                )
+                if delivered:
+                    with session_factory() as session:
+                        _set_org_setting_str(session, oid, LAST_WEEKLY_ONCALL_DIGEST_KEY, week_tag)
+                        session.commit()
+                    if digest_text is not None:
+                        oncall_sent += 1
+            except Exception:
+                logger.exception(
+                    "Org-scoped weekly OnCall digest failed for org_id=%d (%s).", oid, ologin
+                )
+
+        if (
+            last_pr_week != week_tag
+            and notif_cfg.weekly_digest_enabled
+            and notif_cfg.effective_source != "none"
+        ):
+            try:
+                with session_factory() as session:
+                    eff = effective_notification_settings(
+                        session,
+                        settings,
+                        org_id=oid,
+                        allow_app_fallback=False,
+                        allow_env_fallback=False,
+                    )
+                    digest_text, _ = format_weekly_pr_digest(
+                        session, settings, org_id=oid, org_login=ologin
+                    )
+                send_cfg = eff.model_copy(update={"audit_slack_enabled": True})
+                if send_oncall_slack_message(send_cfg, digest_text):
+                    with session_factory() as session:
+                        _set_org_setting_str(session, oid, LAST_WEEKLY_PR_DIGEST_KEY, week_tag)
+                        session.commit()
+                    pr_sent += 1
+            except Exception:
+                logger.exception(
+                    "Org-scoped weekly PR digest failed for org_id=%d (%s).", oid, ologin
+                )
+
+    return oncall_sent, pr_sent
 
 
 def run_periodic_finding_reconciliation(
@@ -1610,7 +1854,7 @@ def _run_daily_kb_maintenance_detached(
     enabled_names = {spec[4] for spec in repo_specs}
     dirty_map = {k: v for k, v in dirty_map.items() if k in enabled_names}
     results: list[dict[str, Any]] = []
-    gh_clients: dict[int | None, GitHubClient] = {}
+    gh_clients: dict[tuple[int | None, str] | None, GitHubClient] = {}
     if gh is not None:
         gh_clients[None] = gh
 
@@ -1642,14 +1886,16 @@ def _run_daily_kb_maintenance_detached(
                 if gh is not None:
                     active_gh = gh
                 else:
-                    if repo_inst_id not in gh_clients:
-                        gh_clients[repo_inst_id] = _open_scheduler_github_client(
+                    gh_key = (repo_inst_id, name)
+                    if gh_key not in gh_clients:
+                        gh_clients[gh_key] = _open_scheduler_github_client(
                             settings,
                             session_factory=session_factory,
                             org_id=repo_org_id,
                             installation_id=repo_inst_id,
+                            repositories=[name],
                         )
-                    active_gh = gh_clients[repo_inst_id]
+                    active_gh = gh_clients[gh_key]
                 mirrors = MirrorManager(
                     settings.mirrors_dir, settings.worktrees_dir, github_token=active_gh.token
                 )
@@ -1780,14 +2026,10 @@ def _run_scheduled_audits_detached(
             ).all()
         )
         strict_multi = is_multi_org_strict(session, settings)
-        allow_global_alert = bool(send_alert and not strict_multi)
-        notif_settings = (
-            effective_notification_settings(session, settings) if allow_global_alert else settings
-        )
 
     results: list[dict[str, Any]] = []
-    alert_items: list[tuple[str, RepoAuditFinding]] = []
-    gh_clients: dict[int | None, GitHubClient] = {}
+    alert_items_by_org: dict[int | None, list[tuple[str, RepoAuditFinding]]] = {}
+    gh_clients: dict[tuple[int | None, str] | None, GitHubClient] = {}
     if gh is not None:
         gh_clients[None] = gh
     try:
@@ -1800,11 +2042,15 @@ def _run_scheduled_audits_detached(
                     active_gh = gh
                 else:
                     inst_id = resolve_org_installation_id(session, repo=repo, settings=settings)
-                    if inst_id not in gh_clients:
-                        gh_clients[inst_id] = _open_scheduler_github_client(
-                            settings, org_id=repo.org_id, installation_id=inst_id
+                    gh_key = (inst_id, repo.name)
+                    if gh_key not in gh_clients:
+                        gh_clients[gh_key] = _open_scheduler_github_client(
+                            settings,
+                            org_id=repo.org_id,
+                            installation_id=inst_id,
+                            repositories=[repo.name],
                         )
-                    active_gh = gh_clients[inst_id]
+                    active_gh = gh_clients[gh_key]
                 run = run_repo_audit(
                     session,
                     settings,
@@ -1822,7 +2068,12 @@ def _run_scheduled_audits_detached(
                         "cost_usd": round(float(run.cost_usd or 0.0), 4),
                     }
                 )
-                if allow_global_alert and audit_kind == AUDIT_KIND_SECURITY and run.status == "completed":
+                if (
+                    send_alert
+                    and audit_kind == AUDIT_KIND_SECURITY
+                    and run.status == "completed"
+                    and (not strict_multi or repo.org_id is not None)
+                ):
                     new_high = session.scalars(
                         select(RepoAuditFinding).where(
                             RepoAuditFinding.first_seen_run_id == run.id,
@@ -1830,9 +2081,11 @@ def _run_scheduled_audits_detached(
                             RepoAuditFinding.status == "open",
                         )
                     ).all()
-                    for finding in new_high:
-                        session.expunge(finding)
-                        alert_items.append((repo.full_name, finding))
+                    if new_high:
+                        bucket = alert_items_by_org.setdefault(repo.org_id, [])
+                        for finding in new_high:
+                            session.expunge(finding)
+                            bucket.append((repo.full_name, finding))
     finally:
         if gh is None:
             for client in gh_clients.values():
@@ -1841,10 +2094,21 @@ def _run_scheduled_audits_detached(
                 except Exception:
                     pass
 
-    if allow_global_alert and alert_items:
-        send_oncall_slack_message(
-            notif_settings, format_security_oncall_alert(notif_settings, alert_items)
-        )
+    if send_alert and alert_items_by_org:
+        for oid, items in alert_items_by_org.items():
+            if strict_multi and oid is None:
+                continue
+            with session_scope() as session:
+                notif_settings = effective_notification_settings(
+                    session,
+                    settings,
+                    org_id=oid,
+                    allow_app_fallback=(not strict_multi),
+                    allow_env_fallback=(not strict_multi),
+                )
+            send_oncall_slack_message(
+                notif_settings, format_security_oncall_alert(notif_settings, items)
+            )
 
     with session_scope() as session:
         _set_setting_str(session, last_date_key, today)
@@ -2022,44 +2286,86 @@ def run_scheduler_loop(
                     with session_scope() as session:
                         strict_digest = is_multi_org_strict(session, settings)
                         last_digest_week = _get_setting_str(session, LAST_WEEKLY_ONCALL_DIGEST_KEY)
-                        notif_cfg = resolve_notification_config(session, settings)
-                    if (
-                        not strict_digest
-                        and last_digest_week != week_tag
-                        and notif_cfg.enabled
-                        and notif_cfg.effective_source != "none"
-                    ):
-                        try:
-                            with session_scope() as session:
-                                notif_settings = effective_notification_settings(session, settings)
-                                digest_text = format_weekly_oncall_digest(session, notif_settings)
-                            if digest_text:
-                                send_oncall_slack_message(notif_settings, digest_text)
-                            with session_scope() as session:
-                                _set_setting_str(session, LAST_WEEKLY_ONCALL_DIGEST_KEY, week_tag)
-                        except Exception:
-                            logger.exception("Weekly OnCall audit digest failed.")
-
-                    with session_scope() as session:
-                        strict_pr_digest = is_multi_org_strict(session, settings)
                         last_pr_digest_week = _get_setting_str(session, LAST_WEEKLY_PR_DIGEST_KEY)
-                        pr_digest_cfg = resolve_notification_config(session, settings)
-                    if (
-                        not strict_pr_digest
-                        and last_pr_digest_week != week_tag
-                        and pr_digest_cfg.weekly_digest_enabled
-                        and pr_digest_cfg.effective_source != "none"
-                    ):
+                        single_org_id = (
+                            session.scalar(select(Organization.id).order_by(Organization.id.asc()).limit(1))
+                            if not strict_digest
+                            else None
+                        )
+                        notif_cfg = (
+                            resolve_notification_config(
+                                session,
+                                settings,
+                                org_id=single_org_id,
+                                allow_app_fallback=True,
+                                allow_env_fallback=True,
+                            )
+                            if not strict_digest
+                            else None
+                        )
+                    if strict_digest:
                         try:
-                            with session_scope() as session:
-                                eff = effective_notification_settings(session, settings)
-                                digest_text, _ = format_weekly_pr_digest(session, settings)
-                            send_cfg = eff.model_copy(update={"audit_slack_enabled": True})
-                            if send_oncall_slack_message(send_cfg, digest_text):
-                                with session_scope() as session:
-                                    _set_setting_str(session, LAST_WEEKLY_PR_DIGEST_KEY, week_tag)
+                            _run_multi_org_weekly_digests(
+                                get_session_factory(), settings, week_tag=week_tag
+                            )
                         except Exception:
-                            logger.exception("Weekly PR digest failed.")
+                            logger.exception("Multi-org weekly digests failed.")
+                    else:
+                        if (
+                            notif_cfg is not None
+                            and last_digest_week != week_tag
+                            and notif_cfg.enabled
+                            and notif_cfg.effective_source != "none"
+                        ):
+                            try:
+                                with session_scope() as session:
+                                    notif_settings = effective_notification_settings(
+                                        session,
+                                        settings,
+                                        org_id=single_org_id,
+                                        allow_app_fallback=True,
+                                        allow_env_fallback=True,
+                                    )
+                                    digest_text = format_weekly_oncall_digest(
+                                        session, notif_settings
+                                    )
+                                delivered = (
+                                    True
+                                    if digest_text is None
+                                    else send_oncall_slack_message(notif_settings, digest_text)
+                                )
+                                if delivered:
+                                    with session_scope() as session:
+                                        _set_setting_str(
+                                            session, LAST_WEEKLY_ONCALL_DIGEST_KEY, week_tag
+                                        )
+                            except Exception:
+                                logger.exception("Weekly OnCall audit digest failed.")
+
+                        if (
+                            notif_cfg is not None
+                            and last_pr_digest_week != week_tag
+                            and notif_cfg.weekly_digest_enabled
+                            and notif_cfg.effective_source != "none"
+                        ):
+                            try:
+                                with session_scope() as session:
+                                    eff = effective_notification_settings(
+                                        session,
+                                        settings,
+                                        org_id=single_org_id,
+                                        allow_app_fallback=True,
+                                        allow_env_fallback=True,
+                                    )
+                                    digest_text, _ = format_weekly_pr_digest(session, settings)
+                                send_cfg = eff.model_copy(update={"audit_slack_enabled": True})
+                                if send_oncall_slack_message(send_cfg, digest_text):
+                                    with session_scope() as session:
+                                        _set_setting_str(
+                                            session, LAST_WEEKLY_PR_DIGEST_KEY, week_tag
+                                        )
+                            except Exception:
+                                logger.exception("Weekly PR digest failed.")
 
                 if not _should_stop():
                     try:
@@ -2225,6 +2531,7 @@ def run_cloudflare_cron_tick(
                 stale_lock_minutes=settings.worker_stale_lock_minutes,
                 max_attempts=settings.worker_max_attempts,
                 limit=100,
+                max_runtime_minutes=settings.worker_max_runtime_minutes,
             )
             summary["reclaimed_review_jobs"] = reclaimed_total
             recover_stale_kb_refresh_jobs(session)
@@ -2453,50 +2760,6 @@ def run_cloudflare_cron_tick(
                     _set_setting_str(session, date_key, today)
                     session.commit()
 
-            # 6. Monday OnCall Slack rollup digest & Weekly PR review digest.
-            if now.weekday() == settings.audit_weekday_utc and now.hour >= settings.audit_hour_utc:
-                with session_factory() as session:
-                    strict_digest = is_multi_org_strict(session, settings)
-                    last_oncall_week = _get_setting_str(session, LAST_WEEKLY_ONCALL_DIGEST_KEY)
-                    last_pr_week = _get_setting_str(session, LAST_WEEKLY_PR_DIGEST_KEY)
-                    notif_cfg = resolve_notification_config(session, settings)
-                if (
-                    not strict_digest
-                    and last_oncall_week != week_tag
-                    and notif_cfg.enabled
-                    and notif_cfg.effective_source != "none"
-                ):
-                    try:
-                        with session_factory() as session:
-                            notif_settings = effective_notification_settings(session, settings)
-                            digest_text = format_weekly_oncall_digest(session, notif_settings)
-                        if digest_text:
-                            send_oncall_slack_message(notif_settings, digest_text)
-                        with session_factory() as session:
-                            _set_setting_str(session, LAST_WEEKLY_ONCALL_DIGEST_KEY, week_tag)
-                            session.commit()
-                        summary["oncall_digest_sent"] = True
-                    except Exception:
-                        logger.exception("Cloudflare cron weekly OnCall digest failed.")
-                if (
-                    not strict_digest
-                    and last_pr_week != week_tag
-                    and notif_cfg.weekly_digest_enabled
-                    and notif_cfg.effective_source != "none"
-                ):
-                    try:
-                        with session_factory() as session:
-                            eff = effective_notification_settings(session, settings)
-                            digest_text, _ = format_weekly_pr_digest(session, settings)
-                        send_cfg = eff.model_copy(update={"audit_slack_enabled": True})
-                        if send_oncall_slack_message(send_cfg, digest_text):
-                            with session_factory() as session:
-                                _set_setting_str(session, LAST_WEEKLY_PR_DIGEST_KEY, week_tag)
-                                session.commit()
-                            summary["pr_digest_sent"] = True
-                    except Exception:
-                        logger.exception("Cloudflare cron weekly PR digest failed.")
-
             # 7. Periodic finding reconciliation sweep (rate-limited internally).
             if settings.finding_reconcile_enabled:
                 try:
@@ -2506,6 +2769,105 @@ def run_cloudflare_cron_tick(
                     summary["finding_reconcile_ran"] = bool(frec.get("ran"))
                 except Exception:
                     logger.exception("Cloudflare cron finding reconciliation failed.")
+
+        # 6. Monday OnCall Slack rollup digest & Weekly PR review digest (both self_hosted & saas).
+        if now.weekday() == settings.audit_weekday_utc and now.hour >= settings.audit_hour_utc:
+            with session_factory() as session:
+                strict_digest = is_multi_org_strict(session, settings)
+                last_oncall_week = (
+                    _get_setting_str(session, LAST_WEEKLY_ONCALL_DIGEST_KEY)
+                    if not strict_digest
+                    else None
+                )
+                last_pr_week = (
+                    _get_setting_str(session, LAST_WEEKLY_PR_DIGEST_KEY)
+                    if not strict_digest
+                    else None
+                )
+                single_org_id = (
+                    session.scalar(
+                        select(Organization.id).order_by(Organization.id.asc()).limit(1)
+                    )
+                    if not strict_digest
+                    else None
+                )
+                notif_cfg = (
+                    resolve_notification_config(
+                        session,
+                        settings,
+                        org_id=single_org_id,
+                        allow_app_fallback=True,
+                        allow_env_fallback=True,
+                    )
+                    if not strict_digest
+                    else None
+                )
+
+            if strict_digest:
+                try:
+                    oncall_cnt, pr_cnt = _run_multi_org_weekly_digests(
+                        session_factory, settings, week_tag=week_tag
+                    )
+                    summary["oncall_digest_sent"] = oncall_cnt > 0
+                    summary["pr_digest_sent"] = pr_cnt > 0
+                    summary["oncall_digests_sent"] = oncall_cnt
+                    summary["pr_digests_sent"] = pr_cnt
+                except Exception:
+                    logger.exception("Cloudflare cron multi-org weekly digests failed.")
+            else:
+                if (
+                    notif_cfg is not None
+                    and last_oncall_week != week_tag
+                    and notif_cfg.enabled
+                    and notif_cfg.effective_source != "none"
+                ):
+                    try:
+                        with session_factory() as session:
+                            notif_settings = effective_notification_settings(
+                                session,
+                                settings,
+                                org_id=single_org_id,
+                                allow_app_fallback=True,
+                                allow_env_fallback=True,
+                            )
+                            digest_text = format_weekly_oncall_digest(session, notif_settings)
+                        delivered = (
+                            True
+                            if digest_text is None
+                            else send_oncall_slack_message(notif_settings, digest_text)
+                        )
+                        if delivered:
+                            with session_factory() as session:
+                                _set_setting_str(session, LAST_WEEKLY_ONCALL_DIGEST_KEY, week_tag)
+                                session.commit()
+                            if digest_text is not None:
+                                summary["oncall_digest_sent"] = True
+                    except Exception:
+                        logger.exception("Cloudflare cron weekly OnCall digest failed.")
+                if (
+                    notif_cfg is not None
+                    and last_pr_week != week_tag
+                    and notif_cfg.weekly_digest_enabled
+                    and notif_cfg.effective_source != "none"
+                ):
+                    try:
+                        with session_factory() as session:
+                            eff = effective_notification_settings(
+                                session,
+                                settings,
+                                org_id=single_org_id,
+                                allow_app_fallback=True,
+                                allow_env_fallback=True,
+                            )
+                            digest_text, _ = format_weekly_pr_digest(session, settings)
+                        send_cfg = eff.model_copy(update={"audit_slack_enabled": True})
+                        if send_oncall_slack_message(send_cfg, digest_text):
+                            with session_factory() as session:
+                                _set_setting_str(session, LAST_WEEKLY_PR_DIGEST_KEY, week_tag)
+                                session.commit()
+                            summary["pr_digest_sent"] = True
+                    except Exception:
+                        logger.exception("Cloudflare cron weekly PR digest failed.")
 
     return {
         "ok": True,

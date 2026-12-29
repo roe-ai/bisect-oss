@@ -425,7 +425,7 @@ def test_multi_org_global_settings_routes_isolation_and_guards(
     assert notif_body["env_webhook_configured"] is False
     assert notif_body["updated_by"] is None
 
-    # Every mutating / secret-testing / digest route returns 403 in multi-org mode.
+    # Every mutating / secret-testing route for global-only integrations returns 403 in multi-org mode.
     assert (
         client.put(
             "/api/settings/integrations/linear",
@@ -453,17 +453,64 @@ def test_multi_org_global_settings_routes_isolation_and_guards(
         == 403
     )
     assert client.delete("/api/settings/integrations/incidents/sentry", headers=hdr_b).status_code == 403
+
+    # --- C. Org-scoped Slack notifications & weekly digests in multi-org / SaaS mode ---
+    # A SaaS user with no active org gets safe unconfigured GET and 403 on all mutations/sends.
+    assert client.get("/api/settings/notifications", headers=hdr_no_org).json()["effective_source"] == "none"
     assert (
         client.put(
             "/api/settings/notifications",
-            json={"enabled": True, "webhook_url": "https://hooks.slack.com/services/T9/B9/EVIL"},
-            headers=hdr_b,
+            json={"enabled": True, "webhook_url": "https://hooks.slack.com/services/T9/B9/NOORGTOKEN1234"},
+            headers=hdr_no_org,
         ).status_code
         == 403
     )
-    assert client.delete("/api/settings/notifications/webhook", headers=hdr_b).status_code == 403
-    assert client.post("/api/settings/notifications/test", json={}, headers=hdr_b).status_code == 403
-    assert client.post("/api/settings/notifications/send-digest", headers=hdr_b).status_code == 403
+    assert client.delete("/api/settings/notifications/webhook", headers=hdr_no_org).status_code == 403
+    assert client.post("/api/settings/notifications/test", json={}, headers=hdr_no_org).status_code == 403
+    assert client.post("/api/settings/notifications/send-digest", headers=hdr_no_org).status_code == 403
+
+    # Org B saves its own isolated Slack webhook & enables weekly digests without affecting Org A or global AppSetting.
+    org_b_webhook = "https://hooks.slack.com/services/" + "/".join(
+        ["T99999999", "B99999999", "ORGBISOLATEDTOKEN123"]
+    )
+    put_b = client.put(
+        "/api/settings/notifications",
+        json={"enabled": True, "weekly_digest_enabled": True, "webhook_url": org_b_webhook},
+        headers=hdr_b,
+    )
+    assert put_b.status_code == 200
+    assert put_b.json()["webhook_configured"] is True
+    assert put_b.json()["weekly_digest_enabled"] is True
+    assert put_b.json()["webhook_masked"] == "https://hooks.slack.com/services/••••T123".replace("T123", "N123")
+
+    # Org A still sees unconfigured (never sees Org B's webhook or global AppSetting/env).
+    notif_a = client.get("/api/settings/notifications", headers=hdr_a).json()
+    assert notif_a["webhook_configured"] is False
+    assert notif_a["webhook_masked"] is None
+    assert notif_a["has_saved_webhook"] is False
+
+    # Org B can send its own org-scoped weekly PR digest, while Org A gets 422 (no webhook).
+    delivered_urls: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        "roe_bisect.server.app.deliver_oncall_slack_message",
+        lambda cfg, text, **kw: (
+            delivered_urls.append((str(cfg.oncall_slack_webhook_url), text))
+            or (True, "webhook", "ok")
+        ),
+    )
+    assert client.post("/api/settings/notifications/send-digest", headers=hdr_a).status_code == 422
+    send_b = client.post("/api/settings/notifications/send-digest", headers=hdr_b)
+    assert send_b.status_code == 200
+    assert send_b.json()["sent"] is True
+    assert send_b.json()["stats"]["review_runs"] == 1
+    assert delivered_urls == [(org_b_webhook, send_b.json()["preview"])]
+    assert "(org-b, last 7d)" in delivered_urls[0][1]
+
+    # Org B deleting its webhook only clears Org B's OrgSetting row.
+    del_b = client.delete("/api/settings/notifications/webhook", headers=hdr_b)
+    assert del_b.status_code == 200
+    assert del_b.json()["has_saved_webhook"] is False
+    assert del_b.json()["webhook_configured"] is False
 
     # Verify global AppSetting rows were NEVER overwritten or deleted by Org B (or Org A)!
     with factory() as db:
@@ -484,7 +531,7 @@ def test_multi_org_global_settings_routes_isolation_and_guards(
         assert stats_b["p1"] == 1
         assert stats_b["addressed_rate_pct"] == 100.0
 
-        # Background global weekly digest is suppressed in multi-org strict mode.
+        # Background global (org_id=None) weekly digest is suppressed in multi-org strict mode.
         assert sched_mod.run_weekly_pr_digest(db, settings, force=True) == {
             "sent": False,
             "reason": "disabled_in_multi_org",
@@ -1055,27 +1102,45 @@ def test_mcp_rule_mutations_block_cross_org_privilege_escalation(
     assert who["active_org_id"] == ids["org_b"]
     assert who["is_admin"] is False
 
-    # Both cookie and Org A Bearer token + X-Bisect-Org: org-b MUST be denied on create/update/delete.
-    for hdrs in (alice_cookie_as_b, alice_bearer_as_b):
-        res_create = _mcp_rpc(
-            hdrs,
-            "create_custom_rule",
-            {"scope": "organization", "title": "Escalated rule", "body": "Should be rejected."},
-        )
-        assert res_create.get("isError") is True
-        assert "admin" in res_create["content"][0]["text"].lower()
+    # Cookie switched via X-Bisect-Org: org-b MUST be denied on create/update/delete (non-admin in Org B).
+    res_create = _mcp_rpc(
+        alice_cookie_as_b,
+        "create_custom_rule",
+        {"scope": "organization", "title": "Escalated rule", "body": "Should be rejected."},
+    )
+    assert res_create.get("isError") is True
+    assert "admin" in res_create["content"][0]["text"].lower()
 
-        res_update = _mcp_rpc(
-            hdrs,
-            "update_custom_rule",
-            {"rule_id": rule_b_id, "title": "Hijacked title"},
-        )
-        assert res_update.get("isError") is True
-        assert "admin" in res_update["content"][0]["text"].lower()
+    res_update = _mcp_rpc(
+        alice_cookie_as_b,
+        "update_custom_rule",
+        {"rule_id": rule_b_id, "title": "Hijacked title"},
+    )
+    assert res_update.get("isError") is True
+    assert "admin" in res_update["content"][0]["text"].lower()
 
-        res_delete = _mcp_rpc(hdrs, "delete_custom_rule", {"rule_id": rule_b_id})
-        assert res_delete.get("isError") is True
-        assert "admin" in res_delete["content"][0]["text"].lower()
+    res_delete = _mcp_rpc(alice_cookie_as_b, "delete_custom_rule", {"rule_id": rule_b_id})
+    assert res_delete.get("isError") is True
+    assert "admin" in res_delete["content"][0]["text"].lower()
+
+    # Org A persisted MCP Bearer token + X-Bisect-Org: org-b MUST be rejected upfront with 403 (#897).
+    for tool_name, tool_args in (
+        ("create_custom_rule", {"scope": "organization", "title": "Escalated rule", "body": "Should be rejected."}),
+        ("update_custom_rule", {"rule_id": rule_b_id, "title": "Hijacked title"}),
+        ("delete_custom_rule", {"rule_id": rule_b_id}),
+    ):
+        resp_pivot = client.post(
+            "/api/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": tool_name, "arguments": tool_args},
+            },
+            headers=alice_bearer_as_b,
+        )
+        assert resp_pivot.status_code == 403, resp_pivot.text
+        assert "different organization" in resp_pivot.json()["detail"].lower()
 
     # Even if GitHub live verification returns None (transient outage), fallback MUST use Org B's
     # DB membership ("member"), NEVER Org A's stale cookie/token `role="admin"`!

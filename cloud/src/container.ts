@@ -127,8 +127,13 @@ const FORWARDED_SECRET_AND_CONFIG_KEYS = [
   "BISECT_PUBLIC_URL",
   "BISECT_DOMAIN",
   "CORS_ORIGINS",
+  "BISECT_TRUSTED_PROXY_CIDRS",
+  "BISECT_TRUSTED_PROXY_HOPS",
+  "BISECT_SLACK_ORG_ID",
   "BISECT_BACKEND",
   "BISECT_AUTH_SCOPE",
+  "BISECT_SPECIALIST_GRACE_SECONDS",
+  "BISECT_WORKER_MAX_RUNTIME_MINUTES",
   "BISECT_REVIEW_MODEL",
   "BISECT_FAST_MODEL",
   "BISECT_JUDGE_MODEL",
@@ -287,6 +292,19 @@ async function handleSandboxOutbound(req: Request, env: BisectCloudEnv): Promise
   return handleInternalSandboxVerify(req, env, { requireSecret: false });
 }
 
+export function buildWebContainerEnvVars(env: Partial<BisectCloudEnv>): Record<string, string> {
+  const vars: Record<string, string> = {
+    NODE_ENV: "production",
+    PORT: "3000",
+    HOSTNAME: "0.0.0.0",
+  };
+  const internalSecret = env.BISECT_INTERNAL_DISPATCH_SECRET?.trim();
+  if (internalSecret) {
+    vars.BISECT_INTERNAL_DISPATCH_SECRET = internalSecret;
+  }
+  return vars;
+}
+
 async function handleWebOutbound(req: Request, env: BisectCloudEnv): Promise<Response> {
   const url = new URL(req.url);
   if (url.pathname !== "/internal/validate-mermaid") {
@@ -295,12 +313,20 @@ async function handleWebOutbound(req: Request, env: BisectCloudEnv): Promise<Res
   if (req.method !== "POST") {
     return Response.json({ error: "Method not allowed" }, { status: 405 });
   }
+  if (!(await verifyInternalAuth(req, env, { requireSecret: false }))) {
+    return Response.json({ error: "Unauthorized" }, { status: 401 });
+  }
   if (!env.BISECT_WEB_CONTAINER) {
     return Response.json({ error: "BISECT_WEB_CONTAINER is not configured" }, { status: 503 });
   }
   const webContainer = env.BISECT_WEB_CONTAINER.getByName(WEB_PRIMARY_SLOT);
   const headers = new Headers(req.headers);
-  headers.delete("X-Bisect-Internal-Secret");
+  const internalSecret = env.BISECT_INTERNAL_DISPATCH_SECRET?.trim();
+  if (internalSecret) {
+    headers.set("X-Bisect-Internal-Secret", internalSecret);
+  } else {
+    headers.delete("X-Bisect-Internal-Secret");
+  }
   const init: RequestInit & { duplex?: "half" } = {
     method: "POST",
     headers,
@@ -332,7 +358,7 @@ export class BisectApiContainer extends Container<BisectCloudEnv> {
   }
 
   override defaultPort = 8000;
-  override sleepAfter = "5m";
+  override sleepAfter = "30m";
   override enableInternet = true;
   override pingEndpoint = "localhost/healthz";
   // Run pure FastAPI uvicorn regardless of whether the image was built from `oss` (serve-all)
@@ -344,6 +370,7 @@ export class BisectApiContainer extends Container<BisectCloudEnv> {
     "0.0.0.0",
     "--port",
     "8000",
+    "--no-proxy-headers",
   ];
 
   private envSynced = false;
@@ -420,14 +447,45 @@ export class BisectApiContainer extends Container<BisectCloudEnv> {
  */
 export class BisectWebContainer extends Container<BisectCloudEnv> {
   override defaultPort = 3000;
-  override sleepAfter = "5m";
+  override sleepAfter = "30m";
   override enableInternet = false;
   override pingEndpoint = "localhost/login";
-  override envVars = {
-    NODE_ENV: "production",
-    PORT: "3000",
-    HOSTNAME: "0.0.0.0",
-  };
+
+  private envSynced = false;
+  private envSyncPromise: Promise<void> | null = null;
+
+  constructor(
+    ctx: ConstructorParameters<typeof Container<BisectCloudEnv>>[0],
+    env: BisectCloudEnv,
+  ) {
+    super(ctx, env);
+    this.envVars = buildWebContainerEnvVars(env);
+  }
+
+  private async ensureEnvVarsSynced(): Promise<void> {
+    if (this.envSynced) return;
+    if (!this.envSyncPromise) {
+      this.envSyncPromise = (async () => {
+        if (this.envSynced) return;
+        await syncContainerEnvVars({
+          storage: this.ctx.storage,
+          isRunning: () => Boolean(this.ctx.container?.running),
+          destroy: () => this.destroy(),
+          envVars: this.envVars ?? {},
+          containerName: "bisect_web_container",
+        });
+        this.envSynced = true;
+      })().finally(() => {
+        this.envSyncPromise = null;
+      });
+    }
+    await this.envSyncPromise;
+  }
+
+  override async fetch(request: Request): Promise<Response> {
+    await this.ensureEnvVarsSynced();
+    return await super.fetch(request);
+  }
 
   override onStart(): void {
     console.log(

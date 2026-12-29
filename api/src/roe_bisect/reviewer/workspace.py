@@ -629,11 +629,44 @@ class LocalWorktreeWorkspace:
         self._env = _sanitized_env()
         self._git_sem = git_semaphore
         self._semgrep_sem = semgrep_semaphore
+        self._merge_base_cache: tuple[str, str, str] | None = None
 
     def _resolve_base_sha(self, since_sha: str | None) -> str:
         if since_sha is None:
             return self.base_sha
         return _validate_sha(since_sha, "since_sha")
+
+    async def _resolve_diff_base_sha(self, since_sha: str | None) -> str:
+        if since_sha is not None:
+            return _validate_sha(since_sha, "since_sha")
+        if (
+            self._merge_base_cache is not None
+            and self._merge_base_cache[0] == self.base_sha
+            and self._merge_base_cache[1] == self.head_sha
+        ):
+            return self._merge_base_cache[2]
+        resolved = self.base_sha
+        try:
+            rc, stdout_b, _ = await _run_subprocess(
+                [
+                    "git",
+                    *_UNTRUSTED_GIT_CONFIG_ARGS,
+                    "merge-base",
+                    self.base_sha,
+                    self.head_sha,
+                ],
+                cwd=self.root,
+                env=self._env,
+                semaphore=self._git_semaphore(),
+                timeout=10.0,
+            )
+            cand = stdout_b.decode("utf-8", errors="replace").strip()
+            if rc == 0 and _is_valid_sha(cand):
+                resolved = cand
+        except (OSError, TimeoutError):
+            pass
+        self._merge_base_cache = (self.base_sha, self.head_sha, resolved)
+        return resolved
 
     def _git_semaphore(self) -> asyncio.Semaphore:
         return self._git_sem or get_git_semaphore()
@@ -652,7 +685,7 @@ class LocalWorktreeWorkspace:
         return _decode_truncated(rc, stdout_b, stderr_b, max_chars=max_chars)
 
     async def list_changed_files(self, *, since_sha: str | None = None) -> list[str]:
-        base = self._resolve_base_sha(since_sha)
+        base = await self._resolve_diff_base_sha(since_sha)
         out = await self._run(
             ["git", *_UNTRUSTED_GIT_CONFIG_ARGS, "diff", "--name-only", f"{base}..{self.head_sha}"],
             max_chars=200_000,
@@ -662,7 +695,7 @@ class LocalWorktreeWorkspace:
     async def diff_stat(
         self, *, since_sha: str | None = None, paths: list[str] | None = None
     ) -> tuple[int, int, str]:
-        base = self._resolve_base_sha(since_sha)
+        base = await self._resolve_diff_base_sha(since_sha)
         tail: list[str] = []
         if paths is not None:
             safe_paths = [
@@ -693,7 +726,7 @@ class LocalWorktreeWorkspace:
     async def diff_code_churn(
         self, paths: list[str], *, since_sha: str | None = None
     ) -> tuple[int, int]:
-        base = self._resolve_base_sha(since_sha)
+        base = await self._resolve_diff_base_sha(since_sha)
         if not paths:
             return 0, 0
         safe_paths = [
@@ -731,7 +764,7 @@ class LocalWorktreeWorkspace:
         max_chars: int = 45_000,
         exclude_generated: bool | None = None,
     ) -> str:
-        base = self._resolve_base_sha(since_sha)
+        base = await self._resolve_diff_base_sha(since_sha)
         cmd = [
             "git",
             *_UNTRUSTED_GIT_CONFIG_ARGS,
@@ -1198,11 +1231,34 @@ class BareMirrorWorkspace:
         self._stage_dir: Path | None = None
         self._stage_finalizer: weakref.finalize | None = None
         self._staged_paths: set[str] = set()
+        self._merge_base_cache: tuple[str, str, str] | None = None
 
     def _resolve_base_sha(self, since_sha: str | None) -> str:
         if since_sha is None:
             return self.base_sha
         return _validate_sha(since_sha, "since_sha")
+
+    async def _resolve_diff_base_sha(self, since_sha: str | None) -> str:
+        if since_sha is not None:
+            return _validate_sha(since_sha, "since_sha")
+        if (
+            self._merge_base_cache is not None
+            and self._merge_base_cache[0] == self.base_sha
+            and self._merge_base_cache[1] == self.head_sha
+        ):
+            return self._merge_base_cache[2]
+        resolved = self.base_sha
+        try:
+            rc, stdout_b, _ = await self._git_raw(
+                "merge-base", self.base_sha, self.head_sha, timeout=10.0
+            )
+            cand = stdout_b.decode("utf-8", errors="replace").strip()
+            if rc == 0 and _is_valid_sha(cand):
+                resolved = cand
+        except (OSError, TimeoutError):
+            pass
+        self._merge_base_cache = (self.base_sha, self.head_sha, resolved)
+        return resolved
 
     def _git_semaphore(self) -> asyncio.Semaphore:
         return self._git_sem or get_git_semaphore()
@@ -1470,14 +1526,14 @@ class BareMirrorWorkspace:
         return sorted(found)
 
     async def list_changed_files(self, *, since_sha: str | None = None) -> list[str]:
-        base = self._resolve_base_sha(since_sha)
+        base = await self._resolve_diff_base_sha(since_sha)
         out = await self._run_git("diff", "--name-only", f"{base}..{self.head_sha}", max_chars=200_000)
         return sorted(line.strip() for line in out.splitlines() if line.strip())
 
     async def diff_stat(
         self, *, since_sha: str | None = None, paths: list[str] | None = None
     ) -> tuple[int, int, str]:
-        base = self._resolve_base_sha(since_sha)
+        base = await self._resolve_diff_base_sha(since_sha)
         tail: list[str] = []
         if paths is not None:
             safe_paths = [_normalize_repo_path(p) for p in paths[:200]]
@@ -1500,7 +1556,7 @@ class BareMirrorWorkspace:
     async def diff_code_churn(
         self, paths: list[str], *, since_sha: str | None = None
     ) -> tuple[int, int]:
-        base = self._resolve_base_sha(since_sha)
+        base = await self._resolve_diff_base_sha(since_sha)
         if not paths:
             return 0, 0
         safe_paths = [_normalize_repo_path(p) for p in paths[:200]]
@@ -1534,7 +1590,7 @@ class BareMirrorWorkspace:
         max_chars: int = 45_000,
         exclude_generated: bool | None = None,
     ) -> str:
-        base = self._resolve_base_sha(since_sha)
+        base = await self._resolve_diff_base_sha(since_sha)
         args = [
             "diff",
             f"-U{max(0, min(context_lines, 15))}",

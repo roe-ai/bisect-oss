@@ -350,7 +350,163 @@ def get_or_create_default_org(session: Session, settings: Settings) -> Organizat
         if existing is None:
             raise
         return existing
+    session.info.pop("_is_multi_org_strict", None)
     return org
+
+
+def _displace_stale_org_login_collision(
+    session: Session,
+    *,
+    github_login: str,
+    incoming_account_id: int | None,
+    exclude_org_id: int | None = None,
+) -> None:
+    """Move stale `Organization.github_login` row(s) aside when GitHub recycles an account login."""
+    candidates = list(
+        session.scalars(
+            select(Organization).where(
+                func.lower(Organization.github_login) == github_login.lower()
+            )
+        ).all()
+    )
+    displaced = False
+    for stale in candidates:
+        if exclude_org_id is not None and stale.id == exclude_org_id:
+            continue
+        if (
+            incoming_account_id is not None
+            and stale.github_account_id is not None
+            and int(stale.github_account_id) == incoming_account_id
+        ):
+            continue
+        suffix = (
+            f"#ghid-{stale.github_account_id}"
+            if stale.github_account_id is not None
+            else f"#stale-{stale.id}"
+        )
+        max_prefix = max(1, 128 - len(suffix))
+        stale.github_login = f"{stale.github_login[:max_prefix]}{suffix}"
+        displaced = True
+    if displaced:
+        session.flush()
+
+
+class CrossOrgRepoConflictError(ValueError):
+    """Raised when a repository's immutable `github_id` already belongs to a different org."""
+
+
+def displace_stale_repo_full_name_collision(
+    session: Session,
+    *,
+    full_name: str,
+    incoming_github_id: int | None,
+    incoming_org_id: int | None,
+    exclude_repo_id: int | None = None,
+) -> None:
+    """Move stale `Repo.full_name` row(s) aside on recycled-login or rename collisions."""
+    candidates = list(
+        session.scalars(
+            select(Repo).where(func.lower(Repo.full_name) == full_name.lower())
+        ).all()
+    )
+    displaced = False
+    for stale in candidates:
+        if exclude_repo_id is not None and stale.id == exclude_repo_id:
+            continue
+        if (
+            incoming_github_id is not None
+            and stale.github_id is not None
+            and int(stale.github_id) == incoming_github_id
+        ):
+            continue
+        if (
+            exclude_repo_id is None
+            and incoming_github_id is None
+            and (
+                incoming_org_id is None
+                or stale.org_id is None
+                or int(stale.org_id) == incoming_org_id
+            )
+        ):
+            continue
+        suffix = (
+            f"#ghid-{stale.github_id}" if stale.github_id is not None else f"#stale-{stale.id}"
+        )
+        max_prefix = max(1, 255 - len(suffix))
+        stale.full_name = f"{stale.full_name[:max_prefix]}{suffix}"
+        displaced = True
+    if displaced:
+        session.flush()
+
+
+def resolve_repo_for_upsert(
+    session: Session,
+    *,
+    full_name: str,
+    incoming_github_id: int | None,
+    incoming_org_id: int | None,
+) -> Repo | None:
+    """Resolve an existing `Repo` by immutable `github_id` first, then compatible `full_name`.
+
+    Never adopts another tenant's or another GitHub repo's row on a recycled-login `full_name`
+    collision: incompatible colliding rows have their `full_name` displaced (within 255 chars)
+    and flushed so the caller can safely insert a fresh `Repo` row.
+    """
+    if incoming_github_id is not None:
+        by_gh_id = session.scalar(select(Repo).where(Repo.github_id == incoming_github_id))
+        if by_gh_id is not None:
+            if (
+                incoming_org_id is not None
+                and by_gh_id.org_id is not None
+                and int(by_gh_id.org_id) != incoming_org_id
+            ):
+                raise CrossOrgRepoConflictError(
+                    "Repository github_id belongs to a different organization."
+                )
+            return by_gh_id
+
+    name_matches = list(
+        session.scalars(
+            select(Repo)
+            .where(func.lower(Repo.full_name) == full_name.lower())
+            .order_by(Repo.id.asc())
+        ).all()
+    )
+    if not name_matches:
+        return None
+
+    compatible: list[Repo] = []
+    for candidate in name_matches:
+        gh_id_compatible = (
+            candidate.github_id is None
+            or incoming_github_id is None
+            or int(candidate.github_id) == incoming_github_id
+        )
+        org_compatible = (
+            candidate.org_id is None
+            or incoming_org_id is None
+            or int(candidate.org_id) == incoming_org_id
+        )
+        if gh_id_compatible and org_compatible:
+            compatible.append(candidate)
+
+    if compatible:
+        compatible.sort(
+            key=lambda r: (
+                0 if (incoming_org_id is not None and r.org_id == incoming_org_id) else 1,
+                0 if r.full_name == full_name else 1,
+                r.id,
+            )
+        )
+        return compatible[0]
+
+    displace_stale_repo_full_name_collision(
+        session,
+        full_name=full_name,
+        incoming_github_id=incoming_github_id,
+        incoming_org_id=incoming_org_id,
+    )
+    return None
 
 
 def upsert_org_from_installation(
@@ -391,20 +547,51 @@ def upsert_org_from_installation(
     if norm_status not in ("active", "suspended", "uninstalled"):
         norm_status = "active"
     norm_perms = normalize_installation_permissions(permissions)
+    incoming_acct_id = int(github_account_id) if github_account_id is not None else None
+    incoming_inst_id = int(installation_id) if installation_id is not None else None
 
     org: Organization | None = None
-    if installation_id is not None:
-        org = session.scalar(
-            select(Organization).where(Organization.installation_id == int(installation_id))
+    if incoming_inst_id is not None:
+        by_inst = session.scalar(
+            select(Organization).where(Organization.installation_id == incoming_inst_id)
         )
-    if org is None and github_account_id is not None:
+        if by_inst is not None:
+            if (
+                incoming_acct_id is not None
+                and by_inst.github_account_id is not None
+                and int(by_inst.github_account_id) != incoming_acct_id
+            ):
+                raise ValueError(
+                    "GitHub installation_id belongs to a different immutable github_account_id."
+                )
+            org = by_inst
+    if org is None and incoming_acct_id is not None:
         org = session.scalar(
-            select(Organization).where(Organization.github_account_id == int(github_account_id))
+            select(Organization).where(Organization.github_account_id == incoming_acct_id)
         )
     if org is None:
-        org = session.scalar(
+        by_login = session.scalar(
             select(Organization).where(func.lower(Organization.github_login) == clean_login.lower())
         )
+        if by_login is not None:
+            if by_login.github_account_id is None or (
+                incoming_acct_id is not None
+                and int(by_login.github_account_id) == incoming_acct_id
+            ):
+                org = by_login
+            elif incoming_acct_id is not None:
+                # A different immutable GitHub account already owns this login (recycled login):
+                # displace the stale login while preserving the victim org's ID, installation,
+                # repos, memberships, and secrets, then provision a fresh Organization row.
+                _displace_stale_org_login_collision(
+                    session,
+                    github_login=clean_login,
+                    incoming_account_id=incoming_acct_id,
+                )
+            else:
+                raise ValueError(
+                    "Cannot adopt an organization with an immutable github_account_id without a matching ID."
+                )
     if org is None and effective_mode == "self_hosted":
         # Adopt an unlinked placeholder row created during initial /setup before App install.
         placeholders = session.scalars(
@@ -422,10 +609,10 @@ def upsert_org_from_installation(
         is_saas = effective_mode == "saas"
         use_paid_trial = is_saas and effective_billing_enabled
         org = Organization(
-            github_account_id=int(github_account_id) if github_account_id is not None else None,
+            github_account_id=incoming_acct_id,
             github_login=clean_login,
             account_type=norm_type,
-            installation_id=None if norm_status == "uninstalled" else installation_id,
+            installation_id=None if norm_status == "uninstalled" else incoming_inst_id,
             installation_status=norm_status,
             installation_permissions=norm_perms,
             installation_permissions_synced_at=now if norm_perms is not None else None,
@@ -437,11 +624,22 @@ def upsert_org_from_installation(
         )
         session.add(org)
         session.flush()
+        session.info.pop("_is_multi_org_strict", None)
         return org
 
+    if org.github_login != clean_login:
+        owner_acct_id = (
+            incoming_acct_id if incoming_acct_id is not None else org.github_account_id
+        )
+        _displace_stale_org_login_collision(
+            session,
+            github_login=clean_login,
+            incoming_account_id=owner_acct_id,
+            exclude_org_id=org.id,
+        )
     org.github_login = clean_login
-    if github_account_id is not None:
-        org.github_account_id = int(github_account_id)
+    if incoming_acct_id is not None and org.github_account_id is None:
+        org.github_account_id = incoming_acct_id
     org.account_type = norm_type
     org.installation_status = norm_status
     if norm_perms is not None:
@@ -449,9 +647,10 @@ def upsert_org_from_installation(
         org.installation_permissions_synced_at = now
     if norm_status == "uninstalled":
         org.installation_id = None
-    elif installation_id is not None:
-        org.installation_id = int(installation_id)
+    elif incoming_inst_id is not None:
+        org.installation_id = incoming_inst_id
     session.flush()
+    session.info.pop("_is_multi_org_strict", None)
     return org
 
 

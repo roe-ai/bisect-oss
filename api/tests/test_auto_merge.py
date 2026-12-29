@@ -108,3 +108,36 @@ def test_resolve_merge_method() -> None:
         "MERGE",
         "model_recommendation",
     )
+
+
+def test_repo_admins_only_blocks_non_admin_and_allows_admin() -> None:
+    blocked = evaluate_auto_merge(
+        _clean_input(require_admin_author=True, author_is_repo_admin=False)
+    )
+    assert blocked.eligible is False
+    assert "author_not_repo_admin" in blocked.reasons
+
+    allowed = evaluate_auto_merge(
+        _clean_input(require_admin_author=True, author_is_repo_admin=True, pr_author_login="example-dev")
+    )
+    assert allowed.eligible is True
+    assert allowed.reasons == []
+
+    # Bot authors are rejected even if caller erroneously marks author_is_repo_admin=True.
+    bot_blocked = evaluate_auto_merge(
+        _clean_input(require_admin_author=True, author_is_repo_admin=True, pr_author_login="cursor[bot]")
+    )
+    assert bot_blocked.eligible is False
+    assert "author_not_repo_admin" in bot_blocked.reasons
+
+    # Even for a repo admin, other safety invariants (e.g. protected paths, score < 5) still hold.
+    admin_protected = evaluate_auto_merge(
+        _clean_input(
+            require_admin_author=True,
+            author_is_repo_admin=True,
+            changed_files=[".github/workflows/deploy.yml"],
+            has_human_approval=False,
+        )
+    )
+    assert admin_protected.eligible is False
+    assert any(r.startswith("requires_human_approval_for:") for r in admin_protected.reasons)

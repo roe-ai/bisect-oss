@@ -959,6 +959,7 @@ def test_fastapi_endpoints_end_to_end_over_d1_http(monkeypatch: pytest.MonkeyPat
         # 2. /api/auth/me
         me_res = client.get("/api/auth/me", headers=auth_headers)
         assert me_res.status_code == 200, me_res.text
+        assert me_res.headers.get("X-Bisect-Resolved-Org") == str(org_id)
         me_data = me_res.json()
         assert me_data["authenticated"] is True
         assert me_data["user"]["login"] == "alice"
@@ -967,6 +968,7 @@ def test_fastapi_endpoints_end_to_end_over_d1_http(monkeypatch: pytest.MonkeyPat
         # 3. /api/billing/summary
         billing_res = client.get("/api/billing/summary", headers=auth_headers)
         assert billing_res.status_code == 200, billing_res.text
+        assert billing_res.headers.get("X-Bisect-Resolved-Org") == str(org_id)
         billing_data = billing_res.json()
         assert billing_data["plan_tier"] == "team"
         assert billing_data["paid_seats"] == 8
@@ -1025,3 +1027,606 @@ def test_d1_compacts_excess_bound_parameters_below_100_cap() -> None:
         assert all(len(r["body"]["params"]) <= 90 for r in query_reqs)
     finally:
         transport.shutdown()
+
+
+def test_execute_read_batch_single_rtt_and_bot_run_scalar_sync() -> None:
+    from roe_bisect.d1_dialect import execute_read_batch
+
+    transport = MockD1BridgeTransport(required_secret="batch-sec")
+    try:
+        # Verify fresh D1Cursor initializes all PEP 249 attributes before execute().
+        raw_conn = d1_dialect.connect("http://:batch-sec@d1.bisect.internal/query", transport=transport)
+        with raw_conn.cursor() as fresh_cur:
+            assert fresh_cur.arraysize == 1
+            assert fresh_cur.description is None
+            assert fresh_cur.rowcount == -1
+            assert fresh_cur.lastrowid is None
+            assert fresh_cur.fetchone() is None
+        raw_conn.close()
+
+        engine = _make_d1_engine(transport, "d1+http://:batch-sec@d1.bisect.internal/query")
+        now = datetime.now(UTC)
+        with Session(engine) as db:
+            org = Organization(github_login="batch-org", installation_id=777, installation_status="active")
+            db.add(org)
+            db.flush()
+            repo = Repo(org_id=org.id, full_name="batch-org/demo", name="demo")
+            db.add(repo)
+            db.flush()
+            run = BotReviewRun(
+                source="bisect",
+                external_id="batch-run-1",
+                repo_id=repo.id,
+                pr_number=101,
+                pr_author_login="alice",
+                status="completed",
+                backend="agy",
+                model="gemini-4-neon-medium",
+                thinking_level="medium",
+                cost_usd=1.25,
+                trace_json={
+                    "billing_mode": "agy_org",
+                    "cli_weekly_usage_pct": 0.42,
+                    "cli_5h_usage_pct": 1.15,
+                    "cli_usage_method": "measured_isolated",
+                    "fallback_from_backend": "agy",
+                    "fallback_reason": "rate_limit",
+                    "effort_reason": "medium diff",
+                    "local_prereview_id": 55,
+                    "local_prereview_by": "alice",
+                },
+                started_at=now,
+                completed_at=now,
+            )
+            db.add(run)
+            db.commit()
+            run_id = run.id
+            repo_id = repo.id
+
+        # Verify ORM before_insert synced all 9 promoted scalar columns, and execute_read_batch
+        # executes 4 heterogeneous queries in exactly ONE POST /batch HTTP round-trip!
+        transport.requests.clear()
+        with Session(engine) as db:
+            res_runs, res_count, res_in, res_empty = execute_read_batch(
+                db,
+                [
+                    select(BotReviewRun).where(BotReviewRun.id == run_id),
+                    select(func.count(BotReviewRun.id)).where(BotReviewRun.repo_id == repo_id),
+                    select(
+                        BotReviewRun.id,
+                        BotReviewRun.billing_mode,
+                        BotReviewRun.cli_weekly_usage_pct,
+                        BotReviewRun.local_prereview_id,
+                    ).where(BotReviewRun.repo_id.in_([repo_id, repo_id + 999])),
+                    select(PullRequest.id).where(PullRequest.repo_id == repo_id),
+                ],
+            )
+            loaded_run = res_runs.scalars().one()
+            assert loaded_run.billing_mode == "agy_org"
+            assert loaded_run.cli_weekly_usage_pct == pytest.approx(0.42)
+            assert loaded_run.cli_5h_usage_pct == pytest.approx(1.15)
+            assert loaded_run.cli_usage_method == "measured_isolated"
+            assert loaded_run.fallback_from_backend == "agy"
+            assert loaded_run.fallback_reason == "rate_limit"
+            assert loaded_run.effort_reason == "medium diff"
+            assert loaded_run.local_prereview_id == 55
+            assert loaded_run.local_prereview_by == "alice"
+            assert isinstance(loaded_run.started_at, datetime)
+            assert isinstance(loaded_run.trace_json, dict)
+            assert res_count.scalar_one() == 1
+            assert res_in.all() == [(run_id, "agy_org", pytest.approx(0.42), 55)]
+            assert res_empty.all() == []
+
+        assert len(transport.requests) == 1
+        assert transport.requests[0]["path"].endswith("/batch")
+        assert len(transport.requests[0]["body"]["statements"]) == 4
+
+        # Verify ORM before_update keeps promoted scalar columns synced when trace_json changes.
+        with Session(engine) as db:
+            r_obj = db.get(BotReviewRun, run_id)
+            assert r_obj is not None
+            r_obj.trace_json = {"billing_mode": "api_payg", "effort_reason": "updated"}
+            db.commit()
+        with Session(engine) as db:
+            refreshed = db.get(BotReviewRun, run_id)
+            assert refreshed is not None
+            assert refreshed.billing_mode == "api_payg"
+            assert refreshed.effort_reason == "updated"
+            assert refreshed.cli_weekly_usage_pct is None
+            assert refreshed.local_prereview_id is None
+
+        # Verify transparent fallback on local SQLite.
+        local_eng = create_engine("sqlite+pysqlite:///:memory:")
+        Base.metadata.create_all(local_eng)
+        with Session(local_eng) as local_db:
+            r1, r2 = execute_read_batch(
+                local_db,
+                [select(func.count(Repo.id)), select(Organization.id)],
+            )
+            assert r1.scalar_one() == 0
+            assert r2.all() == []
+        local_eng.dispose()
+    finally:
+        transport.shutdown()
+
+
+def test_d1_auth_and_settings_caches_invalidate_on_orm_writes() -> None:
+    from roe_bisect.backend_settings import (
+        clear_backend_settings_cache,
+        resolve_models,
+        save_model_overrides,
+    )
+    from roe_bisect.github_app import clear_github_app_auth_cache, resolve_github_app_slug
+    from roe_bisect.models import PlatformGitHubApp
+    from roe_bisect.server.auth import clear_org_role_cache
+
+    transport = MockD1BridgeTransport(required_secret="cache-sec")
+    clear_github_app_auth_cache()
+    clear_backend_settings_cache()
+    clear_org_role_cache()
+    try:
+        engine = _make_d1_engine(transport, "d1+http://:cache-sec@d1.bisect.internal/query")
+        settings = Settings(_env_file=None, deployment_mode="saas", backend="gemini-api")
+        with Session(engine) as db:
+            org = Organization(github_login="cache-org", installation_id=888, installation_status="active")
+            db.add(org)
+            db.add(
+                PlatformGitHubApp(
+                    id=1,
+                    app_id=12345,
+                    app_slug="bisect-cached-app",
+                    client_id="Iv1.test",
+                    client_secret_ciphertext="enc",
+                    pem_ciphertext="enc",
+                    webhook_secret_ciphertext="enc",
+                )
+            )
+            db.commit()
+            org_id = org.id
+
+        # 1. PlatformGitHubApp slug resolves in 1 query on miss, 0 queries on hit, invalidates on update.
+        transport.requests.clear()
+        with Session(engine) as db:
+            assert resolve_github_app_slug(settings, db=db) == "bisect-cached-app"
+        assert len(transport.requests) == 1
+        with Session(engine) as db:
+            assert resolve_github_app_slug(settings, db=db) == "bisect-cached-app"
+        assert len(transport.requests) == 1  # cache hit!
+        with Session(engine) as db:
+            row = db.get(PlatformGitHubApp, 1)
+            assert row is not None
+            row.app_slug = "bisect-renamed-app"
+            db.commit()
+        with Session(engine) as db:
+            assert resolve_github_app_slug(settings, db=db) == "bisect-renamed-app"
+
+        # 2. Backend settings cache loads in 1 batched D1 RTT, hits in 0 RTTs, and invalidates on write.
+        transport.requests.clear()
+        with Session(engine) as db:
+            rev_model, _ = resolve_models(db, settings, org_id=org_id)
+            assert rev_model == settings.review_model
+        assert len(transport.requests) == 1
+        assert transport.requests[0]["path"].endswith("/batch")
+        with Session(engine) as db:
+            assert resolve_models(db, settings, org_id=org_id)[0] == settings.review_model
+        assert len(transport.requests) == 1  # 0 extra D1 RTTs!
+
+        with Session(engine) as db:
+            save_model_overrides(
+                db, review_model="gemini-2.5-pro", actor="alice", org_id=org_id
+            )
+            db.commit()
+        after_write_count = len(transport.requests)
+        with Session(engine) as db:
+            assert resolve_models(db, settings, org_id=org_id)[0] == "gemini-2.5-pro"
+        assert len(transport.requests) == after_write_count + 1  # invalidated and reloaded in 1 batch
+    finally:
+        clear_github_app_auth_cache()
+        clear_backend_settings_cache()
+        clear_org_role_cache()
+        transport.shutdown()
+
+
+def test_round2_d1_batching_server_timing_repo_cache_and_sql_agg_parity() -> None:
+    """Verify Round 2 RTT caps, Server-Timing telemetry, inbox D1 cache, repo cache, and TZ parity."""
+    from datetime import UTC, datetime, timedelta
+    from urllib.parse import quote
+
+    from fastapi.testclient import TestClient
+
+    from roe_bisect.backend_settings import clear_backend_settings_cache, resolve_usage_context
+    from roe_bisect.db import get_db
+    from roe_bisect.models import BotFinding, GitHubUser, KbSnapshot, PullRequest
+    from roe_bisect.pulls_inbox import clear_inbox_facets_cache
+    from roe_bisect.server.analytics import (
+        AnalyticsFilters,
+        clear_analytics_repo_cache,
+        get_analytics_overview,
+        get_cached_org_repo_map,
+    )
+    from roe_bisect.server.app import _clear_watermark_cache, create_app
+
+    transport = MockD1BridgeTransport(required_secret="r2-sec")
+    clear_backend_settings_cache()
+    clear_inbox_facets_cache()
+    clear_analytics_repo_cache()
+    _clear_watermark_cache()
+
+    now = datetime.now(UTC)
+    try:
+        engine = _make_d1_engine(transport, "d1+http://:r2-sec@d1.bisect.internal/query")
+        SL = sessionmaker(bind=engine)
+        with SL() as db:
+            org = Organization(
+                github_login="r2-org",
+                github_account_id=42,
+                installation_id=420,
+                installation_status="active",
+            )
+            db.add(org)
+            db.flush()
+            org_id = org.id
+
+            # >25 repos exercises `_should_use_repo_subquery` paths across overview/users/usage.
+            repos: list[Repo] = []
+            for i in range(30):
+                r = Repo(
+                    org_id=org_id,
+                    name=f"svc-{i}",
+                    full_name=f"r2-org/svc-{i}",
+                    default_branch="main",
+                    reviews_enabled=True,
+                    kb_enabled=True,
+                )
+                db.add(r)
+                repos.append(r)
+            for u_i in range(4):
+                db.add(
+                    GitHubUser(
+                        github_id=5000 + u_i,
+                        login=f"eng{u_i}",
+                        is_org_member=True,
+                        org_role="admin" if u_i == 0 else "member",
+                    )
+                )
+            db.flush()
+
+            # Seed open PRs + merged PRs across current 30d and prior 30d windows.
+            prs: list[PullRequest] = []
+            for p_i in range(40):
+                repo = repos[p_i % 30]
+                is_open = p_i < 8
+                days_ago = (p_i % 15) + 1 if p_i < 28 else 35 + (p_i % 15)
+                dt = now - timedelta(days=days_ago, hours=p_i % 6)
+                pr = PullRequest(
+                    repo_id=repo.id,
+                    number=p_i + 1,
+                    title=f"Feature {p_i}",
+                    author_login=f"eng{p_i % 4}",
+                    state="OPEN" if is_open else "MERGED",
+                    base_ref="main",
+                    head_ref=f"feat-{p_i}",
+                    head_sha=f"deadbeef{p_i:04x}",
+                    url=f"https://github.com/{repo.full_name}/pull/{p_i + 1}",
+                    created_at_github=dt - timedelta(hours=2),
+                    updated_at_github=dt,
+                    merged_at=None if is_open else dt,
+                    merge_time_seconds=None if is_open else 7200,
+                )
+                db.add(pr)
+                prs.append(pr)
+            db.flush()
+
+            runs: list[BotReviewRun] = []
+            for idx, pr in enumerate(prs):
+                src = "greptile" if idx % 4 == 0 else "bisect"
+                backend = "agy" if (src == "bisect" and idx % 3 == 0) else "gemini-api"
+                bmode = "agy_plan" if backend == "agy" else "api_payg"
+                run = BotReviewRun(
+                    source=src,
+                    backend=backend,
+                    repo_id=pr.repo_id,
+                    pull_request_id=pr.id,
+                    pr_number=pr.number,
+                    pr_author_login=pr.author_login,
+                    triggered_by=f"eng{(idx + 1) % 4}" if idx % 3 == 0 else None,
+                    round_number=1 if idx % 2 == 0 else 2,
+                    head_sha=pr.head_sha,
+                    status="completed",
+                    confidence_score=5 if idx % 2 == 0 else 4,
+                    model="gemini-4-neon",
+                    thinking_level="medium",
+                    turns_used=3,
+                    prompt_tokens=60_000,
+                    cached_tokens=30_000,
+                    output_tokens=1_000,
+                    thinking_tokens=400,
+                    cost_usd=0.25,
+                    latency_ms=12_000,
+                    started_at=pr.updated_at_github,
+                    completed_at=pr.updated_at_github,
+                    billing_mode=bmode,
+                    cli_weekly_usage_pct=0.2 if backend == "agy" else None,
+                    cli_5h_usage_pct=0.8 if backend == "agy" else None,
+                    cli_usage_method="calibrated" if backend == "agy" else None,
+                )
+                db.add(run)
+                runs.append(run)
+            db.flush()
+
+            for idx, run in enumerate(runs):
+                db.add(
+                    BotFinding(
+                        source=run.source,
+                        run_id=run.id,
+                        repo_id=run.repo_id,
+                        pr_number=run.pr_number,
+                        pr_author_login=run.pr_author_login,
+                        fingerprint=f"r2-fp-{idx}",
+                        severity="P1" if idx % 2 == 0 else "P2",
+                        is_security=(idx % 5 == 0),
+                        status="addressed" if idx % 2 == 0 else "open",
+                        upvotes=3 if idx < 5 else 0,
+                        title=f"Bug #{idx}",
+                        body="Details",
+                        url=f"https://github.com/r2-org/svc/pull/{run.pr_number}#f{idx}",
+                        created_at_github=run.started_at,
+                    )
+                )
+
+            db.add(
+                KbSnapshot(
+                    repo_id=repos[0].id,
+                    version_id="v1",
+                    commit_sha="abc1234",
+                    is_current=True,
+                    prompt_tokens=10_000,
+                    cached_tokens=2_000,
+                    output_tokens=500,
+                    thinking_tokens=0,
+                    cost_usd=0.05,
+                    created_at=now - timedelta(days=2),
+                )
+            )
+            db.commit()
+
+        settings = Settings(
+            _env_file=None,
+            database_url="d1+http://:r2-sec@d1.bisect.internal/query",
+            deployment_mode="saas",
+            auth_enabled=False,
+        )
+
+        # 1. Org repo cache hits in 0 extra RTTs on D1 and invalidates immediately on ORM insert.
+        transport.requests.clear()
+        with SL() as db:
+            m1 = get_cached_org_repo_map(db, org_id=org_id, strict_multi_org=True)
+            assert len(m1) == 30
+        assert len(transport.requests) == 1
+        with SL() as db:
+            m2 = get_cached_org_repo_map(db, org_id=org_id, strict_multi_org=True)
+            assert len(m2) == 30
+        assert len(transport.requests) == 1  # 0 RTTs on cache hit!
+        with SL() as db:
+            db.add(
+                Repo(
+                    org_id=org_id,
+                    name="svc-extra",
+                    full_name="r2-org/svc-extra",
+                    default_branch="main",
+                )
+            )
+            db.commit()
+        with SL() as db:
+            m3 = get_cached_org_repo_map(db, org_id=org_id, strict_multi_org=True)
+            assert len(m3) == 31
+
+        # 2. Pre-warm org config & cli calibration caches (matching warm production container).
+        with SL() as db:
+            resolve_usage_context(db, settings, org_id=org_id)
+
+        app = create_app(settings)
+
+        def _override_db():
+            with SL() as s:
+                yield s
+
+        app.dependency_overrides[get_db] = _override_db
+        client = TestClient(app)
+
+        # 3. Cold /api/pulls/inbox?include_recent_runs=true collapses into <=4 RTTs (1 org lookup
+        #    because auth_enabled=False + 1 watermark + 2 batches) and warm repeat hits cache (1 RTT).
+        start_n = len(transport.requests)
+        res_inbox = client.get(
+            "/api/pulls/inbox?state=open&page=1&page_size=20&include_recent_runs=true",
+            headers={"X-Bisect-Org": str(org_id)},
+        )
+        assert res_inbox.status_code == 200
+        inbox_cold_rtts = len(transport.requests) - start_n
+        assert inbox_cold_rtts <= 4
+        assert "total;dur=" in res_inbox.headers.get("Server-Timing", "")
+        assert "rtts;desc=" in res_inbox.headers.get("Server-Timing", "")
+        body_inbox = res_inbox.json()
+        assert body_inbox["total"] == 8
+        assert len(body_inbox["items"]) == 8
+        assert len(body_inbox["recent_runs"]) == 12
+        assert body_inbox["runs_total"] == 40
+
+        start_n = len(transport.requests)
+        res_inbox_warm = client.get(
+            "/api/pulls/inbox?state=open&page=1&page_size=20&include_recent_runs=true",
+            headers={"X-Bisect-Org": str(org_id)},
+        )
+        assert res_inbox_warm.status_code == 200
+        # Only the uncached auth_enabled=False Organization lookup runs (0 inbox queries!).
+        assert len(transport.requests) - start_n == 1
+
+        # 4. Analytics overview, users, and usage stay within strict RTT caps & emit Server-Timing.
+        s_iso = quote((now - timedelta(days=30)).isoformat())
+        e_iso = quote(now.isoformat())
+
+        start_n = len(transport.requests)
+        res_ov = client.get(
+            f"/api/analytics/overview?start_time={s_iso}&end_time={e_iso}&time_zone=America/New_York",
+            headers={"X-Bisect-Org": str(org_id)},
+        )
+        assert res_ov.status_code == 200
+        # 1 org lookup + 1 watermark + 1 main batch + 1 top-PR meta batch <= 4 RTTs
+        assert len(transport.requests) - start_n <= 4
+        ov_data = res_ov.json()
+        assert ov_data["summary"]["merged_prs_all"] > 0
+        assert ov_data["summary"]["merged_prs_all_delta_pct"] is not None
+        assert ov_data["summary"]["bugs_caught"] > 0
+        assert ov_data["summary"]["bugs_caught_delta_pct"] is not None
+        assert len(ov_data["leaderboards"]["most_upvoted_comments"]) > 0
+
+        # Verify SQL-aggregated whole-hour TZ path matches half-hour TZ (`Asia/Kolkata`) fallback totals.
+        with SL() as db:
+            ov_utc = get_analytics_overview(
+                db,
+                AnalyticsFilters(
+                    start_time=now - timedelta(days=30),
+                    end_time=now,
+                    time_zone="UTC",
+                    org_id=org_id,
+                    strict_multi_org=True,
+                ),
+            )
+            ov_ist = get_analytics_overview(
+                db,
+                AnalyticsFilters(
+                    start_time=now - timedelta(days=30),
+                    end_time=now,
+                    time_zone="Asia/Kolkata",
+                    org_id=org_id,
+                    strict_multi_org=True,
+                ),
+            )
+            assert ov_utc["summary"] == ov_ist["summary"]
+            assert ov_utc["feedback"] == ov_ist["feedback"]
+            assert (
+                ov_utc["leaderboards"]["most_upvoted_comments"]
+                == ov_ist["leaderboards"]["most_upvoted_comments"]
+            )
+
+        start_n = len(transport.requests)
+        res_users = client.get(
+            f"/api/analytics/users?start_time={s_iso}&end_time={e_iso}&time_zone=America/New_York",
+            headers={"X-Bisect-Org": str(org_id)},
+        )
+        assert res_users.status_code == 200
+        # 1 org lookup + 1 single users batch (watermark cached!) = 2 RTTs total!
+        assert len(transport.requests) - start_n <= 2
+        users_data = res_users.json()
+        assert users_data["total"] == 4
+        assert any(u["bot_runs_on_authored_prs"] > 0 for u in users_data["items"])
+        assert any((u["cost_usd"] or 0) > 0 for u in users_data["items"])
+
+        start_n = len(transport.requests)
+        res_usage = client.get(
+            f"/api/analytics/usage?start_time={s_iso}&end_time={e_iso}&time_zone=America/New_York",
+            headers={"X-Bisect-Org": str(org_id)},
+        )
+        assert res_usage.status_code == 200
+        # 1 org lookup + 1 merged Batch 1 (with budget + kb schedule + earliest KB) + 1 merged Batch 2 <= 3 RTTs!
+        assert len(transport.requests) - start_n <= 3
+        usage_data = res_usage.json()
+        assert usage_data["totals"]["bisect_runs"] > 0
+        assert usage_data["totals"]["findings_count"] > 0
+        assert usage_data["budget"]["mtd_kb_usd"] >= 0.0
+        assert len(usage_data["kb"]["schedule"]["indexed_repos"]) == 1
+    finally:
+        clear_backend_settings_cache()
+        clear_inbox_facets_cache()
+        clear_analytics_repo_cache()
+        _clear_watermark_cache()
+        transport.shutdown()
+
+
+def test_auth_proactive_background_refresh_respects_ttl_and_invalidation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify 40-60s background SWR refresh keeps <=60s revocation ceiling & respects invalidation."""
+    import threading
+    import time as time_mod
+
+    from roe_bisect.server import auth as auth_mod
+
+    auth_mod.clear_org_role_cache()
+    try:
+        settings = Settings(
+            _env_file=None,
+            deployment_mode="self_hosted",
+            github_org="acme",
+            github_token="ghp_test_token",
+        )
+        base_user = {"login": "alice", "org": "acme", "role": "member"}
+
+        # 1. Entry with 10s left (age 50s inside 60s TTL) returns cached role immediately AND
+        #    triggers a single-flight background refresh that updates the cached role to 'admin'.
+        bg_done = threading.Event()
+        live_calls: list[str] = []
+
+        def _live_admin(*_a: Any, **_kw: Any) -> tuple[bool, str | None]:
+            live_calls.append("admin")
+            bg_done.set()
+            return (True, "admin")
+
+        monkeypatch.setattr(auth_mod, "check_org_membership_role_for_org", _live_admin)
+        key = ("acme", "alice", "")
+        with auth_mod._org_role_cache_lock:
+            auth_mod._org_role_cache[key] = (time_mod.monotonic() + 10.0, True, "member", False)
+
+        eff = auth_mod.resolve_effective_org_user(settings, base_user, use_cache=True)
+        assert eff is not None
+        assert eff["role"] == "member"  # immediate non-blocking return of still-valid cached entry
+        assert bg_done.wait(timeout=2.0)
+        # Wait briefly for thread to store refreshed entry.
+        deadline = time_mod.monotonic() + 1.0
+        while time_mod.monotonic() < deadline:
+            with auth_mod._org_role_cache_lock:
+                cur = auth_mod._org_role_cache.get(key)
+            if cur is not None and cur[2] == "admin":
+                break
+            time_mod.sleep(0.01)
+        eff2 = auth_mod.resolve_effective_org_user(settings, base_user, use_cache=True)
+        assert eff2 is not None and eff2["role"] == "admin"
+
+        # 2. Expired entry (>60s) NEVER serves stale and blocks synchronously for live revocation.
+        monkeypatch.setattr(
+            auth_mod,
+            "check_org_membership_role_for_org",
+            lambda *_a, **_kw: (False, None),
+        )
+        with auth_mod._org_role_cache_lock:
+            auth_mod._org_role_cache[key] = (time_mod.monotonic() - 1.0, True, "admin", False)
+        revoked = auth_mod.resolve_effective_org_user(settings, base_user, use_cache=True)
+        assert revoked is None
+
+        # 3. In-flight background refresh is discarded if invalidate_org_role_cache() runs mid-flight.
+        started = threading.Event()
+        release = threading.Event()
+
+        def _slow_live(*_a: Any, **_kw: Any) -> tuple[bool, str | None]:
+            started.set()
+            release.wait(timeout=2.0)
+            return (True, "admin")
+
+        monkeypatch.setattr(auth_mod, "check_org_membership_role_for_org", _slow_live)
+        with auth_mod._org_role_cache_lock:
+            auth_mod._org_role_cache[key] = (time_mod.monotonic() + 5.0, True, "member", False)
+        eff3 = auth_mod.resolve_effective_org_user(settings, base_user, use_cache=True)
+        assert eff3 is not None and eff3["role"] == "member"
+        assert started.wait(timeout=2.0)
+        auth_mod.invalidate_org_role_cache("acme", "alice")
+        release.set()
+        deadline = time_mod.monotonic() + 1.0
+        while time_mod.monotonic() < deadline:
+            with auth_mod._org_role_cache_lock:
+                if key not in auth_mod._org_role_refreshing:
+                    break
+            time_mod.sleep(0.01)
+        with auth_mod._org_role_cache_lock:
+            assert key not in auth_mod._org_role_cache  # stale refresh result discarded!
+    finally:
+        auth_mod.clear_org_role_cache()

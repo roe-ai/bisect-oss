@@ -609,4 +609,109 @@ describe("queue-consumer & container helpers", () => {
     expect(traversalMsg.ack).toHaveBeenCalledTimes(1);
     expect(traversalMsg.retry).not.toHaveBeenCalled();
   });
+
+  it("destroys a geo-blocked container and immediately spills over to the next slot on recycle_container", async () => {
+    const events: string[] = [];
+    const destroyedSlots: string[] = [];
+    const slotFetches: Record<string, () => Promise<Response>> = {
+      "worker-1": async () =>
+        new Response(
+          [
+            JSON.stringify({ type: "started", job_type: "review", job_id: 1 }),
+            JSON.stringify({
+              type: "result",
+              status: "requeued",
+              job_type: "review",
+              job_id: 1,
+              recycle_container: true,
+              recycle_reason: "location_unsupported",
+            }),
+          ].join("\n") + "\n",
+          { status: 200, headers: { "Content-Type": "application/x-ndjson" } },
+        ),
+      "worker-2": async () =>
+        new Response(
+          [
+            JSON.stringify({ type: "started", job_type: "review", job_id: 1 }),
+            JSON.stringify({
+              type: "result",
+              status: "completed",
+              job_type: "review",
+              job_id: 1,
+            }),
+          ].join("\n") + "\n",
+          { status: 200, headers: { "Content-Type": "application/x-ndjson" } },
+        ),
+    };
+
+    const env = {
+      BISECT_INTERNAL_DISPATCH_SECRET: "internal-secret",
+      CONTAINER_POOL_SIZE: "4",
+      SAAS_MAX_CONCURRENT_JOBS_PER_ORG: "8",
+      JOB_QUEUE: { send: vi.fn(), sendBatch: vi.fn() },
+      ORG_COORDINATOR: {
+        getByName: vi.fn(() => ({
+          fetch: vi.fn(async () => Response.json({ acquired: true, released: true })),
+        })),
+      },
+      BISECT_API_CONTAINER: {
+        getByName: vi.fn((slot: string) => ({
+          fetch: vi.fn(async () => {
+            events.push(`fetch:${slot}`);
+            return await (slotFetches[slot]?.() ?? Response.json({ status: "failed" }));
+          }),
+          destroy: vi.fn(async () => {
+            destroyedSlots.push(slot);
+            events.push(`destroy:${slot}`);
+          }),
+        })),
+      },
+    } as unknown as BisectCloudEnv;
+
+    const msg = makeMessage({
+      type: "run_job",
+      jobType: "review",
+      jobId: 1,
+      orgId: 10,
+      enqueuedAt: "2026-12-21T16:00:00.000Z",
+    });
+    await handleQueueBatch(makeBatch([msg]), env);
+
+    expect(msg.ack).toHaveBeenCalledTimes(1);
+    expect(msg.retry).not.toHaveBeenCalled();
+    expect(destroyedSlots).toEqual(["worker-1"]);
+    expect(events).toEqual(["fetch:worker-1", "destroy:worker-1", "fetch:worker-2"]);
+
+    // When both candidate slots are geo-blocked, both are destroyed and the message retries fast (2s).
+    const bothDestroyed: string[] = [];
+    const envBothBlocked = {
+      ...env,
+      BISECT_API_CONTAINER: {
+        getByName: vi.fn((slot: string) => ({
+          fetch: vi.fn(async () =>
+            Response.json({
+              status: "requeued",
+              recycle_container: true,
+              recycle_reason: "location_unsupported",
+            }),
+          ),
+          destroy: vi.fn(async () => {
+            bothDestroyed.push(slot);
+          }),
+        })),
+      },
+    } as unknown as BisectCloudEnv;
+
+    const msgBoth = makeMessage({
+      type: "run_job",
+      jobType: "review",
+      jobId: 2,
+      orgId: 10,
+      enqueuedAt: "2026-12-21T16:00:00.000Z",
+    });
+    await handleQueueBatch(makeBatch([msgBoth]), envBothBlocked);
+    expect(bothDestroyed).toEqual(["worker-2", "worker-3"]);
+    expect(msgBoth.ack).not.toHaveBeenCalled();
+    expect(msgBoth.retry).toHaveBeenCalledWith({ delaySeconds: 2 });
+  });
 });

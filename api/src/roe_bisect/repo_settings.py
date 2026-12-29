@@ -16,6 +16,7 @@ VALID_TRIGGER_MODES = frozenset({"mention", "push"})
 VALID_THINKING_LEVELS = frozenset({"auto", "low", "medium", "high", "xhigh"})
 VALID_MERGE_METHODS = frozenset({"AUTO", "SQUASH", "MERGE", "REBASE"})
 VALID_AUDIT_CADENCES = frozenset({"off", "daily", "weekly"})
+VALID_DEEP_AUDIT_MODES = frozenset({"off", "surface_delta", "weekly_full"})
 VALID_AUTOFIX_MODES = frozenset({"off", "manual", "auto"})
 VALID_STRICTNESS_LEVELS = frozenset({"low", "medium", "high"})
 VALID_SWARM_MODES = frozenset({"off", "auto", "always"})
@@ -37,9 +38,12 @@ BOOL_FIELDS = frozenset(
         "reviews_enabled",
         "review_drafts",
         "auto_merge_enabled",
+        "auto_approve_on_5",
+        "auto_approve_admins_only",
         "ci_forensics_enabled",
         "runtime_verify_enabled",
         "auto_request_reviewers",
+        "security_sandbox_verify",
     }
 )
 LIST_FIELDS = frozenset(
@@ -55,6 +59,8 @@ REPO_SETTING_FIELDS: tuple[str, ...] = (
     "kb_enabled",
     "kb_tier",
     "security_audit_cadence",
+    "security_deep_audit_mode",
+    "security_sandbox_verify",
     "test_audit_cadence",
     "security_autofix_mode",
     "test_autofix_mode",
@@ -67,6 +73,8 @@ REPO_SETTING_FIELDS: tuple[str, ...] = (
     "summary_settings",
     "routing_rules",
     "auto_merge_enabled",
+    "auto_approve_on_5",
+    "auto_approve_admins_only",
     "auto_merge_max_impact",
     "auto_merge_branches",
     "ci_forensics_enabled",
@@ -80,7 +88,7 @@ REPO_SETTING_FIELDS: tuple[str, ...] = (
     "require_human_paths",
 )
 GITHUB_GATE_SETTING_FIELDS: frozenset[str] = frozenset(
-    {"reviews_enabled", "trigger_mode", "auto_merge_enabled"}
+    {"reviews_enabled", "trigger_mode", "auto_merge_enabled", "auto_approve_on_5"}
 )
 
 
@@ -92,12 +100,20 @@ def normalize_trigger_mode(raw: object) -> str:
 
 
 def is_repo_strict_5_gated(
-    *, reviews_enabled: bool, trigger_mode: str, auto_merge_enabled: bool
+    *,
+    reviews_enabled: bool,
+    trigger_mode: str,
+    auto_merge_enabled: bool,
+    auto_approve_on_5: bool = False,
 ) -> bool:
     """Return True when a repo requires a strict 5/5 Bisect check before merging."""
     return bool(
         reviews_enabled
-        and (normalize_trigger_mode(trigger_mode) == "push" or auto_merge_enabled)
+        and (
+            normalize_trigger_mode(trigger_mode) == "push"
+            or auto_merge_enabled
+            or auto_approve_on_5
+        )
     )
 
 
@@ -179,6 +195,8 @@ def default_repo_template(
         "kb_enabled": False,
         "kb_tier": "standard",
         "security_audit_cadence": "off",
+        "security_deep_audit_mode": "off",
+        "security_sandbox_verify": False,
         "test_audit_cadence": "off",
         "security_autofix_mode": "manual",
         "test_autofix_mode": "manual",
@@ -191,6 +209,8 @@ def default_repo_template(
         "summary_settings": dict(DEFAULT_SUMMARY_SETTINGS),
         "routing_rules": [],
         "auto_merge_enabled": False,
+        "auto_approve_on_5": False,
+        "auto_approve_admins_only": False,
         "auto_merge_max_impact": "critical",
         "auto_merge_branches": [],
         "ci_forensics_enabled": False,
@@ -216,7 +236,9 @@ def repo_defaults_to_model_kwargs(template: dict[str, Any]) -> dict[str, Any]:
         else:
             kwargs[k] = v
     kwargs["trigger_mode"] = normalize_trigger_mode(kwargs.get("trigger_mode"))
-    kwargs["auto_approve_on_5"] = bool(kwargs.get("auto_merge_enabled", False))
+    kwargs["auto_approve_on_5"] = bool(
+        kwargs.get("auto_approve_on_5", False) or kwargs.get("auto_merge_enabled", False)
+    )
     return kwargs
 
 
@@ -234,6 +256,10 @@ def sanitize_repo_settings_updates(updates: dict[str, Any]) -> dict[str, Any]:
         elif key in ("security_audit_cadence", "test_audit_cadence") and isinstance(value, str):
             lower = value.strip().lower()
             if lower in VALID_AUDIT_CADENCES:
+                cleaned[key] = lower
+        elif key == "security_deep_audit_mode" and isinstance(value, str):
+            lower = value.strip().lower()
+            if lower in VALID_DEEP_AUDIT_MODES:
                 cleaned[key] = lower
         elif key in ("security_autofix_mode", "test_autofix_mode") and isinstance(value, str):
             lower = value.strip().lower()
@@ -316,6 +342,8 @@ def load_repo_defaults(
             if raw.get("trigger_mode") == "opened":
                 raw["trigger_mode"] = "push"
             base.update(sanitize_repo_settings_updates(raw))
+            if base.get("auto_merge_enabled"):
+                base["auto_approve_on_5"] = True
             return base
         if not allow_app_fallback:
             return base
@@ -326,6 +354,8 @@ def load_repo_defaults(
             if raw.get("trigger_mode") == "opened":
                 raw["trigger_mode"] = "push"
             base.update(sanitize_repo_settings_updates(raw))
+            if base.get("auto_merge_enabled"):
+                base["auto_approve_on_5"] = True
     return base
 
 
@@ -346,7 +376,14 @@ def save_repo_defaults(
         org_id=org_id,
         allow_app_fallback=allow_app_fallback,
     )
-    merged = {**before, **sanitize_repo_settings_updates(updates)}
+    cleaned = sanitize_repo_settings_updates(updates)
+    merged = {**before, **cleaned}
+    if cleaned.get("auto_merge_enabled") is True:
+        merged["auto_approve_on_5"] = True
+    elif cleaned.get("auto_approve_on_5") is False and "auto_merge_enabled" not in cleaned:
+        merged["auto_merge_enabled"] = False
+    elif merged.get("auto_merge_enabled"):
+        merged["auto_approve_on_5"] = True
     if not allow_app_fallback:
         if org_id is None:
             raise ValueError("An active organization is required to save repository defaults.")
@@ -458,6 +495,10 @@ def snapshot_repo_settings(repo: Repo) -> dict[str, Any]:
         "kb_enabled": bool(repo.kb_enabled),
         "kb_tier": normalize_tier(repo.kb_tier),
         "security_audit_cadence": str(repo.security_audit_cadence or "off"),
+        "security_deep_audit_mode": str(
+            getattr(repo, "security_deep_audit_mode", None) or "off"
+        ),
+        "security_sandbox_verify": bool(getattr(repo, "security_sandbox_verify", False)),
         "test_audit_cadence": str(repo.test_audit_cadence or "off"),
         "security_autofix_mode": str(repo.security_autofix_mode or "manual"),
         "test_autofix_mode": str(repo.test_autofix_mode or "manual"),
@@ -470,9 +511,14 @@ def snapshot_repo_settings(repo: Repo) -> dict[str, Any]:
         "summary_settings": sanitize_summary_settings(getattr(repo, "summary_settings", None)),
         "routing_rules": sanitize_routing_rules(getattr(repo, "routing_rules", None)),
         "auto_merge_enabled": bool(repo.auto_merge_enabled),
+        "auto_approve_on_5": bool(repo.auto_approve_on_5),
+        "auto_approve_admins_only": bool(getattr(repo, "auto_approve_admins_only", False)),
         "auto_merge_max_impact": str(getattr(repo, "auto_merge_max_impact", None) or "critical"),
         "auto_merge_branches": list(getattr(repo, "auto_merge_branches", None) or []),
         "ci_forensics_enabled": bool(getattr(repo, "ci_forensics_enabled", False)),
+        "runtime_verify_enabled": bool(getattr(repo, "runtime_verify_enabled", False)),
+        "preview_smoke_hosts": list(getattr(repo, "preview_smoke_hosts", None) or []),
+        "auto_request_reviewers": bool(getattr(repo, "auto_request_reviewers", False)),
         "merge_method": str(repo.merge_method),
         "excluded_authors": list(repo.excluded_authors or []),
         "auto_merge_opt_in_label": repo.auto_merge_opt_in_label,
@@ -485,8 +531,22 @@ def apply_repo_settings_patch(
     repo: Repo, updates: dict[str, Any]
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Apply sanitized updates to `repo` and return dicts containing only changed fields."""
+    # Heal any pre-existing inconsistent row (auto_merge_enabled=True with auto_approve_on_5=False)
+    # before diffing so toggling auto_merge_enabled off preserves the UI-displayed Approve 5/5 state.
+    if repo.auto_merge_enabled and not repo.auto_approve_on_5:
+        repo.auto_approve_on_5 = True
     before_full = snapshot_repo_settings(repo)
     cleaned = sanitize_repo_settings_updates(updates)
+    # Enforce monotonic invariant: auto_merge_enabled=True implies auto_approve_on_5=True,
+    # and disabling auto_approve_on_5 also disables auto_merge_enabled.
+    if cleaned.get("auto_merge_enabled") is True:
+        cleaned["auto_approve_on_5"] = True
+    elif (
+        cleaned.get("auto_approve_on_5") is False
+        and "auto_merge_enabled" not in cleaned
+        and bool(repo.auto_merge_enabled)
+    ):
+        cleaned["auto_merge_enabled"] = False
     changed_before: dict[str, Any] = {}
     changed_after: dict[str, Any] = {}
     for key, new_val in cleaned.items():
@@ -499,13 +559,11 @@ def apply_repo_settings_patch(
                 else (dict(new_val) if isinstance(new_val, dict) else new_val)
             )
             setattr(repo, key, new_val)
-            if key == "auto_merge_enabled":
-                repo.auto_approve_on_5 = bool(new_val)
     # Keep legacy rows normalized even when patching another field.
     if repo.trigger_mode == "opened":
         repo.trigger_mode = "push"
-    if repo.auto_approve_on_5 != repo.auto_merge_enabled:
-        repo.auto_approve_on_5 = bool(repo.auto_merge_enabled)
+    if repo.auto_merge_enabled and not repo.auto_approve_on_5:
+        repo.auto_approve_on_5 = True
     return changed_before, changed_after
 
 

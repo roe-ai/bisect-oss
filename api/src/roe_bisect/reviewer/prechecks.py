@@ -235,19 +235,44 @@ def parse_semgrep_json(
     return warnings
 
 
+def resolve_sast_binary(semgrep_bin: str = "semgrep", opengrep_bin: str = "opengrep") -> tuple[str | None, str]:
+    """Resolve the preferred SAST CLI binary: Opengrep (LGPL OSS) first when available, else Semgrep."""
+    cleaned_og = (opengrep_bin or "").strip()
+    cleaned_sg = (semgrep_bin or "").strip()
+    # If caller explicitly passed a custom non-default semgrep path (e.g. in tests), respect it first.
+    if cleaned_sg and cleaned_sg not in ("semgrep", "auto"):
+        found = shutil.which(cleaned_sg)
+        if found:
+            return found, "opengrep" if "opengrep" in Path(found).name.lower() else "semgrep"
+    if cleaned_og:
+        found_og = shutil.which(cleaned_og)
+        if found_og:
+            return found_og, "opengrep"
+    if cleaned_sg and cleaned_sg != "auto":
+        found_sg = shutil.which(cleaned_sg)
+        if found_sg:
+            return found_sg, "semgrep"
+    return None, "semgrep"
+
+
 def check_semgrep(
     worktree_root: Path,
     changed_files: list[str],
     *,
     semgrep_bin: str = "semgrep",
+    opengrep_bin: str = "opengrep",
     extra_configs: Sequence[str] = (),
     hunk_map: dict[str, set[int]] | None = None,
     timeout: float = 30.0,
-    max_files: int = 80,
+    max_files: int | None = 80,
+    max_warnings: int = 20,
+    status_out: list[str] | None = None,
 ) -> list[PrecheckWarning]:
-    """Run local Semgrep SAST (`--metrics=off`) strictly across modified non-test source files."""
-    resolved_bin = shutil.which(semgrep_bin)
+    """Run local Opengrep/Semgrep SAST (`--metrics=off`) across non-test source files."""
+    resolved_bin, _engine = resolve_sast_binary(semgrep_bin, opengrep_bin)
     if not resolved_bin:
+        if status_out is not None:
+            status_out.append("missing")
         return []
     root = worktree_root.resolve()
     targets: list[str] = []
@@ -264,9 +289,11 @@ def check_semgrep(
             continue
         if full.is_file():
             targets.append(str(full.relative_to(root)))
-        if len(targets) >= max_files:
+        if max_files is not None and len(targets) >= max_files:
             break
     if not targets:
+        if status_out is not None:
+            status_out.append("ok")
         return []
 
     configs: list[str] = []
@@ -277,6 +304,8 @@ def check_semgrep(
         if cleaned and cleaned not in configs:
             configs.append(cleaned)
     if not configs:
+        if status_out is not None:
+            status_out.append("ok")
         return []
 
     cmd = [resolved_bin, "scan", "--metrics=off", "--no-git-ignore", "--quiet", "--json"]
@@ -298,16 +327,27 @@ def check_semgrep(
             timeout=max(5.0, timeout),
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        logger.warning("Semgrep precheck skipped (%s).", exc)
+    except subprocess.TimeoutExpired as exc:
+        logger.warning("SAST precheck skipped (%s).", exc)
+        if status_out is not None:
+            status_out.append("timeout")
+        return []
+    except OSError as exc:
+        logger.warning("SAST precheck skipped (%s).", exc)
+        if status_out is not None:
+            status_out.append("error")
         return []
 
     if proc.returncode not in (0, 1):
         logger.warning(
-            "Semgrep exited with code %d: %s", proc.returncode, (proc.stderr or "").strip()[:240]
+            "SAST scanner exited with code %d: %s", proc.returncode, (proc.stderr or "").strip()[:240]
         )
+        if status_out is not None:
+            status_out.append("error")
         return []
-    return parse_semgrep_json(proc.stdout, root, hunk_map=hunk_map)
+    if status_out is not None:
+        status_out.append("ok")
+    return parse_semgrep_json(proc.stdout, root, hunk_map=hunk_map, max_warnings=max_warnings)
 
 
 def run_prechecks(

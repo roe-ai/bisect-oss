@@ -22,7 +22,7 @@ import { useRouter } from "next/navigation";
 import { type ComponentType, useEffect, useMemo, useRef, useState } from "react";
 
 import { useAuth } from "@/components/auth-context";
-import { apiFetch, shortRepo } from "@/lib/api";
+import { apiFetchCached, shortRepo } from "@/lib/api";
 import type { KbRepoItem, RuleItem } from "@/lib/types";
 
 interface PaletteItem {
@@ -86,20 +86,24 @@ export function CommandPalette({
       return;
     }
     const timer = window.setTimeout(() => inputRef.current?.focus(), 20);
-    const ctrl = new AbortController();
+    let cancelled = false;
     if (!kbLoadedRef.current) {
-      apiFetch<{ items: KbRepoItem[] }>("/api/kb/repos", { signal: ctrl.signal })
+      apiFetchCached<{ items: KbRepoItem[] }>("/api/kb/repos", "/api/kb/repos", {
+        freshMs: 60_000,
+      })
         .then((res) => {
-          if (ctrl.signal.aborted) return;
+          if (cancelled) return;
           kbLoadedRef.current = true;
           setKbRepos(res.items || []);
         })
         .catch(() => {});
     }
     if (!rulesLoadedRef.current) {
-      apiFetch<{ items: RuleItem[] }>("/api/rules", { signal: ctrl.signal })
+      apiFetchCached<{ items: RuleItem[] }>("/api/rules", "/api/rules", {
+        freshMs: 60_000,
+      })
         .then((res) => {
-          if (ctrl.signal.aborted) return;
+          if (cancelled) return;
           rulesLoadedRef.current = true;
           setRules((res.items || []).slice(0, 40));
         })
@@ -107,7 +111,7 @@ export function CommandPalette({
     }
     return () => {
       window.clearTimeout(timer);
-      ctrl.abort();
+      cancelled = true;
     };
   }, [open, activeOrgId]);
 

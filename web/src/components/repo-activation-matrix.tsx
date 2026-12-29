@@ -98,10 +98,13 @@ export function RepoActivationMatrix({
       }
       setLoadError(null);
       try {
-        const res = await apiFetch<{ items: RepoSetting[] }>("/api/settings/repos", {
-          signal: ctrl.signal,
-          headers: requestHeaders,
-        });
+        const res = await apiFetch<{ items: RepoSetting[] }>(
+          "/api/settings/repos?include_kb_costs=false",
+          {
+            signal: ctrl.signal,
+            headers: requestHeaders,
+          }
+        );
         if (ctrl.signal.aborted) return;
         const items = Array.isArray(res.items) ? res.items : [];
         reposRef.current = items;
@@ -240,17 +243,32 @@ export function RepoActivationMatrix({
     setNotice(null);
     let updated = 0;
     let failed = 0;
-    const chunkSize = 4;
+    const batchSize = 500;
 
     try {
-      for (let i = 0; i < targetForDefaults.length; i += chunkSize) {
-        const chunk = targetForDefaults.slice(i, i + chunkSize);
-        const results = await Promise.all(
-          chunk.map((repo) => patchRepo(repo.id, RECOMMENDED_DEFAULTS))
-        );
-        for (const ok of results) {
-          if (ok) updated += 1;
-          else failed += 1;
+      for (let i = 0; i < targetForDefaults.length; i += batchSize) {
+        const batch = targetForDefaults.slice(i, i + batchSize);
+        const batchIds = batch.map((r) => r.id);
+        const batchIdSet = new Set(batchIds);
+        try {
+          const res = await apiFetch<{
+            matched: number;
+            updated: number;
+            github_gate_warnings?: string[];
+          }>("/api/settings/repos/bulk", {
+            method: "PATCH",
+            headers: requestHeaders,
+            body: JSON.stringify({
+              repo_ids: batchIds,
+              patch: RECOMMENDED_DEFAULTS,
+            }),
+          });
+          updated += res.updated || batchIds.length;
+          commitRepos((prev) =>
+            prev.map((r) => (batchIdSet.has(r.id) ? { ...r, ...RECOMMENDED_DEFAULTS } : r))
+          );
+        } catch {
+          failed += batchIds.length;
         }
       }
       if (failed === 0 && updated > 0) {
@@ -262,6 +280,11 @@ export function RepoActivationMatrix({
         setNotice({
           kind: "error",
           text: `Updated ${updated} repos, but ${failed} could not be saved.`,
+        });
+      } else if (failed > 0) {
+        setNotice({
+          kind: "error",
+          text: "Could not apply recommended defaults.",
         });
       }
     } finally {

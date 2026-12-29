@@ -1,9 +1,11 @@
 """Scoped custom-rule matching, prompt formatting, repo instruction discovery, and GitHub teach policy."""
 from __future__ import annotations
 
+import json
 import logging
 import re
 import subprocess
+import threading
 import time
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -37,7 +39,8 @@ VALID_RULE_KINDS: frozenset[str] = frozenset({"custom", "taught", "promoted"})
 
 _RULE_ID_REF_RE = re.compile(r"(?:rule\s*[:#-]?\s*#?(\d+))", re.IGNORECASE)
 _REPO_FILES_CACHE_TTL_SECONDS = 120.0
-_REPO_FILES_CACHE: tuple[float, list[dict[str, Any]]] | None = None
+_REPO_FILES_CACHE_LOCK = threading.Lock()
+_REPO_FILES_CACHE: dict[tuple[int, int | None], tuple[float, list[dict[str, Any]]]] = {}
 
 
 def normalize_file_globs(raw: Sequence[str] | str | None) -> list[str]:
@@ -319,19 +322,22 @@ def load_rule_usage_counts(
 ) -> tuple[dict[int, int], dict[int, int]]:
     if not rule_ids:
         return {}, {}
-    rows = session.execute(
-        select(BotFinding.rule_id, BotFinding.status, func.count(BotFinding.id))
-        .where(BotFinding.rule_id.in_(list(rule_ids)))
-        .group_by(BotFinding.rule_id, BotFinding.status)
-    ).all()
     totals: dict[int, int] = {}
     addressed: dict[int, int] = {}
-    for rid, st, cnt in rows:
-        if rid is None:
-            continue
-        totals[rid] = totals.get(rid, 0) + int(cnt)
-        if st == "addressed":
-            addressed[rid] = addressed.get(rid, 0) + int(cnt)
+    unique_ids = list(dict.fromkeys(int(rid) for rid in rule_ids))
+    for i in range(0, len(unique_ids), 80):
+        chunk = unique_ids[i : i + 80]
+        rows = session.execute(
+            select(BotFinding.rule_id, BotFinding.status, func.count(BotFinding.id))
+            .where(BotFinding.rule_id.in_(chunk))
+            .group_by(BotFinding.rule_id, BotFinding.status)
+        ).all()
+        for rid, st, cnt in rows:
+            if rid is None:
+                continue
+            totals[rid] = totals.get(rid, 0) + int(cnt)
+            if st == "addressed":
+                addressed[rid] = addressed.get(rid, 0) + int(cnt)
     return totals, addressed
 
 
@@ -380,93 +386,153 @@ def _list_mirror_instruction_files(mirror_path: Path) -> list[str]:
 
 
 def discover_repo_instruction_files(
-    session: Session, settings: Settings, *, use_cache: bool = True
+    session: Session,
+    settings: Settings,
+    *,
+    org_id: int | None = None,
+    org_clause: Any | None = None,
+    use_cache: bool = True,
 ) -> list[dict[str, Any]]:
     """Return auto-discovered AGENTS.md, CLAUDE.md, and .cursor/rules/*.mdc across active repos."""
-    global _REPO_FILES_CACHE
-    now_mono = time.monotonic()
-    if use_cache and _REPO_FILES_CACHE is not None:
-        ts, cached = _REPO_FILES_CACHE
-        if (now_mono - ts) < _REPO_FILES_CACHE_TTL_SECONDS:
-            return cached
+    from roe_bisect.server.auth import is_multi_org_strict
 
-    repos = session.scalars(
-        select(Repo).where(Repo.is_archived.is_(False)).order_by(Repo.full_name.asc())
-    ).all()
-    repo_by_id = {r.id: r for r in repos}
+    try:
+        bind_id = id(session.get_bind())
+    except Exception:
+        bind_id = 0
+    strict_multi = is_multi_org_strict(session, settings)
+    cache_key = (bind_id, org_id, strict_multi, org_clause is not None)
+    now_mono = time.monotonic()
+    if use_cache:
+        with _REPO_FILES_CACHE_LOCK:
+            cached_entry = _REPO_FILES_CACHE.get(cache_key)
+            if cached_entry is not None:
+                ts, cached = cached_entry
+                if (now_mono - ts) < _REPO_FILES_CACHE_TTL_SECONDS:
+                    return list(cached)
+
+    repo_stmt = (
+        select(Repo.id, Repo.full_name, Repo.default_branch)
+        .where(Repo.is_archived.is_(False))
+        .order_by(Repo.full_name.asc())
+    )
+    if org_clause is not None:
+        repo_stmt = repo_stmt.where(org_clause)
+    repo_rows = session.execute(repo_stmt).all()
+    repo_by_id = {
+        int(rid): (str(fname), str(branch or "main"))
+        for rid, fname, branch in repo_rows
+    }
+    if not repo_by_id:
+        if use_cache:
+            with _REPO_FILES_CACHE_LOCK:
+                if len(_REPO_FILES_CACHE) >= 64:
+                    _REPO_FILES_CACHE.clear()
+                _REPO_FILES_CACHE[cache_key] = (now_mono, [])
+        return []
+
     found_by_repo: dict[int, set[str]] = {}
 
     mirrors_dir = settings.mirrors_dir
-    if mirrors_dir.is_dir():
-        for repo in repos:
-            mirror_slug = repo.full_name.replace("/", "__") + ".git"
+    if settings.deployment_mode != "saas" and mirrors_dir.is_dir():
+        for rid, (full_name, _branch) in repo_by_id.items():
+            mirror_slug = full_name.replace("/", "__") + ".git"
             cand = mirrors_dir / mirror_slug
             if cand.is_dir():
                 files = _list_mirror_instruction_files(cand)
                 if files:
-                    found_by_repo.setdefault(repo.id, set()).update(files)
+                    found_by_repo.setdefault(rid, set()).update(files)
 
-    # Supplement from recent review traces so repos without local mirrors still appear.
-    recent_runs = session.execute(
-        select(BotReviewRun.repo_id, BotReviewRun.trace_json)
+    # Extract only `rule_files_loaded` via JSON path so full `trace_json` blobs never cross D1,
+    # joining `Repo` directly instead of binding an org-wide `IN (...)` list (D1 100-param safe).
+    recent_runs_stmt = (
+        select(
+            BotReviewRun.repo_id,
+            BotReviewRun.trace_json["rule_files_loaded"],
+        )
+        .join(Repo, Repo.id == BotReviewRun.repo_id)
         .where(
+            Repo.is_archived.is_(False),
             BotReviewRun.source == "bisect",
             BotReviewRun.trace_json.is_not(None),
         )
         .order_by(BotReviewRun.id.desc())
         .limit(200)
-    ).all()
-    for rid, trace in recent_runs:
-        if rid not in repo_by_id or not isinstance(trace, dict):
+    )
+    if org_clause is not None:
+        recent_runs_stmt = recent_runs_stmt.where(org_clause)
+    recent_runs = session.execute(recent_runs_stmt).all()
+    for rid, raw_loaded in recent_runs:
+        if rid not in repo_by_id or raw_loaded is None:
             continue
-        loaded = trace.get("rule_files_loaded")
+        loaded = raw_loaded
+        if isinstance(loaded, str):
+            try:
+                loaded = json.loads(loaded)
+            except Exception:
+                continue
         if not isinstance(loaded, list):
             continue
         for rel in loaded:
             if isinstance(rel, str) and rel.strip():
-                found_by_repo.setdefault(rid, set()).add(rel.strip())
+                found_by_repo.setdefault(int(rid), set()).add(rel.strip())
 
     items: list[dict[str, Any]] = []
     for rid, paths in sorted(
-        found_by_repo.items(), key=lambda pair: repo_by_id[pair[0]].full_name
+        found_by_repo.items(), key=lambda pair: repo_by_id[pair[0]][0]
     ):
-        repo = repo_by_id[rid]
+        full_name, default_branch = repo_by_id[rid]
         for rel in sorted(paths):
             items.append(
                 {
-                    "repo_id": repo.id,
-                    "repository": repo.full_name,
+                    "repo_id": rid,
+                    "repository": full_name,
                     "path": rel,
                     "kind": _instruction_kind(rel),
-                    "default_branch": repo.default_branch,
-                    "github_url": f"https://github.com/{repo.full_name}/blob/{repo.default_branch}/{rel}",
+                    "default_branch": default_branch,
+                    "github_url": f"https://github.com/{full_name}/blob/{default_branch}/{rel}",
                 }
             )
 
     if use_cache:
-        _REPO_FILES_CACHE = (now_mono, items)
+        with _REPO_FILES_CACHE_LOCK:
+            if len(_REPO_FILES_CACHE) >= 64:
+                _REPO_FILES_CACHE.clear()
+            _REPO_FILES_CACHE[cache_key] = (now_mono, items)
     return items
 
 
 def clear_repo_instruction_files_cache() -> None:
-    global _REPO_FILES_CACHE
-    _REPO_FILES_CACHE = None
+    with _REPO_FILES_CACHE_LOCK:
+        _REPO_FILES_CACHE.clear()
 
 
-def list_kb_learnings(session: Session) -> list[dict[str, Any]]:
+def list_kb_learnings(
+    session: Session, *, org_clause: Any | None = None
+) -> list[dict[str, Any]]:
     """Return auto-compiled weekly `learnings/*.md` documents and extracted bullet items."""
-    rows = session.execute(
-        select(KbDoc, Repo)
+    stmt = (
+        select(
+            Repo.id,
+            Repo.full_name,
+            KbDoc.path,
+            KbDoc.title,
+            KbDoc.updated_at,
+            KbDoc.content,
+        )
         .join(KbSnapshot, KbSnapshot.id == KbDoc.snapshot_id)
         .join(Repo, Repo.id == KbDoc.repo_id)
         .where(KbSnapshot.is_current.is_(True), KbDoc.section == "learnings")
         .order_by(Repo.full_name.asc(), KbDoc.path.asc())
-    ).all()
+    )
+    if org_clause is not None:
+        stmt = stmt.where(org_clause)
+    rows = session.execute(stmt).all()
     items: list[dict[str, Any]] = []
-    for doc, repo in rows:
+    for rid, full_name, doc_path, doc_title, doc_updated_at, doc_content in rows:
         section_kind = "pushback"
         entries: list[dict[str, str]] = []
-        for raw_line in doc.content.splitlines():
+        for raw_line in str(doc_content or "").splitlines():
             line = raw_line.strip()
             low = line.lower()
             if line.startswith("## "):
@@ -481,11 +547,11 @@ def list_kb_learnings(session: Session) -> list[dict[str, Any]]:
                     entries.append({"category": section_kind, "text": text})
         items.append(
             {
-                "repo_id": repo.id,
-                "repository": repo.full_name,
-                "path": doc.path,
-                "title": doc.title,
-                "updated_at": doc.updated_at.isoformat() if doc.updated_at else None,
+                "repo_id": int(rid),
+                "repository": str(full_name),
+                "path": str(doc_path),
+                "title": str(doc_title),
+                "updated_at": doc_updated_at.isoformat() if doc_updated_at else None,
                 "entries": entries[:40],
             }
         )

@@ -1,6 +1,7 @@
 "use client";
 
-import { ArrowUpDown, ExternalLink, Users, X } from "lucide-react";
+import { ArrowUpDown, ArrowUpRight, ExternalLink, Users, X } from "lucide-react";
+import Link from "next/link";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 
 import { useAuth } from "@/components/auth-context";
@@ -14,6 +15,7 @@ import {
   EmptyState,
   ErrorBanner,
   kpiStripCellCls,
+  Pagination,
   SearchInput,
   SegmentedControl,
   Select,
@@ -38,6 +40,8 @@ import {
   getCachedApiEntry,
   githubPrUrl,
   githubUserUrl,
+  invalidateApiCache,
+  isAbortError,
   safeGithubUrl,
   semanticFilterCacheKey,
   shortRepo,
@@ -45,6 +49,7 @@ import {
 import type {
   FilterState,
   FindingItem,
+  FindingsResponse,
   McpStatusFilter,
   OrgRoleFilter,
   ParsedAgyQuotaSnapshot,
@@ -118,17 +123,30 @@ export default function GitHubUsersPage() {
   const [mcpFilter, setMcpFilter] = useState<McpStatusFilter>("all");
   const [sortKey, setSortKey] = useState<SortKey>("prs_merged");
   const [sortDesc, setSortDesc] = useState(true);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(25);
   const [selected, setSelected] = useState<UserStats | null>(null);
   const [recentFindings, setRecentFindings] = useState<FindingItem[]>([]);
-  const [pausedAuthors, setPausedAuthors] = useState<Set<string>>(() => new Set());
-  const [pausedLoaded, setPausedLoaded] = useState(false);
+  const [recentFindingsTotal, setRecentFindingsTotal] = useState(0);
+  const [findingsLoading, setFindingsLoading] = useState(false);
+  const [pausedAuthors, setPausedAuthors] = useState<Set<string>>(() => {
+    const cachedPaused = getCachedApiEntry<{ authors: string[] }>("/api/settings/paused-users");
+    return new Set((cachedPaused?.data.authors || []).map((s) => s.toLowerCase()));
+  });
+  const [pausedLoaded, setPausedLoaded] = useState(() =>
+    Boolean(getCachedApiEntry<{ authors: string[] }>("/api/settings/paused-users"))
+  );
   const [pausedLoadError, setPausedLoadError] = useState(false);
   const [savingPauseLogin, setSavingPauseLogin] = useState<string | null>(null);
   const [pauseError, setPauseError] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
-    apiFetch<{ authors: string[] }>("/api/settings/paused-users")
+    apiFetchCached<{ authors: string[] }>(
+      "/api/settings/paused-users",
+      "/api/settings/paused-users",
+      { freshMs: 60_000 }
+    )
       .then((res) => {
         if (!active) return;
         setPausedAuthors(new Set((res.authors || []).map((s) => s.toLowerCase())));
@@ -159,6 +177,7 @@ export default function GitHubUsersPage() {
         method: "PUT",
         body: JSON.stringify({ authors: Array.from(nextSet).sort() }),
       });
+      invalidateApiCache("/api/settings/paused-users");
       setPausedAuthors(new Set((res.authors || []).map((s) => s.toLowerCase())));
     } catch (err) {
       if (err instanceof ApiError && err.status === 403) {
@@ -198,7 +217,7 @@ export default function GitHubUsersPage() {
     }
     const qs = filtersToSearchParams(filters).toString();
     apiFetchCached<UsersApiResponse>(cacheKey, `/api/analytics/users?${qs}`, {
-      force: forceReload || Boolean(cached && !cached.fresh),
+      force: forceReload,
     })
       .then((res) => {
         if (!active) return;
@@ -224,14 +243,32 @@ export default function GitHubUsersPage() {
   useEffect(() => {
     if (!selected) {
       setRecentFindings([]);
+      setRecentFindingsTotal(0);
+      setFindingsLoading(false);
       return;
     }
-    const qs = filtersToSearchParams({ ...filters, author: selected.login }).toString();
-    apiFetch<{ user: UserStats; recent_findings: FindingItem[] }>(
-      `/api/analytics/users/${encodeURIComponent(selected.login)}?${qs}`
-    )
-      .then((res) => setRecentFindings(res.recent_findings))
-      .catch(() => setRecentFindings([]));
+    const ctrl = new AbortController();
+    setRecentFindings([]);
+    setRecentFindingsTotal(0);
+    setFindingsLoading(true);
+    const qs = filtersToSearchParams(
+      { ...filters, author: selected.login, excludeBots: false },
+      { limit: 20, offset: 0 }
+    ).toString();
+    apiFetch<FindingsResponse>(`/api/analytics/findings?${qs}`, { signal: ctrl.signal })
+      .then((res) => {
+        if (ctrl.signal.aborted) return;
+        setRecentFindings(res.items || []);
+        setRecentFindingsTotal(res.total ?? (res.items || []).length);
+        setFindingsLoading(false);
+      })
+      .catch((err) => {
+        if (isAbortError(err) || ctrl.signal.aborted) return;
+        setRecentFindings([]);
+        setRecentFindingsTotal(0);
+        setFindingsLoading(false);
+      });
+    return () => ctrl.abort();
   }, [selected, filters]);
 
   const { adminCount, memberCount, externalCount, mcpConnectedCount } = useMemo(() => {
@@ -301,12 +338,24 @@ export default function GitHubUsersPage() {
   }, [roleFiltered, query, sortKey, sortDesc]);
 
   const toggleSort = (key: SortKey) => {
+    setPage(1);
     if (sortKey === key) setSortDesc(!sortDesc);
     else {
       setSortKey(key);
       setSortDesc(true);
     }
   };
+
+  useEffect(() => {
+    setPage(1);
+  }, [filters, query, roleFilter, mcpFilter, pageSize]);
+
+  const totalPages = Math.max(1, Math.ceil(sorted.length / pageSize));
+  const safePage = Math.min(page, totalPages);
+  const pagedUsers = useMemo(
+    () => sorted.slice((safePage - 1) * pageSize, safePage * pageSize),
+    [sorted, safePage, pageSize]
+  );
 
   const totals = useMemo(() => {
     const agg = roleFiltered.reduce(
@@ -608,7 +657,7 @@ export default function GitHubUsersPage() {
             </tr>
           </thead>
           <tbody className="divide-y divide-[var(--border-hairline)]">
-            {sorted.map((u) => {
+            {pagedUsers.map((u) => {
               const normLogin = u.login.toLowerCase();
               const isPaused = pausedAuthors.has(normLogin);
               return (
@@ -862,6 +911,20 @@ export default function GitHubUsersPage() {
             })}
           </tbody>
         </table>
+        {sorted.length > pageSize && (
+          <Pagination
+            page={safePage}
+            pageSize={pageSize}
+            total={sorted.length}
+            pageSizeOptions={[25, 50, 100]}
+            itemLabel="contributors"
+            onPageChange={setPage}
+            onPageSizeChange={(next) => {
+              setPageSize(next);
+              setPage(1);
+            }}
+          />
+        )}
       </div>
       )}
 
@@ -1062,10 +1125,26 @@ export default function GitHubUsersPage() {
               </section>
 
               <section>
-                <h3 className="mb-2.5 text-[12.5px] font-medium text-[var(--ink-secondary)]">
-                  Recent findings on authored PRs
-                </h3>
-                {recentFindings.length === 0 ? (
+                <div className="mb-2.5 flex items-center justify-between gap-2">
+                  <h3 className="text-[12.5px] font-medium text-[var(--ink-secondary)]">
+                    Recent findings on authored PRs
+                    {recentFindingsTotal > 0 ? ` (${formatInt(recentFindingsTotal)})` : ""}
+                  </h3>
+                  {recentFindingsTotal > 0 && (
+                    <Link
+                      href={`/analytics/bugs?author=${encodeURIComponent(selected.login)}${
+                        filters.repo ? `&repo=${encodeURIComponent(filters.repo)}` : ""
+                      }`}
+                      className="inline-flex items-center gap-1 text-[11.5px] font-medium text-[var(--accent-ink)] hover:underline"
+                    >
+                      View all in Bugs caught
+                      <ArrowUpRight className="h-3 w-3" />
+                    </Link>
+                  )}
+                </div>
+                {findingsLoading ? (
+                  <p className="text-[var(--ink-muted)]">Loading recent findings…</p>
+                ) : recentFindings.length === 0 ? (
                   <p className="text-[var(--ink-muted)]">No automated findings in this period.</p>
                 ) : (
                   <ul className="space-y-3">

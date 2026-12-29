@@ -8,11 +8,13 @@ import hmac
 import io
 import json
 import logging
+import math
 import secrets
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
@@ -28,7 +30,7 @@ from fastapi.responses import (
     StreamingResponse,
 )
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import and_, exists, func, or_, select
+from sqlalchemy import Float, and_, cast, exists, func, or_, select
 from sqlalchemy import case as sql_case
 from sqlalchemy import update as sql_update
 from sqlalchemy.exc import IntegrityError
@@ -71,14 +73,18 @@ from roe_bisect.audits import AUDIT_KIND_CI_TESTS, AUDIT_KIND_SECURITY, VALID_AU
 from roe_bisect.audits.autofix import (
     AUTOFIX_BOT_ACTOR,
     OPEN_PR_AUTOFIX_STATUSES,
+    autofix_job_has_restricted_findings,
     enqueue_autofix_job,
     process_autofix_job,
     reclaim_stale_autofix_jobs,
+    restricted_autofix_job_ids,
     serialize_autofix_job,
 )
 from roe_bisect.audits.runner import deliver_oncall_slack_message, enqueue_audit_run
 from roe_bisect.audits.service import (
     claim_audit_findings,
+    export_security_sarif,
+    get_attack_surface_overview,
     get_audit_overview,
     list_audit_findings,
     resolve_audit_findings,
@@ -94,8 +100,10 @@ from roe_bisect.backend_settings import (
     load_model_overrides,
     load_provider_override,
     resolve_backend,
+    resolve_model_and_provider_settings,
     resolve_models,
     resolve_provider,
+    resolve_usage_context,
     save_backend_override,
     save_model_overrides,
     save_provider_override,
@@ -137,6 +145,13 @@ from roe_bisect.custom_domain_service import (
     refresh_org_custom_domain,
     set_org_custom_domain,
 )
+from roe_bisect.d1_dialect import (
+    db_cache_scope,
+    execute_read_batch,
+    is_d1_session,
+    reset_d1_request_timing,
+    start_d1_request_timing,
+)
 from roe_bisect.db import get_db, get_session_factory
 from roe_bisect.github_app import (
     clear_github_app_auth_cache,
@@ -144,7 +159,6 @@ from roe_bisect.github_app import (
     get_github_app_auth,
     has_configured_github_app,
     resolve_effective_webhook_secret,
-    resolve_github_app_install_url,
     resolve_github_app_slug,
     resolve_org_installation_id,
 )
@@ -158,7 +172,6 @@ from roe_bisect.incidents_service import (
     serialize_incident_settings,
     verify_incident_signature,
 )
-from roe_bisect.kb.db_reader import DbKbReader
 from roe_bisect.kb.mcp_server import RoeKbService
 from roe_bisect.kb.pipeline import normalize_kb_tier
 from roe_bisect.kb.taxonomy import (
@@ -223,6 +236,7 @@ from roe_bisect.notification_settings import (
 )
 from roe_bisect.org_service import (
     PROVIDER_SECRET_KINDS,
+    CrossOrgRepoConflictError,
     PermissionProfileKind,
     build_github_app_manifest,
     delete_org_secret,
@@ -241,11 +255,20 @@ from roe_bisect.org_service import (
     validate_public_url,
 )
 from roe_bisect.pricing import TokenUsage, compute_cost_breakdown
-from roe_bisect.pulls_inbox import ConfidenceOp, InboxSort, PrStateFilter, query_pulls_inbox
+from roe_bisect.pulls_inbox import (
+    ConfidenceOp,
+    InboxSort,
+    PrStateFilter,
+    SortDir,
+    finalize_inbox_batch2,
+    prepare_inbox_batch1,
+    process_inbox_batch1,
+)
 from roe_bisect.r2_storage import (
     configure_org_coordinator_schedule,
     dispatch_cloudflare_job,
     hydrate_trace_json,
+    publish_coordinator_event,
 )
 from roe_bisect.repo_settings import (
     GITHUB_GATE_SETTING_FIELDS,
@@ -265,11 +288,20 @@ from roe_bisect.repo_settings import (
 
 try:
     from roe_bisect.reviewer.agy_cli import (
+        agy_egress_health_scope,
         extract_agy_verification_url,
         get_agy_auth_status,
         get_agy_usage,
+        is_agy_location_unsupported_error,
     )
 except ImportError:
+
+    @contextmanager
+    def agy_egress_health_scope() -> Iterator[list[str]]:  # type: ignore[misc]
+        yield []
+
+    def is_agy_location_unsupported_error(_detail: str | None) -> bool:  # type: ignore[misc]
+        return False
 
     def extract_agy_verification_url(*_args: Any, **_kwargs: Any) -> str | None:  # type: ignore[misc]
         return None
@@ -291,13 +323,25 @@ except ImportError:
 
 try:
     from roe_bisect.reviewer.agy_quota import (
+        extract_cli_usage_from_fields,
         extract_run_cli_usage,
         is_cli_plan_run,
+        is_run_in_weekly_window,
         parse_agy_quota,
         resolve_cli_quota_calibration,
         resolve_live_weekly_window_start,
     )
 except ImportError:
+
+    def extract_cli_usage_from_fields(*_args: Any, **kwargs: Any) -> dict[str, Any]:  # type: ignore[misc]
+        src = str(kwargs.get("source") or "bisect")
+        return {
+            "billing_mode": "external" if src != "bisect" else "api_payg",
+            "is_cli_plan": False,
+            "cli_weekly_usage_pct": None,
+            "cli_5h_usage_pct": None,
+            "cli_usage_method": None,
+        }
 
     def extract_run_cli_usage(run: Any, *_args: Any, **_kwargs: Any) -> dict[str, Any]:  # type: ignore[misc]
         src = getattr(run, "source", "bisect")
@@ -310,6 +354,9 @@ except ImportError:
         }
 
     def is_cli_plan_run(*_args: Any, **_kwargs: Any) -> bool:  # type: ignore[misc]
+        return False
+
+    def is_run_in_weekly_window(*_args: Any, **_kwargs: Any) -> bool:  # type: ignore[misc]
         return False
 
     def parse_agy_quota(*_args: Any, **_kwargs: Any) -> dict[str, Any] | None:  # type: ignore[misc]
@@ -345,9 +392,11 @@ from roe_bisect.scheduler import (
 from roe_bisect.secrets_crypto import EncryptionKeyRequiredError
 from roe_bisect.server.analytics import (
     AnalyticsFilters,
-    _earliest_billed_kb_ids,
     _load_pr_meta,
+    _parse_sql_dt,
+    clear_analytics_repo_cache,
     get_analytics_overview,
+    get_cached_org_repo_map,
     get_usage_analytics,
     github_commit_url,
     github_pr_url,
@@ -359,12 +408,17 @@ from roe_bisect.server.analytics import (
     resolve_range,
 )
 from roe_bisect.server.auth import (
+    ACTIVE_ORG_HEADER,
     MCP_TOKEN_PREFIX,
     MUTATING_METHODS,
     PUBLIC_API_PATHS,
+    RESOLVED_ORG_HEADER,
     SESSION_COOKIE,
     SETUP_STATE_COOKIE,
+    SETUP_TOKEN_HEADER,
     STATE_TTL_SECONDS,
+    _is_personal_account_owner,
+    _upsert_gh_user_record,
     admin_actor_login,
     auth_config_error,
     authenticate_persisted_mcp_token,
@@ -377,13 +431,16 @@ from roe_bisect.server.auth import (
     get_cookie_session_user,
     get_session_user,
     is_allowed_origin,
+    is_canonical_allowed_origin,
     is_instance_setup_complete,
     is_multi_org_strict,
+    is_request_org_admin,
     is_valid_setup_token_request,
     mcp_headers_from_request,
     org_id_filter_clause,
     require_org_admin,
     resolve_effective_org_user,
+    resolve_effective_org_user_with_meta,
     resolve_request_org,
     resolve_request_org_id,
     serialize_mcp_token,
@@ -400,8 +457,15 @@ from roe_bisect.server.webhooks import (
     upsert_repo_from_payload,
     verify_github_signature,
 )
-from roe_bisect.slack_bot import handle_slack_app_mention, verify_slack_signature
+from roe_bisect.slack_bot import (
+    extract_slack_team_id,
+    handle_slack_app_mention,
+    resolve_slack_event_binding,
+    verify_slack_signature,
+)
 from roe_bisect.worker import process_review_job, reclaim_stale_job_ids
+
+_DEFAULT_RESOLVE_EFFECTIVE_ORG_USER = resolve_effective_org_user
 
 PROVIDER_MODEL_PRESETS: dict[str, dict[str, list[str]]] = {
     "gemini": {
@@ -423,6 +487,8 @@ class RepoSettingsPatch(BaseModel):
     kb_enabled: bool | None = None
     kb_tier: Literal["micro", "standard", "monorepo", "full"] | None = None
     security_audit_cadence: Literal["off", "daily", "weekly"] | None = None
+    security_deep_audit_mode: Literal["off", "surface_delta", "weekly_full"] | None = None
+    security_sandbox_verify: bool | None = None
     test_audit_cadence: Literal["off", "daily", "weekly"] | None = None
     security_autofix_mode: Literal["off", "manual", "auto"] | None = None
     test_autofix_mode: Literal["off", "manual", "auto"] | None = None
@@ -435,6 +501,8 @@ class RepoSettingsPatch(BaseModel):
     summary_settings: dict[str, Any] | None = None
     routing_rules: list[dict[str, Any]] | None = None
     auto_merge_enabled: bool | None = None
+    auto_approve_on_5: bool | None = None
+    auto_approve_admins_only: bool | None = None
     auto_merge_max_impact: Literal["low", "medium", "high", "critical"] | None = None
     auto_merge_branches: list[str] | None = None
     ci_forensics_enabled: bool | None = None
@@ -460,6 +528,7 @@ class KbRefreshRequest(BaseModel):
 class AuditScanRequest(BaseModel):
     repo_id: int | None = Field(default=None, ge=1)
     repo: str | None = Field(default=None, max_length=256)
+    scan_mode: Literal["auto", "standard", "deep"] = "auto"
 
 
 class AuditClaimRequest(BaseModel):
@@ -650,10 +719,10 @@ class ClusterSuggestionDismissRequest(BaseModel):
 
 class BlindVoteRequest(BaseModel):
     eval_run_id: int
-    voter_login: str
+    voter_login: str = Field(..., min_length=1, max_length=128)
     picked_side: Literal["A", "B", "tie"]
-    finding_ratings: list[dict[str, Any]] = []
-    notes: str | None = None
+    finding_ratings: list[dict[str, Any]] = Field(default_factory=list, max_length=100)
+    notes: str | None = Field(default=None, max_length=2000)
 
 
 class RuleCreateRequest(BaseModel):
@@ -661,8 +730,8 @@ class RuleCreateRequest(BaseModel):
     repo: str | None = Field(default=None, max_length=256)
     scope: Literal["organization", "repository"] = "repository"
     kind: Literal["custom", "taught", "promoted"] = "custom"
-    title: str
-    body: str
+    title: str = Field(..., min_length=1, max_length=255)
+    body: str = Field(..., min_length=1, max_length=4000)
     file_globs: list[str] = Field(default_factory=list, max_length=30)
     enabled: bool = True
 
@@ -671,8 +740,8 @@ class RulePatchRequest(BaseModel):
     repo_id: int | None = None
     repo: str | None = Field(default=None, max_length=256)
     scope: Literal["organization", "repository"] | None = None
-    title: str | None = None
-    body: str | None = None
+    title: str | None = Field(default=None, max_length=255)
+    body: str | None = Field(default=None, max_length=4000)
     file_globs: list[str] | None = Field(default=None, max_length=30)
     enabled: bool | None = None
 
@@ -722,14 +791,36 @@ def _serialize_audit_log(row: AdminAuditLog) -> dict[str, Any]:
 logger = logging.getLogger(__name__)
 
 _AGY_CACHE_LOCK = threading.Lock()
+_AGY_CACHE_GEN = 0
 _AGY_STATUS_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_AGY_STATUS_REFRESHING: set[str] = set()
 _AGY_QUOTA_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _AGY_QUOTA_REFRESHING: set[str] = set()
 _AGY_STATUS_CACHE_TTL_SECONDS = 60.0
 _AGY_QUOTA_STALE_MAX_SECONDS = 900.0
-_ANALYTICS_CACHE_TTL_SECONDS = 20.0
-_ANALYTICS_CACHE_MAX_ENTRIES = 96
+_ANALYTICS_CACHE_TTL_SECONDS = 45.0
+_ANALYTICS_CACHE_MAX_ENTRIES = 128
 _ANALYTICS_CACHE_CONTROL = "private, max-age=10, stale-while-revalidate=30"
+
+_NO_ANALYTICS_INVALIDATE_EXACT_PATHS = frozenset(
+    {
+        "/api/auth/active-org",
+        "/api/auth/mcp-codes",
+        "/api/auth/token",
+        "/api/auth/logout",
+        "/api/settings/provider-key/test",
+        "/api/settings/notifications/test",
+        "/api/settings/integrations/linear/test",
+    }
+)
+
+
+def _should_invalidate_analytics_for_path(path: str) -> bool:
+    if path in _NO_ANALYTICS_INVALIDATE_EXACT_PATHS:
+        return False
+    if path.startswith("/api/pulls/") and path.endswith("/chat"):
+        return False
+    return True
 
 
 class _AnalyticsCache:
@@ -745,17 +836,39 @@ class _AnalyticsCache:
         self._ttl_seconds = ttl_seconds
         self._lock = threading.Lock()
         self._entries: OrderedDict[tuple[Any, ...], tuple[float, dict[str, Any]]] = OrderedDict()
-        self._epoch = 0
+        self._entry_org: dict[tuple[Any, ...], int | None] = {}
+        self._global_epoch = 0
+        self._org_epochs: dict[int | None, int] = {}
+
+    def _epoch_for_locked(self, org_id: int | None) -> tuple[int, int]:
+        return (self._global_epoch, self._org_epochs.get(org_id, 0))
 
     @property
     def epoch(self) -> int:
         with self._lock:
-            return self._epoch
+            return self._global_epoch
 
-    def invalidate(self) -> None:
+    def epoch_for(self, org_id: int | None) -> tuple[int, int]:
         with self._lock:
-            self._epoch += 1
-            self._entries.clear()
+            return self._epoch_for_locked(org_id)
+
+    def invalidate(self, *, org_id: int | None = None) -> None:
+        _clear_watermark_cache()
+        with self._lock:
+            if org_id is None:
+                self._global_epoch += 1
+                self._org_epochs.clear()
+                self._entries.clear()
+                self._entry_org.clear()
+                return
+            self._org_epochs[org_id] = self._org_epochs.get(org_id, 0) + 1
+            self._org_epochs[None] = self._org_epochs.get(None, 0) + 1
+            drop_keys = [
+                k for k, entry_org in self._entry_org.items() if entry_org is None or entry_org == org_id
+            ]
+            for k in drop_keys:
+                self._entries.pop(k, None)
+                self._entry_org.pop(k, None)
 
     def get(self, key: tuple[Any, ...]) -> dict[str, Any] | None:
         now = time.monotonic()
@@ -766,6 +879,7 @@ class _AnalyticsCache:
             ts, payload = hit
             if now - ts >= self._ttl_seconds:
                 self._entries.pop(key, None)
+                self._entry_org.pop(key, None)
                 return None
             self._entries.move_to_end(key)
             return payload
@@ -775,20 +889,49 @@ class _AnalyticsCache:
         key: tuple[Any, ...],
         payload: dict[str, Any],
         *,
-        expected_epoch: int | None = None,
+        expected_epoch: int | tuple[int, int] | None = None,
+        org_id: int | None = None,
     ) -> None:
         now = time.monotonic()
         with self._lock:
-            if expected_epoch is not None and self._epoch != expected_epoch:
-                return
+            if expected_epoch is not None:
+                if isinstance(expected_epoch, tuple):
+                    if self._epoch_for_locked(org_id) != expected_epoch:
+                        return
+                elif self._global_epoch != expected_epoch:
+                    return
             self._entries[key] = (now, payload)
+            self._entry_org[key] = org_id
             self._entries.move_to_end(key)
             while len(self._entries) > self._max_entries:
-                self._entries.popitem(last=False)
+                evicted_key, _ = self._entries.popitem(last=False)
+                self._entry_org.pop(evicted_key, None)
+
+
+# Short 3s D1-only watermark coalescing cache so warm analytics cache hits and parallel
+# page prefetches don't pay a 120ms D1 HTTP round-trip just to re-read identical PK maxes.
+# Cleared immediately on any write via `_AnalyticsCache.invalidate()`.
+_WATERMARK_CACHE_TTL_SECONDS = 3.0
+_WATERMARK_CACHE_LOCK = threading.Lock()
+_WATERMARK_CACHE: dict[tuple[int, str], tuple[float, tuple[Any, ...]]] = {}
+
+
+def _clear_watermark_cache() -> None:
+    with _WATERMARK_CACHE_LOCK:
+        _WATERMARK_CACHE.clear()
 
 
 def _analytics_db_watermark(db: Session) -> tuple[Any, ...]:
     """Single O(log N) PK watermark so cache auto-invalidates across worker/scheduler containers."""
+    use_cache = is_d1_session(db)
+    cache_key: tuple[int, str] | None = None
+    now_mono = time.monotonic()
+    if use_cache:
+        cache_key = (db_cache_scope(db), "analytics")
+        with _WATERMARK_CACHE_LOCK:
+            hit = _WATERMARK_CACHE.get(cache_key)
+            if hit is not None and hit[0] > now_mono:
+                return hit[1]
     row = db.execute(
         select(
             select(func.max(BotReviewRun.id)).scalar_subquery(),
@@ -801,10 +944,25 @@ def _analytics_db_watermark(db: Session) -> tuple[Any, ...]:
             select(func.max(AuditAutofixJob.id)).scalar_subquery(),
         )
     ).one()
-    return tuple(row)
+    val = tuple(row)
+    if cache_key is not None:
+        with _WATERMARK_CACHE_LOCK:
+            if len(_WATERMARK_CACHE) > 64:
+                _WATERMARK_CACHE.clear()
+            _WATERMARK_CACHE[cache_key] = (now_mono + _WATERMARK_CACHE_TTL_SECONDS, val)
+    return val
 
 
 def _filters_db_watermark(db: Session) -> tuple[Any, ...]:
+    use_cache = is_d1_session(db)
+    cache_key: tuple[int, str] | None = None
+    now_mono = time.monotonic()
+    if use_cache:
+        cache_key = (db_cache_scope(db), "filters")
+        with _WATERMARK_CACHE_LOCK:
+            hit = _WATERMARK_CACHE.get(cache_key)
+            if hit is not None and hit[0] > now_mono:
+                return hit[1]
     row = db.execute(
         select(
             select(func.max(Repo.id)).scalar_subquery(),
@@ -813,12 +971,67 @@ def _filters_db_watermark(db: Session) -> tuple[Any, ...]:
             select(func.count(Repo.id)).scalar_subquery(),
         )
     ).one()
-    return tuple(row)
+    val = tuple(row)
+    if cache_key is not None:
+        with _WATERMARK_CACHE_LOCK:
+            if len(_WATERMARK_CACHE) > 64:
+                _WATERMARK_CACHE.clear()
+            _WATERMARK_CACHE[cache_key] = (now_mono + _WATERMARK_CACHE_TTL_SECONDS, val)
+    return val
+
+
+def _inbox_db_watermark(db: Session) -> tuple[Any, ...]:
+    """O(log N) index watermark for `/api/pulls/inbox` server caching (3s coalesced on D1)."""
+    use_cache = is_d1_session(db)
+    cache_key: tuple[int, str] | None = None
+    now_mono = time.monotonic()
+    if use_cache:
+        cache_key = (db_cache_scope(db), "inbox")
+        with _WATERMARK_CACHE_LOCK:
+            hit = _WATERMARK_CACHE.get(cache_key)
+            if hit is not None and hit[0] > now_mono:
+                return hit[1]
+    row = db.execute(
+        select(
+            select(func.max(PullRequest.id)).scalar_subquery(),
+            select(func.max(PullRequest.updated_at_github))
+            .where(PullRequest.state == "OPEN")
+            .scalar_subquery(),
+            select(func.max(PullRequest.github_context_synced_at))
+            .where(PullRequest.state == "OPEN")
+            .scalar_subquery(),
+            select(func.count(PullRequest.id))
+            .where(PullRequest.state == "OPEN")
+            .scalar_subquery(),
+            select(func.max(BotReviewRun.id)).scalar_subquery(),
+            select(func.max(BotReviewRun.completed_at)).scalar_subquery(),
+            select(func.max(BotFinding.id)).scalar_subquery(),
+            select(func.max(BotFinding.reconciled_at)).scalar_subquery(),
+            select(func.max(ReviewJob.id)).scalar_subquery(),
+            select(func.count(ReviewJob.id))
+            .where(ReviewJob.status == "running")
+            .scalar_subquery(),
+            select(func.count(ReviewJob.id))
+            .where(ReviewJob.status == "queued")
+            .scalar_subquery(),
+            select(func.max(Repo.id)).scalar_subquery(),
+        )
+    ).one()
+    val = tuple(row)
+    if cache_key is not None:
+        with _WATERMARK_CACHE_LOCK:
+            if len(_WATERMARK_CACHE) > 64:
+                _WATERMARK_CACHE.clear()
+            _WATERMARK_CACHE[cache_key] = (now_mono + _WATERMARK_CACHE_TTL_SECONDS, val)
+    return val
 
 
 def _clear_agy_caches() -> None:
+    global _AGY_CACHE_GEN
     with _AGY_CACHE_LOCK:
+        _AGY_CACHE_GEN += 1
         _AGY_STATUS_CACHE.clear()
+        _AGY_STATUS_REFRESHING.clear()
         _AGY_QUOTA_CACHE.clear()
         _AGY_QUOTA_REFRESHING.clear()
 
@@ -835,23 +1048,29 @@ def _refresh_agy_quota_in_background(agy_bin: str) -> None:
         if agy_bin in _AGY_QUOTA_REFRESHING:
             return
         _AGY_QUOTA_REFRESHING.add(agy_bin)
+        start_gen = _AGY_CACHE_GEN
 
     def _run() -> None:
         try:
             quota = _stamp_quota_captured_at(get_agy_usage(agy_bin, timeout=10.0))
             with _AGY_CACHE_LOCK:
-                _AGY_QUOTA_CACHE[agy_bin] = (time.monotonic(), quota)
+                if _AGY_CACHE_GEN == start_gen:
+                    _AGY_QUOTA_CACHE[agy_bin] = (time.monotonic(), quota)
         except Exception:
             logger.debug("Background agy usage refresh failed for %s", agy_bin, exc_info=True)
         finally:
             with _AGY_CACHE_LOCK:
                 _AGY_QUOTA_REFRESHING.discard(agy_bin)
 
-    threading.Thread(
-        target=_run,
-        name=f"agy-quota-refresh-{agy_bin}",
-        daemon=True,
-    ).start()
+    try:
+        threading.Thread(
+            target=_run,
+            name=f"agy-quota-refresh-{agy_bin}",
+            daemon=True,
+        ).start()
+    except Exception:
+        with _AGY_CACHE_LOCK:
+            _AGY_QUOTA_REFRESHING.discard(agy_bin)
 
 
 def _agy_quota_cached(
@@ -887,6 +1106,7 @@ def _agy_quota_cached(
             _refresh_agy_quota_in_background(agy_bin)
             return stale_val
         if not allow_cold_sync:
+            _refresh_agy_quota_in_background(agy_bin)
             return None
     quota = _stamp_quota_captured_at(get_agy_usage(agy_bin, timeout=10.0))
     with _AGY_CACHE_LOCK:
@@ -911,14 +1131,9 @@ _PULLS_SSE_MAX_DURATION_SECONDS = 3600.0
 _PULLS_SSE_MAX_CONCURRENT = 100
 
 
-def _agy_status_cached(agy_bin: str, *, refresh: bool = False) -> dict[str, Any]:
-    """Auth status + live eligibility/quota for the settings card, cached to keep page loads cheap."""
-    now = time.monotonic()
-    if not refresh:
-        with _AGY_CACHE_LOCK:
-            cached = _AGY_STATUS_CACHE.get(agy_bin)
-            if cached is not None and now - cached[0] < _AGY_STATUS_CACHE_TTL_SECONDS:
-                return cached[1]
+def _fetch_and_store_agy_status(
+    agy_bin: str, *, expected_gen: int | None = None
+) -> dict[str, Any]:
     status = dict(get_agy_auth_status(agy_bin))
     if status.get("signed_in"):
         quota = _stamp_quota_captured_at(get_agy_usage(agy_bin))
@@ -941,7 +1156,8 @@ def _agy_status_cached(agy_bin: str, *, refresh: bool = False) -> dict[str, Any]
             "verification_url": verification_url,
         }
         with _AGY_CACHE_LOCK:
-            _AGY_QUOTA_CACHE[agy_bin] = (time.monotonic(), quota)
+            if expected_gen is None or _AGY_CACHE_GEN == expected_gen:
+                _AGY_QUOTA_CACHE[agy_bin] = (time.monotonic(), quota)
     else:
         status = {
             **status,
@@ -950,8 +1166,55 @@ def _agy_status_cached(agy_bin: str, *, refresh: bool = False) -> dict[str, Any]
             "verification_url": None,
         }
     with _AGY_CACHE_LOCK:
-        _AGY_STATUS_CACHE[agy_bin] = (time.monotonic(), status)
+        if expected_gen is None or _AGY_CACHE_GEN == expected_gen:
+            _AGY_STATUS_CACHE[agy_bin] = (time.monotonic(), status)
     return status
+
+
+def _refresh_agy_status_in_background(agy_bin: str) -> None:
+    with _AGY_CACHE_LOCK:
+        if agy_bin in _AGY_STATUS_REFRESHING:
+            return
+        _AGY_STATUS_REFRESHING.add(agy_bin)
+        start_gen = _AGY_CACHE_GEN
+
+    def _run() -> None:
+        try:
+            _fetch_and_store_agy_status(agy_bin, expected_gen=start_gen)
+        except Exception:
+            logger.debug("Background agy status refresh failed for %s", agy_bin, exc_info=True)
+        finally:
+            with _AGY_CACHE_LOCK:
+                _AGY_STATUS_REFRESHING.discard(agy_bin)
+
+    try:
+        threading.Thread(
+            target=_run,
+            name=f"agy-status-refresh-{agy_bin}",
+            daemon=True,
+        ).start()
+    except Exception:
+        with _AGY_CACHE_LOCK:
+            _AGY_STATUS_REFRESHING.discard(agy_bin)
+
+
+def _agy_status_cached(agy_bin: str, *, refresh: bool = False) -> dict[str, Any]:
+    """Auth status + live eligibility/quota for the settings card, with stale-while-revalidate."""
+    now = time.monotonic()
+    if not refresh:
+        stale_val: dict[str, Any] | None = None
+        with _AGY_CACHE_LOCK:
+            cached = _AGY_STATUS_CACHE.get(agy_bin)
+            if cached is not None:
+                age = now - cached[0]
+                if age < _AGY_STATUS_CACHE_TTL_SECONDS:
+                    return cached[1]
+                if age < _AGY_QUOTA_STALE_MAX_SECONDS:
+                    stale_val = cached[1]
+        if stale_val is not None:
+            _refresh_agy_status_in_background(agy_bin)
+            return stale_val
+    return _fetch_and_store_agy_status(agy_bin)
 
 
 _GLOBAL_SETTING_MULTI_ORG_DETAIL = (
@@ -1113,31 +1376,35 @@ def _reviewer_backend_payload(
 ) -> dict[str, Any]:
     strict = is_multi_org_strict(db, settings)
     allow_app_fallback = not strict
+    org_row = db.get(Organization, org_id) if org_id is not None else None
     org_agy_allowed = is_org_agy_allowed(
-        db, settings, org_id=org_id, require_local_runtime=False
+        db, settings, org=org_row, org_id=org_id, require_local_runtime=False
     )
     org_agy_local = is_org_agy_allowed(
-        db, settings, org_id=org_id, require_local_runtime=True
+        db, settings, org=org_row, org_id=org_id, require_local_runtime=True
     )
     override = (
         load_backend_override(db, org_id=org_id, allow_app_fallback=True)
         if org_agy_allowed
         else None
     )
-    effective_backend = resolve_backend(
-        db, settings, org_id=org_id, require_local_runtime=True
-    )
-    effective_review_model, effective_fast_model = resolve_models(
-        db, settings, org_id=org_id
-    )
-    model_override = load_model_overrides(
-        db, org_id=org_id, allow_app_fallback=allow_app_fallback
+    if not org_agy_local:
+        effective_backend = "gemini-api"
+    elif override is not None:
+        effective_backend = override["backend"]
+    else:
+        effective_backend = settings.backend
+    (
+        effective_provider,
+        effective_review_model,
+        effective_fast_model,
+        model_override,
+    ) = resolve_model_and_provider_settings(
+        db, settings, org_id=org_id, allow_app_fallback=allow_app_fallback
     )
     provider_state = list_org_configured_providers(db, settings, org_id=org_id)
     configured = provider_state["configured_providers"]
     previews = provider_state["provider_key_previews"]
-    effective_provider = resolve_provider(db, settings, org_id=org_id)
-    org_row = db.get(Organization, org_id) if org_id is not None else None
     daily_budget = (
         float(org_row.daily_spend_cap_usd)
         if org_row is not None and org_row.daily_spend_cap_usd is not None
@@ -1234,81 +1501,201 @@ def _build_kb_cost_context(
     review_model: str,
     *,
     effective_backend: str = "gemini-api",
+    all_org_repos: list[tuple[int, str]] | None = None,
 ) -> tuple[dict[int, dict[str, Any]], dict[str, Any]]:
     now_utc = datetime.now(UTC)
     day_start = now_utc.replace(hour=0, minute=0, second=0, microsecond=0)
     month_start = day_start.replace(day=1)
-    repo_ids = {r.id for r in repos}
-    today_kb = (
-        float(
-            db.scalar(
-                select(func.coalesce(func.sum(KbSnapshot.cost_usd), 0.0)).where(
-                    KbSnapshot.repo_id.in_(repo_ids),
-                    KbSnapshot.created_at >= day_start,
-                )
-            )
-            or 0.0
-        )
-        if repo_ids
-        else 0.0
+    page_repo_ids = {r.id for r in repos}
+    scope_pairs = (
+        all_org_repos
+        if all_org_repos is not None
+        else [(r.id, str(r.kb_tier or "standard")) for r in repos]
     )
-    mtd_kb = (
-        float(
-            db.scalar(
-                select(func.coalesce(func.sum(KbSnapshot.cost_usd), 0.0)).where(
-                    KbSnapshot.repo_id.in_(repo_ids),
-                    KbSnapshot.created_at >= month_start,
-                )
-            )
-            or 0.0
-        )
-        if repo_ids
-        else 0.0
-    )
-    tier_by_repo = {r.id: normalize_kb_tier(r.kb_tier) for r in repos}
-    earliest = _earliest_billed_kb_ids(db, repo_ids)
-    snaps = (
-        db.execute(
-            select(
-                KbSnapshot.id,
-                KbSnapshot.repo_id,
-                KbSnapshot.commit_sha,
-                KbSnapshot.cost_usd,
-                KbSnapshot.prompt_tokens,
-                KbSnapshot.created_at,
-            )
-            .where(KbSnapshot.repo_id.in_(repo_ids))
-            .order_by(KbSnapshot.created_at.desc(), KbSnapshot.id.desc())
-        ).all()
-        if repo_ids
-        else []
-    )
+    scope_repo_ids = {int(rid) for rid, _ in scope_pairs}
+    tier_by_repo = {int(rid): normalize_kb_tier(tier) for rid, tier in scope_pairs}
+    for r in repos:
+        tier_by_repo.setdefault(r.id, normalize_kb_tier(r.kb_tier))
+
+    today_kb = 0.0
+    mtd_kb = 0.0
     last_snap: dict[int, tuple[Any, str | None]] = {}
     last_initial: dict[int, float] = {}
     last_refresh: dict[int, float] = {}
-    tier_initial_costs: dict[str, list[float]] = {}
-    tier_refresh_costs: dict[str, list[float]] = {}
-    for snap_id, snap_repo_id, snap_sha, snap_cost_raw, snap_prompt, snap_created in snaps:
-        last_snap.setdefault(snap_repo_id, (snap_created, snap_sha))
-        cost = float(snap_cost_raw or 0.0)
-        if cost <= 0 and (snap_prompt or 0) == 0:
-            kind = "import"
-        elif earliest.get(snap_repo_id) == snap_id:
-            kind = "initial"
-        else:
-            kind = "refresh"
-        if cost <= 0:
-            continue
-        tier = tier_by_repo.get(snap_repo_id, "standard")
-        if kind == "initial":
-            last_initial.setdefault(snap_repo_id, cost)
-            tier_initial_costs.setdefault(tier, []).append(cost)
-        elif kind == "refresh":
-            last_refresh.setdefault(snap_repo_id, cost)
-            tier_refresh_costs.setdefault(tier, []).append(cost)
+    tier_initial_sum: dict[str, float] = {}
+    tier_initial_cnt: dict[str, int] = {}
+    tier_refresh_sum: dict[str, float] = {}
+    tier_refresh_cnt: dict[str, int] = {}
 
-    def _avg(vals: list[float] | None) -> float | None:
-        return round(sum(vals) / len(vals), 4) if vals else None
+    if scope_repo_ids:
+        # Chunk repo IDs (<=40 per batch) so every query — including refresh queries that bind both
+        # repo_ids and per-chunk earliest snapshot IDs (<=81 params) — stays safely below Cloudflare D1's
+        # 100-bind-parameter SQL limit regardless of org size.
+        # Batch Phase 1 (spend, earliest billed, latest snapshot) in ONE D1 /batch round-trip,
+        # and Phase 2 (latest refresh + tier refresh averages) in ONE D1 /batch round-trip.
+        scope_ids_sorted = sorted(scope_repo_ids)
+        scope_chunks = [scope_ids_sorted[i : i + 40] for i in range(0, len(scope_ids_sorted), 40)]
+        page_ids_sorted = sorted(page_repo_ids)
+        page_chunks = [page_ids_sorted[i : i + 80] for i in range(0, len(page_ids_sorted), 80)]
+
+        p1_stmts: list[Any] = []
+        spend_idxs: list[int] = []
+        init_idxs: list[tuple[list[int], int]] = []
+        latest_idxs: list[int] = []
+
+        for chunk_ids in scope_chunks:
+            spend_idxs.append(len(p1_stmts))
+            p1_stmts.append(
+                select(
+                    func.coalesce(
+                        func.sum(
+                            sql_case(
+                                (KbSnapshot.created_at >= day_start, KbSnapshot.cost_usd),
+                                else_=0.0,
+                            )
+                        ),
+                        0.0,
+                    ),
+                    func.coalesce(func.sum(KbSnapshot.cost_usd), 0.0),
+                ).where(
+                    KbSnapshot.repo_id.in_(chunk_ids),
+                    KbSnapshot.created_at >= month_start,
+                )
+            )
+            rn_initial = (
+                func.row_number()
+                .over(
+                    partition_by=KbSnapshot.repo_id,
+                    order_by=(KbSnapshot.created_at.asc(), KbSnapshot.id.asc()),
+                )
+                .label("rn")
+            )
+            initial_subq = (
+                select(
+                    KbSnapshot.id.label("id"),
+                    KbSnapshot.repo_id.label("repo_id"),
+                    KbSnapshot.cost_usd.label("cost_usd"),
+                    rn_initial,
+                )
+                .where(KbSnapshot.repo_id.in_(chunk_ids), KbSnapshot.cost_usd > 0)
+                .subquery()
+            )
+            init_idxs.append((chunk_ids, len(p1_stmts)))
+            p1_stmts.append(
+                select(initial_subq.c.id, initial_subq.c.repo_id, initial_subq.c.cost_usd).where(
+                    initial_subq.c.rn == 1
+                )
+            )
+
+        for page_chunk in page_chunks:
+            rn_latest = (
+                func.row_number()
+                .over(
+                    partition_by=KbSnapshot.repo_id,
+                    order_by=(KbSnapshot.created_at.desc(), KbSnapshot.id.desc()),
+                )
+                .label("rn")
+            )
+            latest_subq = (
+                select(
+                    KbSnapshot.repo_id.label("repo_id"),
+                    KbSnapshot.created_at.label("created_at"),
+                    KbSnapshot.commit_sha.label("commit_sha"),
+                    rn_latest,
+                )
+                .where(KbSnapshot.repo_id.in_(page_chunk))
+                .subquery()
+            )
+            latest_idxs.append(len(p1_stmts))
+            p1_stmts.append(
+                select(
+                    latest_subq.c.repo_id, latest_subq.c.created_at, latest_subq.c.commit_sha
+                ).where(latest_subq.c.rn == 1)
+            )
+
+        p1_res = execute_read_batch(db, p1_stmts)
+        for idx in spend_idxs:
+            spend_row = p1_res[idx].first()
+            if spend_row is not None:
+                today_kb += float(spend_row[0] or 0.0)
+                mtd_kb += float(spend_row[1] or 0.0)
+
+        p2_stmts: list[Any] = []
+        ref_latest_idxs: list[int] = []
+        ref_tier_idxs: list[int] = []
+
+        for chunk_ids, idx in init_idxs:
+            chunk_earliest_ids: list[int] = []
+            for sid, rid, cost_raw in p1_res[idx].all():
+                chunk_earliest_ids.append(int(sid))
+                rid_i = int(rid)
+                cost_val = float(cost_raw or 0.0)
+                if rid_i in page_repo_ids:
+                    last_initial[rid_i] = cost_val
+                tier = tier_by_repo.get(rid_i, "standard")
+                tier_initial_sum[tier] = tier_initial_sum.get(tier, 0.0) + cost_val
+                tier_initial_cnt[tier] = tier_initial_cnt.get(tier, 0) + 1
+
+            if chunk_earliest_ids:
+                chunk_page_ids = [rid for rid in chunk_ids if rid in page_repo_ids]
+                if chunk_page_ids:
+                    rn_ref = (
+                        func.row_number()
+                        .over(
+                            partition_by=KbSnapshot.repo_id,
+                            order_by=(KbSnapshot.created_at.desc(), KbSnapshot.id.desc()),
+                        )
+                        .label("rn")
+                    )
+                    ref_subq = (
+                        select(
+                            KbSnapshot.repo_id.label("repo_id"),
+                            KbSnapshot.cost_usd.label("cost_usd"),
+                            rn_ref,
+                        )
+                        .where(
+                            KbSnapshot.repo_id.in_(chunk_page_ids),
+                            KbSnapshot.cost_usd > 0,
+                            KbSnapshot.id.not_in(chunk_earliest_ids),
+                        )
+                        .subquery()
+                    )
+                    ref_latest_idxs.append(len(p2_stmts))
+                    p2_stmts.append(
+                        select(ref_subq.c.repo_id, ref_subq.c.cost_usd).where(ref_subq.c.rn == 1)
+                    )
+                ref_tier_idxs.append(len(p2_stmts))
+                p2_stmts.append(
+                    select(
+                        KbSnapshot.repo_id,
+                        func.coalesce(func.sum(KbSnapshot.cost_usd), 0.0),
+                        func.count(KbSnapshot.id),
+                    )
+                    .where(
+                        KbSnapshot.repo_id.in_(chunk_ids),
+                        KbSnapshot.cost_usd > 0,
+                        KbSnapshot.id.not_in(chunk_earliest_ids),
+                    )
+                    .group_by(KbSnapshot.repo_id)
+                )
+
+        for idx in latest_idxs:
+            for rid, created_at, sha in p1_res[idx].all():
+                last_snap[int(rid)] = (created_at, sha)
+
+        if p2_stmts:
+            p2_res = execute_read_batch(db, p2_stmts)
+            for idx in ref_latest_idxs:
+                for rid, cost_raw in p2_res[idx].all():
+                    last_refresh[int(rid)] = float(cost_raw or 0.0)
+            for idx in ref_tier_idxs:
+                for rid, cost_sum, cnt_val in p2_res[idx].all():
+                    tier = tier_by_repo.get(int(rid), "standard")
+                    tier_refresh_sum[tier] = tier_refresh_sum.get(tier, 0.0) + float(cost_sum or 0.0)
+                    tier_refresh_cnt[tier] = tier_refresh_cnt.get(tier, 0) + int(cnt_val or 0)
+
+    def _avg(total_sum: float, count: int) -> float | None:
+        return round(total_sum / count, 4) if count > 0 else None
 
     per_repo: dict[int, dict[str, Any]] = {}
     for r in repos:
@@ -1318,8 +1705,12 @@ def _build_kb_cost_context(
             "review_model": review_model,
             "last_initial_cost_usd": round(last_initial[r.id], 4) if r.id in last_initial else None,
             "last_refresh_cost_usd": round(last_refresh[r.id], 4) if r.id in last_refresh else None,
-            "avg_tier_initial_cost_usd": _avg(tier_initial_costs.get(tier)),
-            "avg_tier_refresh_cost_usd": _avg(tier_refresh_costs.get(tier)),
+            "avg_tier_initial_cost_usd": _avg(
+                tier_initial_sum.get(tier, 0.0), tier_initial_cnt.get(tier, 0)
+            ),
+            "avg_tier_refresh_cost_usd": _avg(
+                tier_refresh_sum.get(tier, 0.0), tier_refresh_cnt.get(tier, 0)
+            ),
             "last_snapshot_at": latest[0].isoformat() if latest and latest[0] else None,
             "last_snapshot_sha": latest[1] if latest else None,
         }
@@ -1381,6 +1772,9 @@ def _build_filters(
     author: list[str] | None,
     exclude_bots: bool,
     source: str,
+    *,
+    org_id: int | None = None,
+    strict_multi_org: bool = False,
 ) -> AnalyticsFilters:
     try:
         s_utc, e_utc, _, gran = resolve_range(start_time, end_time, time_zone, granularity)
@@ -1396,7 +1790,31 @@ def _build_filters(
         author_logins=author,
         exclude_bots=exclude_bots,
         source=source,
+        org_id=org_id,
+        strict_multi_org=strict_multi_org,
     )
+
+
+def _sanitize_csv_cell(value: Any) -> Any:
+    if not isinstance(value, str) or not value:
+        return value
+    if value[0] in ("\t", "\r", "\n"):
+        return "'" + value
+    stripped = value.lstrip(" \t\r\n")
+    if not stripped:
+        return value
+    first = stripped[0]
+    if first in ("=", "+", "@"):
+        return "'" + value
+    if first == "-":
+        try:
+            num = float(stripped)
+            if math.isfinite(num):
+                return value
+        except ValueError:
+            pass
+        return "'" + value
+    return value
 
 
 def _extract_trace_prereview_meta(trace_json: Any) -> tuple[str | None, int | None, str | None]:
@@ -1427,19 +1845,16 @@ def _extract_trace_fallback_meta(trace_json: Any) -> tuple[str | None, str | Non
     return fallback_from, fallback_reason
 
 
-def _query_active_review_jobs(
+def _build_active_review_jobs_queries(
     db: Session,
     settings: Settings,
     *,
     repo: str | None = None,
     pr: int | None = None,
-    source: Literal["all", "bisect", "greptile"] = "all",
     limit: int = 100,
     org_id: int | None = None,
-) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    """Return active queued/running `ReviewJob` rows (running first, then FIFO queued) + counts."""
-    if source == "greptile":
-        return [], {"running": 0, "queued": 0}
+) -> tuple[Any, Any]:
+    """Return `(rows_stmt, overflow_counts_stmt)` for active queued/running `ReviewJob` rows."""
     repo_clean = (repo or "").strip() or None
     base_where: list[Any] = [ReviewJob.status.in_(("queued", "running"))]
     org_clause = org_id_filter_clause(Repo.org_id, org_id, db, settings)
@@ -1450,34 +1865,33 @@ def _query_active_review_jobs(
     if pr is not None:
         base_where.append(ReviewJob.pr_number == pr)
 
-    count_rows = db.execute(
+    status_order = sql_case((ReviewJob.status == "running", 0), else_=1)
+    rows_stmt = (
+        select(ReviewJob, Repo.full_name)
+        .join(Repo, Repo.id == ReviewJob.repo_id)
+        .options(defer(ReviewJob.trigger_hint))
+        .where(*base_where)
+        .order_by(status_order, ReviewJob.locked_at.asc(), ReviewJob.created_at.asc(), ReviewJob.id.asc())
+        .limit(limit)
+    )
+    counts_stmt = (
         select(ReviewJob.status, func.count(ReviewJob.id))
         .join(Repo, Repo.id == ReviewJob.repo_id)
         .where(*base_where)
         .group_by(ReviewJob.status)
-    ).all()
-    counts = {"running": 0, "queued": 0}
-    for st, cnt in count_rows:
-        if st in counts:
-            counts[st] = int(cnt or 0)
+    )
+    return rows_stmt, counts_stmt
 
-    status_order = sql_case((ReviewJob.status == "running", 0), else_=1)
-    rows = db.execute(
-        select(ReviewJob, Repo.full_name)
-        .join(Repo, Repo.id == ReviewJob.repo_id)
-        .where(*base_where)
-        .order_by(status_order, ReviewJob.locked_at.asc(), ReviewJob.created_at.asc(), ReviewJob.id.asc())
-        .limit(limit)
-    ).all()
-    if not rows:
-        return [], counts
 
-    pairs = {(j.repo_id, j.pr_number) for j, _ in rows}
-    pr_meta: dict[tuple[int, int], tuple[str, str, str]] = {}
-    if pairs:
-        rids = {rid for rid, _ in pairs}
-        nums = {num for _, num in pairs}
-        for rid, num, title, url, author in db.execute(
+def _build_active_jobs_pr_meta_stmts(
+    missing_pairs: list[tuple[int, int]],
+) -> list[Any]:
+    stmts: list[Any] = []
+    for i in range(0, len(missing_pairs), 40):
+        chunk = missing_pairs[i : i + 40]
+        rids = {rid for rid, _ in chunk}
+        nums = {num for _, num in chunk}
+        stmts.append(
             select(
                 PullRequest.repo_id,
                 PullRequest.number,
@@ -1485,10 +1899,17 @@ def _query_active_review_jobs(
                 PullRequest.url,
                 PullRequest.author_login,
             ).where(PullRequest.repo_id.in_(rids), PullRequest.number.in_(nums))
-        ).all():
-            if (rid, num) in pairs:
-                pr_meta[(rid, num)] = (title or "", url or "", author or "")
+        )
+    return stmts
 
+
+def _assemble_active_review_jobs(
+    rows: list[Any],
+    *,
+    settings: Settings,
+    counts: dict[str, int],
+    pr_meta: dict[tuple[int, int], tuple[str, str, str]],
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
     items: list[dict[str, Any]] = []
     for j, repo_name in rows:
         title, url, author = pr_meta.get((j.repo_id, j.pr_number), ("", "", ""))
@@ -1510,95 +1931,462 @@ def _query_active_review_jobs(
                 "error_message": j.error_message,
                 "created_at": j.created_at.isoformat(),
                 "locked_at": j.locked_at.isoformat() if j.locked_at else None,
+                "heartbeat_at": j.heartbeat_at.isoformat() if j.heartbeat_at else None,
                 "next_attempt_at": j.next_attempt_at.isoformat() if j.next_attempt_at else None,
             }
         )
     return items, counts
 
 
-def _query_pulls_items(
+def _query_active_review_jobs(
     db: Session,
+    settings: Settings,
     *,
-    agy_bin: str | None = None,
     repo: str | None = None,
     pr: int | None = None,
     source: Literal["all", "bisect", "greptile"] = "all",
+    limit: int = 100,
+    org_id: int | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Return active queued/running `ReviewJob` rows (running first, then FIFO queued) + counts."""
+    if source == "greptile":
+        return [], {"running": 0, "queued": 0}
+    rows_stmt, counts_stmt = _build_active_review_jobs_queries(
+        db, settings, repo=repo, pr=pr, limit=limit, org_id=org_id
+    )
+    rows = list(db.execute(rows_stmt).all())
+    if not rows:
+        return [], {"running": 0, "queued": 0}
+
+    counts = {"running": 0, "queued": 0}
+    pairs = {(j.repo_id, j.pr_number) for j, _ in rows}
+    pr_meta_stmts = _build_active_jobs_pr_meta_stmts(sorted(pairs))
+    need_overflow_counts = len(rows) >= limit
+
+    b2_stmts: list[Any] = []
+    idx_overflow = None
+    if need_overflow_counts:
+        idx_overflow = len(b2_stmts)
+        b2_stmts.append(counts_stmt)
+    else:
+        for j, _ in rows:
+            if j.status in counts:
+                counts[j.status] += 1
+    meta_start = len(b2_stmts)
+    b2_stmts.extend(pr_meta_stmts)
+
+    pr_meta: dict[tuple[int, int], tuple[str, str, str]] = {}
+    if b2_stmts:
+        b2_res = execute_read_batch(db, b2_stmts)
+        if idx_overflow is not None:
+            for st, cnt in b2_res[idx_overflow].all():
+                if st in counts:
+                    counts[st] = int(cnt or 0)
+        for res_meta in b2_res[meta_start:]:
+            for rid, num, title, url, author in res_meta.all():
+                if (rid, num) in pairs:
+                    pr_meta[(rid, num)] = (title or "", url or "", author or "")
+
+    return _assemble_active_review_jobs(rows, settings=settings, counts=counts, pr_meta=pr_meta)
+
+
+def _parse_pos_int_opt(raw: Any) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        v = int(str(raw).strip())
+        return v if v > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _clean_opt_text(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    return s or None
+
+
+def _list_pr_files_bounded(
+    gh: Any, owner: str, name: str, pr_number: int, *, max_pages: int = 1
+) -> list[dict[str, Any]]:
+    """Call `list_pull_request_files` bounded to `max_pages` while tolerating 3-arg test fakes."""
+    try:
+        return list(gh.list_pull_request_files(owner, name, pr_number, max_pages=max_pages))
+    except TypeError:
+        return list(gh.list_pull_request_files(owner, name, pr_number))
+
+
+PullsRunsSortBy = Literal[
+    "started_at",
+    "pr",
+    "confidence_score",
+    "round_number",
+    "findings_count",
+    "pr_author",
+    "reviewer",
+    "effort",
+    "cache_hit_pct",
+    "latency_ms",
+    "cost",
+]
+
+
+def _build_pulls_items_queries(
+    db: Session,
+    *,
+    repo: str | None = None,
+    pr: int | None = None,
+    source: Literal["all", "bisect", "greptile"] = "all",
+    sort_by: PullsRunsSortBy = "started_at",
+    sort_dir: SortDir = "desc",
     limit: int = 30,
     offset: int = 0,
     org_id: int | None = None,
     settings: Settings | None = None,
-) -> list[dict[str, Any]]:
+) -> tuple[Any, Any]:
+    """Return `(rows_stmt, count_stmt)` for scalar-projected `BotReviewRun` listings."""
     repo_clean = (repo or "").strip() or None
     stmt = (
-        select(BotReviewRun, Repo.full_name)
-        .join(Repo, Repo.id == BotReviewRun.repo_id)
-        .options(
-            defer(BotReviewRun.summary_markdown),
-            defer(BotReviewRun.mermaid_diagram),
+        select(
+            BotReviewRun.id.label("id"),
+            BotReviewRun.source.label("source"),
+            BotReviewRun.backend.label("backend"),
+            BotReviewRun.repo_id.label("repo_id"),
+            BotReviewRun.pull_request_id.label("pull_request_id"),
+            BotReviewRun.pr_number.label("pr_number"),
+            BotReviewRun.pr_author_login.label("pr_author_login"),
+            BotReviewRun.triggered_by.label("triggered_by"),
+            BotReviewRun.round_number.label("round_number"),
+            BotReviewRun.head_sha.label("head_sha"),
+            BotReviewRun.shadow_mode.label("shadow_mode"),
+            BotReviewRun.status.label("status"),
+            BotReviewRun.confidence_score.label("confidence_score"),
+            BotReviewRun.impact_level.label("impact_level"),
+            BotReviewRun.model.label("model"),
+            BotReviewRun.thinking_level.label("thinking_level"),
+            BotReviewRun.turns_used.label("turns_used"),
+            BotReviewRun.prompt_tokens.label("prompt_tokens"),
+            BotReviewRun.cached_tokens.label("cached_tokens"),
+            BotReviewRun.output_tokens.label("output_tokens"),
+            BotReviewRun.thinking_tokens.label("thinking_tokens"),
+            BotReviewRun.budget_exhausted.label("budget_exhausted"),
+            BotReviewRun.cost_usd.label("cost_usd"),
+            BotReviewRun.latency_ms.label("latency_ms"),
+            BotReviewRun.started_at.label("started_at"),
+            BotReviewRun.completed_at.label("completed_at"),
+            BotReviewRun.effort_reason.label("effort_reason"),
+            BotReviewRun.local_prereview_id.label("local_prereview_id"),
+            BotReviewRun.local_prereview_by.label("local_prereview_by"),
+            BotReviewRun.fallback_from_backend.label("fallback_from_backend"),
+            BotReviewRun.fallback_reason.label("fallback_reason"),
+            BotReviewRun.billing_mode.label("billing_mode"),
+            BotReviewRun.cli_weekly_usage_pct.label("cli_weekly_usage_pct"),
+            BotReviewRun.cli_5h_usage_pct.label("cli_5h_usage_pct"),
+            BotReviewRun.cli_usage_method.label("cli_usage_method"),
+            Repo.full_name.label("repo_full_name"),
         )
+        .join(Repo, Repo.id == BotReviewRun.repo_id)
     )
+    where_clauses: list[Any] = []
     if settings is not None:
         org_clause = org_id_filter_clause(Repo.org_id, org_id, db, settings)
         if org_clause is not None:
-            stmt = stmt.where(org_clause)
+            where_clauses.append(org_clause)
     elif org_id is not None:
-        stmt = stmt.where(Repo.org_id == org_id)
+        where_clauses.append(Repo.org_id == org_id)
     if repo_clean:
-        stmt = stmt.where((Repo.full_name == repo_clean) | (Repo.name == repo_clean))
+        where_clauses.append((Repo.full_name == repo_clean) | (Repo.name == repo_clean))
     if pr is not None:
-        stmt = stmt.where(BotReviewRun.pr_number == pr)
+        where_clauses.append(BotReviewRun.pr_number == pr)
     if source != "all":
-        stmt = stmt.where(BotReviewRun.source == source)
-    stmt = stmt.order_by(BotReviewRun.started_at.desc(), BotReviewRun.id.desc()).offset(offset).limit(limit)
-    rows = db.execute(stmt).all()
-    run_ids = [r.id for r, _ in rows]
+        where_clauses.append(BotReviewRun.source == source)
+    if where_clauses:
+        stmt = stmt.where(*where_clauses)
+    is_desc = sort_dir == "desc"
+    tie_break = (BotReviewRun.started_at.desc(), BotReviewRun.id.desc())
+    if sort_by == "pr":
+        order_by_cols: tuple[Any, ...] = (
+            (
+                func.lower(Repo.full_name).desc(),
+                BotReviewRun.pr_number.desc(),
+                BotReviewRun.round_number.desc(),
+                BotReviewRun.id.desc(),
+            )
+            if is_desc
+            else (
+                func.lower(Repo.full_name).asc(),
+                BotReviewRun.pr_number.asc(),
+                BotReviewRun.round_number.asc(),
+                BotReviewRun.id.asc(),
+            )
+        )
+    elif sort_by == "confidence_score":
+        order_by_cols = (
+            sql_case((BotReviewRun.confidence_score.is_(None), 1), else_=0).asc(),
+            BotReviewRun.confidence_score.desc() if is_desc else BotReviewRun.confidence_score.asc(),
+            *tie_break,
+        )
+    elif sort_by == "round_number":
+        order_by_cols = (
+            BotReviewRun.round_number.desc() if is_desc else BotReviewRun.round_number.asc(),
+            *tie_break,
+        )
+    elif sort_by == "findings_count":
+        findings_cnt_sq = (
+            select(func.count(BotFinding.id))
+            .where(BotFinding.run_id == BotReviewRun.id)
+            .correlate(BotReviewRun)
+            .scalar_subquery()
+        )
+        order_by_cols = (
+            findings_cnt_sq.desc() if is_desc else findings_cnt_sq.asc(),
+            *tie_break,
+        )
+    elif sort_by == "pr_author":
+        empty_author = sql_case(
+            (or_(BotReviewRun.pr_author_login.is_(None), BotReviewRun.pr_author_login == ""), 1),
+            else_=0,
+        )
+        order_by_cols = (
+            empty_author.asc(),
+            (
+                func.lower(BotReviewRun.pr_author_login).desc()
+                if is_desc
+                else func.lower(BotReviewRun.pr_author_login).asc()
+            ),
+            *tie_break,
+        )
+    elif sort_by == "reviewer":
+        order_by_cols = (
+            (
+                func.lower(BotReviewRun.source).desc(),
+                func.lower(BotReviewRun.backend).desc(),
+                *tie_break,
+            )
+            if is_desc
+            else (
+                func.lower(BotReviewRun.source).asc(),
+                func.lower(BotReviewRun.backend).asc(),
+                *tie_break,
+            )
+        )
+    elif sort_by == "effort":
+        effort_rank = sql_case(
+            (func.lower(BotReviewRun.thinking_level) == "xhigh", 5),
+            (func.lower(BotReviewRun.thinking_level) == "high", 4),
+            (func.lower(BotReviewRun.thinking_level) == "medium", 3),
+            (func.lower(BotReviewRun.thinking_level) == "low", 2),
+            (func.lower(BotReviewRun.thinking_level) == "auto", 1),
+            else_=None,
+        )
+        has_effort = sql_case(
+            (and_(BotReviewRun.source == "bisect", effort_rank.is_not(None)), 0),
+            else_=1,
+        )
+        order_by_cols = (
+            has_effort.asc(),
+            effort_rank.desc() if is_desc else effort_rank.asc(),
+            BotReviewRun.turns_used.desc() if is_desc else BotReviewRun.turns_used.asc(),
+            *tie_break,
+        )
+    elif sort_by == "cache_hit_pct":
+        has_cache = sql_case(
+            (and_(BotReviewRun.source == "bisect", BotReviewRun.prompt_tokens > 0), 0),
+            else_=1,
+        )
+        safe_prompt = sql_case(
+            (BotReviewRun.prompt_tokens > 0, BotReviewRun.prompt_tokens),
+            else_=1,
+        )
+        cache_ratio = cast(BotReviewRun.cached_tokens, Float) / cast(safe_prompt, Float)
+        order_by_cols = (
+            has_cache.asc(),
+            cache_ratio.desc() if is_desc else cache_ratio.asc(),
+            *tie_break,
+        )
+    elif sort_by == "latency_ms":
+        order_by_cols = (
+            sql_case((BotReviewRun.latency_ms.is_(None), 1), else_=0).asc(),
+            BotReviewRun.latency_ms.desc() if is_desc else BotReviewRun.latency_ms.asc(),
+            *tie_break,
+        )
+    elif sort_by == "cost":
+        is_bisect = sql_case((BotReviewRun.source == "bisect", 0), else_=1)
+        has_cli_pct = sql_case((BotReviewRun.cli_weekly_usage_pct.is_(None), 1), else_=0)
+        order_by_cols = (
+            is_bisect.asc(),
+            BotReviewRun.cost_usd.desc() if is_desc else BotReviewRun.cost_usd.asc(),
+            has_cli_pct.asc(),
+            (
+                BotReviewRun.cli_weekly_usage_pct.desc()
+                if is_desc
+                else BotReviewRun.cli_weekly_usage_pct.asc()
+            ),
+            *tie_break,
+        )
+    else:
+        order_by_cols = (
+            (BotReviewRun.started_at.desc(), BotReviewRun.id.desc())
+            if is_desc
+            else (BotReviewRun.started_at.asc(), BotReviewRun.id.asc())
+        )
+    stmt = stmt.order_by(*order_by_cols).offset(offset).limit(limit)
+    cnt_stmt = select(func.count(BotReviewRun.id)).join(Repo, Repo.id == BotReviewRun.repo_id)
+    if where_clauses:
+        cnt_stmt = cnt_stmt.where(*where_clauses)
+    return stmt, cnt_stmt
+
+
+def _build_pulls_items_hydration_stmts(
+    rows: list[Any],
+    *,
+    known_pr_by_id: dict[int, tuple[str, str]] | None = None,
+    known_pr_by_pair: dict[tuple[int, int], tuple[str, str]] | None = None,
+) -> tuple[list[Any], int, int]:
+    """Build finding-count + PR-meta hydration statements for run rows."""
+    run_ids = [int(r["id"]) for r in rows]
+    run_id_chunks = [run_ids[i : i + 80] for i in range(0, len(run_ids), 80)]
+    meta_stmts: list[Any] = [
+        select(BotFinding.run_id, func.count(BotFinding.id))
+        .where(BotFinding.run_id.in_(r_chunk))
+        .group_by(BotFinding.run_id)
+        for r_chunk in run_id_chunks
+    ]
+    n_count_stmts = len(meta_stmts)
+    have_ids = set(known_pr_by_id.keys()) if known_pr_by_id else set()
+    have_pairs = set(known_pr_by_pair.keys()) if known_pr_by_pair else set()
+
+    pr_ids_needed = {
+        int(r["pull_request_id"])
+        for r in rows
+        if r["pull_request_id"] is not None
+        and int(r["pull_request_id"]) not in have_ids
+        and (int(r["repo_id"]), int(r["pr_number"])) not in have_pairs
+    }
+    for i in range(0, len(pr_ids_needed), 80):
+        chunk = list(pr_ids_needed)[i : i + 80]
+        meta_stmts.append(
+            select(
+                PullRequest.id,
+                PullRequest.repo_id,
+                PullRequest.number,
+                PullRequest.title,
+                PullRequest.url,
+            ).where(PullRequest.id.in_(chunk))
+        )
+    n_pr_id_stmts = len(meta_stmts) - n_count_stmts
+
+    # Also batch any runs with NULL pull_request_id directly into Batch 2 so no 3rd RTT occurs.
+    null_id_pairs = sorted(
+        {
+            (int(r["repo_id"]), int(r["pr_number"]))
+            for r in rows
+            if r["pull_request_id"] is None
+            and (int(r["repo_id"]), int(r["pr_number"])) not in have_pairs
+        }
+    )
+    for i in range(0, len(null_id_pairs), 40):
+        pair_chunk = null_id_pairs[i : i + 40]
+        rids = {rid for rid, _ in pair_chunk}
+        nums = {num for _, num in pair_chunk}
+        meta_stmts.append(
+            select(
+                PullRequest.id,
+                PullRequest.repo_id,
+                PullRequest.number,
+                PullRequest.title,
+                PullRequest.url,
+            ).where(PullRequest.repo_id.in_(rids), PullRequest.number.in_(nums))
+        )
+    return meta_stmts, n_count_stmts, n_pr_id_stmts
+
+
+def _assemble_pulls_items_rows(
+    db: Session,
+    rows: list[Any],
+    meta_res: list[Any],
+    n_count_stmts: int,
+    *,
+    agy_bin: str | None = None,
+    known_pr_by_id: dict[int, tuple[str, str]] | None = None,
+    known_pr_by_pair: dict[tuple[int, int], tuple[str, str]] | None = None,
+) -> list[dict[str, Any]]:
+    if not rows:
+        return []
     cli_cal: dict[str, Any] | None = None
     weekly_window_start: datetime | None = None
     has_cli_rows = any(
-        is_cli_plan_run(r.backend, r.trace_json, source=r.source) for r, _ in rows
+        is_cli_plan_run(
+            r["backend"],
+            billing_mode=_clean_opt_text(r["billing_mode"]),
+            source=str(r["source"]),
+        )
+        for r in rows
     )
     if has_cli_rows:
         parsed_live: dict[str, Any] | None = None
         if agy_bin:
             _, parsed_live = _live_parsed_agy_quota(agy_bin, allow_cold_sync=False)
         cli_cal = resolve_cli_quota_calibration(db, live_quota=parsed_live)
-        if cli_cal is None and agy_bin and parsed_live is None:
-            _, parsed_live = _live_parsed_agy_quota(agy_bin, allow_cold_sync=True)
-            if parsed_live is not None:
-                cli_cal = resolve_cli_quota_calibration(db, live_quota=parsed_live)
         weekly_window_start = resolve_live_weekly_window_start(parsed_live)
-    pr_by_id, pr_by_pair = _load_pr_meta(
-        db,
-        pr_ids={r.pull_request_id for r, _ in rows if r.pull_request_id is not None},
-        repo_pr_pairs={(r.repo_id, r.pr_number) for r, _ in rows},
-    )
-    counts = (
-        dict(
-            db.execute(
-                select(BotFinding.run_id, func.count(BotFinding.id))
-                .where(BotFinding.run_id.in_(run_ids))
-                .group_by(BotFinding.run_id)
-            ).all()
-        )
-        if run_ids
-        else {}
-    )
+
+    counts: dict[int, int] = {}
+    for res_cnt in meta_res[:n_count_stmts]:
+        for run_id_k, cnt_v in res_cnt.all():
+            counts[int(run_id_k)] = int(cnt_v or 0)
+    pr_by_id: dict[int, tuple[str, str]] = dict(known_pr_by_id or {})
+    pr_by_pair: dict[tuple[int, int], tuple[str, str]] = dict(known_pr_by_pair or {})
+    repo_pr_pairs = {(int(r["repo_id"]), int(r["pr_number"])) for r in rows}
+    for res_pr in meta_res[n_count_stmts:]:
+        for pid, rid_pr, num_pr, title_pr, url_pr in res_pr.all():
+            pr_by_id[int(pid)] = (title_pr or "", url_pr or "")
+            pr_by_pair[(int(rid_pr), int(num_pr))] = (title_pr or "", url_pr or "")
+    missing_pairs = repo_pr_pairs - set(pr_by_pair.keys())
+    if missing_pairs:
+        extra_by_id, extra_by_pair = _load_pr_meta(db, repo_pr_pairs=missing_pairs)
+        pr_by_id.update(extra_by_id)
+        pr_by_pair.update(extra_by_pair)
+
     items: list[dict[str, Any]] = []
-    for r, repo_name in rows:
-        meta = pr_by_id.get(r.pull_request_id or -1) or pr_by_pair.get((r.repo_id, r.pr_number), ("", ""))
-        cache_pct = (
-            round((r.cached_tokens / r.prompt_tokens) * 100.0, 1)
-            if r.prompt_tokens > 0
+    for r in rows:
+        rid = int(r["id"])
+        repo_name = str(r["repo_full_name"])
+        pr_id_val = int(r["pull_request_id"]) if r["pull_request_id"] is not None else -1
+        meta = pr_by_id.get(pr_id_val) or pr_by_pair.get(
+            (int(r["repo_id"]), int(r["pr_number"])), ("", "")
+        )
+        prompt_tok = int(r["prompt_tokens"] or 0)
+        cached_tok = int(r["cached_tokens"] or 0)
+        cache_pct = round((cached_tok / prompt_tok) * 100.0, 1) if prompt_tok > 0 else None
+        effort_reason = _clean_opt_text(r["effort_reason"])
+        prereview_id = _parse_pos_int_opt(r["local_prereview_id"])
+        prereview_by = _clean_opt_text(r["local_prereview_by"])
+        fallback_from = _clean_opt_text(r["fallback_from_backend"])
+        fallback_reason = _clean_opt_text(r["fallback_reason"])
+        started_val = r["started_at"]
+        completed_val = r["completed_at"]
+        in_cur_week = (
+            is_run_in_weekly_window(started_val, completed_val, weekly_window_start)
+            if weekly_window_start is not None
             else None
         )
-        effort_reason, prereview_id, prereview_by = _extract_trace_prereview_meta(r.trace_json)
-        fallback_from, fallback_reason = _extract_trace_fallback_meta(r.trace_json)
-        cli = extract_run_cli_usage(r, cli_cal, weekly_window_start=weekly_window_start)
+        cli = extract_cli_usage_from_fields(
+            source=str(r["source"]),
+            backend=r["backend"],
+            cost_usd=float(r["cost_usd"] or 0.0),
+            billing_mode=_clean_opt_text(r["billing_mode"]),
+            stored_weekly_pct=r["cli_weekly_usage_pct"],
+            stored_5h_pct=r["cli_5h_usage_pct"],
+            stored_method=_clean_opt_text(r["cli_usage_method"]),
+            calibration=cli_cal,
+            in_current_weekly_window=in_cur_week,
+        )
         items.append(
             {
-                "id": r.id,
-                "source": r.source,
-                "backend": r.backend,
+                "id": rid,
+                "source": r["source"],
+                "backend": r["backend"],
                 "billing_mode": cli["billing_mode"],
                 "is_cli_plan": cli["is_cli_plan"],
                 "cli_weekly_usage_pct": (
@@ -1614,37 +2402,81 @@ def _query_pulls_items(
                 "cli_usage_method": cli["cli_usage_method"],
                 "fallback_from_backend": fallback_from,
                 "fallback_reason": fallback_reason,
-                "shadow_mode": r.shadow_mode,
+                "shadow_mode": bool(r["shadow_mode"]),
                 "repository": repo_name,
-                "pr_number": r.pr_number,
+                "pr_number": int(r["pr_number"]),
                 "pr_title": meta[0],
-                "pr_url": github_pr_url(repo_name, r.pr_number, meta[1]),
-                "pr_author": r.pr_author_login,
-                "triggered_by": r.triggered_by,
-                "round_number": r.round_number,
-                "head_sha": r.head_sha,
-                "status": r.status,
-                "confidence_score": r.confidence_score,
-                "impact_level": r.impact_level,
-                "findings_count": counts.get(r.id, 0),
-                "model": r.model,
-                "thinking_level": r.thinking_level,
+                "pr_url": github_pr_url(repo_name, int(r["pr_number"]), meta[1]),
+                "pr_author": r["pr_author_login"],
+                "triggered_by": r["triggered_by"],
+                "round_number": int(r["round_number"] or 1),
+                "head_sha": r["head_sha"],
+                "status": r["status"],
+                "confidence_score": r["confidence_score"],
+                "impact_level": r["impact_level"],
+                "findings_count": int(counts.get(rid, 0) or 0),
+                "model": r["model"],
+                "thinking_level": r["thinking_level"],
                 "effort_reason": effort_reason,
                 "local_prereview_id": prereview_id,
                 "local_prereview_by": prereview_by,
-                "turns_used": r.turns_used,
-                "prompt_tokens": r.prompt_tokens,
-                "cached_tokens": r.cached_tokens,
-                "output_tokens": r.output_tokens,
-                "thinking_tokens": r.thinking_tokens,
+                "turns_used": int(r["turns_used"] or 0),
+                "prompt_tokens": prompt_tok,
+                "cached_tokens": cached_tok,
+                "output_tokens": int(r["output_tokens"] or 0),
+                "thinking_tokens": int(r["thinking_tokens"] or 0),
                 "cache_hit_pct": cache_pct,
-                "budget_exhausted": r.budget_exhausted,
-                "cost_usd": r.cost_usd,
-                "latency_ms": r.latency_ms,
-                "started_at": r.started_at.isoformat(),
+                "budget_exhausted": bool(r["budget_exhausted"]),
+                "cost_usd": float(r["cost_usd"] or 0.0),
+                "latency_ms": r["latency_ms"],
+                "started_at": (
+                    started_val.isoformat() if hasattr(started_val, "isoformat") else str(started_val)
+                ),
             }
         )
     return items
+
+
+def _query_pulls_items(
+    db: Session,
+    *,
+    agy_bin: str | None = None,
+    repo: str | None = None,
+    pr: int | None = None,
+    source: Literal["all", "bisect", "greptile"] = "all",
+    sort_by: PullsRunsSortBy = "started_at",
+    sort_dir: SortDir = "desc",
+    limit: int = 30,
+    offset: int = 0,
+    org_id: int | None = None,
+    settings: Settings | None = None,
+    total_out: list[int] | None = None,
+) -> list[dict[str, Any]]:
+    stmt, cnt_stmt = _build_pulls_items_queries(
+        db,
+        repo=repo,
+        pr=pr,
+        source=source,
+        sort_by=sort_by,
+        sort_dir=sort_dir,
+        limit=limit,
+        offset=offset,
+        org_id=org_id,
+        settings=settings,
+    )
+    if total_out is not None:
+        r_rows, r_cnt = execute_read_batch(db, [stmt, cnt_stmt])
+        rows = list(r_rows.mappings().all())
+        total_out.append(int(r_cnt.scalar() or 0))
+    else:
+        rows = list(db.execute(stmt).mappings().all())
+    if not rows:
+        return []
+    meta_stmts, n_count_stmts, _ = _build_pulls_items_hydration_stmts(rows)
+    meta_res = execute_read_batch(db, meta_stmts)
+    return _assemble_pulls_items_rows(
+        db, rows, meta_res, n_count_stmts, agy_bin=agy_bin
+    )
 
 
 def _pulls_stream_fingerprint(
@@ -1725,45 +2557,53 @@ def _build_pulls_snapshot(
     repo: str | None = None,
     pr: int | None = None,
     source: Literal["all", "bisect", "greptile"] = "all",
+    sort_by: PullsRunsSortBy = "started_at",
+    sort_dir: SortDir = "desc",
     limit: int = 60,
     offset: int = 0,
     org_id: int | None = None,
+    include_total: bool = True,
+    include_active_jobs: bool = True,
 ) -> dict[str, Any]:
-    active_jobs, active_counts = _query_active_review_jobs(
-        db, settings, repo=repo, pr=pr, source=source, org_id=org_id
-    )
+    if include_active_jobs:
+        active_jobs, active_counts = _query_active_review_jobs(
+            db, settings, repo=repo, pr=pr, source=source, org_id=org_id
+        )
+    else:
+        active_jobs, active_counts = [], {"running": 0, "queued": 0}
     org_agy_local = is_org_agy_allowed(
         db, settings, org_id=org_id, require_local_runtime=True
     )
+    total_box: list[int] | None = [] if include_total else None
     items = _query_pulls_items(
         db,
         agy_bin=settings.agy_bin if org_agy_local else None,
         repo=repo,
         pr=pr,
         source=source,
+        sort_by=sort_by,
+        sort_dir=sort_dir,
         limit=limit,
         offset=offset,
         org_id=org_id,
         settings=settings,
+        total_out=total_box,
     )
-    repo_clean = (repo or "").strip() or None
-    cnt_stmt = select(func.count(BotReviewRun.id)).join(Repo, Repo.id == BotReviewRun.repo_id)
-    org_clause = org_id_filter_clause(Repo.org_id, org_id, db, settings)
-    if org_clause is not None:
-        cnt_stmt = cnt_stmt.where(org_clause)
-    if repo_clean:
-        cnt_stmt = cnt_stmt.where((Repo.full_name == repo_clean) | (Repo.name == repo_clean))
-    if pr is not None:
-        cnt_stmt = cnt_stmt.where(BotReviewRun.pr_number == pr)
-    if source != "all":
-        cnt_stmt = cnt_stmt.where(BotReviewRun.source == source)
-    total = int(db.scalar(cnt_stmt) or 0)
+    if not include_total:
+        total = offset + len(items)
+        has_more = len(items) >= limit
+    elif offset == 0 and len(items) < limit:
+        total = len(items)
+        has_more = False
+    else:
+        total = total_box[0] if total_box else (offset + len(items))
+        has_more = offset + len(items) < total
     return {
         "items": items,
         "total": total,
         "limit": limit,
         "offset": offset,
-        "has_more": offset + len(items) < total,
+        "has_more": has_more,
         "active_jobs": active_jobs,
         "active_counts": active_counts,
         "effective_backend": resolve_backend(db, settings, org_id=org_id),
@@ -1788,7 +2628,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         application.state.analytics_cache = analytics_cache
         # Warm CLI quota cache asynchronously on real server startup so the first visitor
         # never pays the ~2s `agy usage --json` subprocess startup stall.
-        if settings_override is None and settings.backend == "agy":
+        if settings_override is None and (settings.backend == "agy" or settings.agy_runtime_enabled):
             _refresh_agy_quota_in_background(settings.agy_bin)
         try:
             yield
@@ -1828,26 +2668,6 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             )
         return "local"
 
-    def _scope_repo_names_for_org(
-        db: Session, org_id: int | None, requested_repos: list[str] | None
-    ) -> list[str] | None:
-        if not is_multi_org_strict(db, settings):
-            return requested_repos
-        if org_id is None:
-            return ["__bisect_empty_org_scope__"]
-        org_repos = db.scalars(select(Repo).where(Repo.org_id == org_id)).all()
-        if not org_repos:
-            return ["__bisect_empty_org_scope__"]
-        if not requested_repos:
-            return [r.full_name for r in org_repos]
-        wanted = {r.strip().lower() for r in requested_repos if r.strip()}
-        matched = [
-            r.full_name
-            for r in org_repos
-            if r.full_name.lower() in wanted or r.name.lower() in wanted
-        ]
-        return matched or ["__bisect_empty_org_scope__"]
-
     def _repo_belongs_to_org(db: Session, repo: Repo | None, org_id: int | None) -> bool:
         if repo is None:
             return False
@@ -1861,127 +2681,219 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=[RESOLVED_ORG_HEADER, "Server-Timing"],
     )
 
     @app.middleware("http")
     async def invalidate_analytics_on_write(request: Request, call_next: Any) -> Any:
         resp = await call_next(request)
-        if request.method in MUTATING_METHODS and 200 <= resp.status_code < 400:
-            analytics_cache.invalidate()
+        if (
+            request.method in MUTATING_METHODS
+            and 200 <= resp.status_code < 400
+            and _should_invalidate_analytics_for_path(request.url.path)
+        ):
+            scoped_org_id = getattr(request.state, "verified_org_id", None)
+            analytics_cache.invalidate(
+                org_id=scoped_org_id if isinstance(scoped_org_id, int) else None
+            )
+            clear_analytics_repo_cache()
+        return resp
+
+    def _finalize_api_response(
+        request: Request,
+        resp: Any,
+        req_t0: float,
+        d1_stats: list[float],
+    ) -> Any:
+        resolved_org_id = getattr(request.state, "resolved_org_id", None)
+        if isinstance(resolved_org_id, int) and resolved_org_id > 0:
+            resp.headers[RESOLVED_ORG_HEADER] = str(resolved_org_id)
+        total_ms = (time.perf_counter() - req_t0) * 1000.0
+        parts = [f"total;dur={total_ms:.1f}"]
+        rtts = int(d1_stats[0])
+        if rtts > 0:
+            parts.append(f"db;dur={d1_stats[1]:.1f}")
+            parts.append(f'rtts;desc="{rtts}"')
+            parts.append(f"d1;dur={d1_stats[2]:.1f}")
+            parts.append(f'bytes;desc="{int(d1_stats[3])}"')
+        resp.headers["Server-Timing"] = ", ".join(parts)
         return resp
 
     @app.middleware("http")
     async def require_org_session(request: Request, call_next: Any) -> Any:
         request.state.user = None
         request.state.mcp_token_id = None
+        request.state.verified_org_id = None
+        request.state.verified_org_header = None
+        request.state.verified_org_login = None
+        request.state.resolved_org_id = None
         path = request.url.path
         if request.method == "OPTIONS" or not path.startswith("/api/"):
             return await call_next(request)
-        if not settings.auth_enabled:
-            return await call_next(request)
-        if request.method in MUTATING_METHODS and not is_allowed_origin(request, settings):
-            return JSONResponse({"detail": "Cross-origin request rejected."}, status_code=403)
-        if path in PUBLIC_API_PATHS:
-            return await call_next(request)
 
-        # Allow one-time BYOVM `X-Bisect-Setup-Token` during initial setup (before setup_complete).
-        if settings.deployment_mode == "self_hosted" and settings.setup_token:
-            def _check_setup_tok() -> bool:
-                db_dep = app.dependency_overrides.get(get_db, get_db)
-                db_gen = db_dep()
-                try:
-                    auth_db = next(db_gen)
-                    return is_valid_setup_token_request(request, settings, auth_db)
-                finally:
-                    db_gen.close()
-
-            if await run_in_threadpool(_check_setup_tok):
-                request.state.user = {
-                    "login": "setup",
-                    "role": "admin",
-                    "is_admin": True,
-                    "admin_reason": "setup_token",
-                    "org": settings.github_org,
-                }
-                return await call_next(request)
-
-        def _check_auth_cfg() -> str | None:
-            if settings.github_oauth_client_id and settings.github_oauth_client_secret:
-                return auth_config_error(settings)
-            db_dep = app.dependency_overrides.get(get_db, get_db)
-            db_gen = db_dep()
-            try:
-                auth_db = next(db_gen)
-                return auth_config_error(settings, db=auth_db)
-            finally:
-                db_gen.close()
-
-        err = await run_in_threadpool(_check_auth_cfg)
-        if err is not None:
-            return JSONResponse({"detail": err}, status_code=503)
-        bearer = extract_bearer_token(request)
-        user: dict[str, Any] | None = None
-        if bearer and bearer.startswith(MCP_TOKEN_PREFIX):
-            transport, tool_name = mcp_headers_from_request(request)
-            if transport is None and path == "/api/mcp":
-                transport = "streamable-http"
-
-            def _verify_mcp_bearer() -> tuple[dict[str, Any], int] | None:
-                db_dep = app.dependency_overrides.get(get_db, get_db)
-                db_gen = db_dep()
-                try:
-                    auth_db = next(db_gen)
-                    return authenticate_persisted_mcp_token(
-                        auth_db, settings, bearer, transport=transport, tool_name=tool_name
+        req_t0 = time.perf_counter()
+        d1_tok, d1_stats = start_d1_request_timing()
+        try:
+            if not settings.auth_enabled:
+                return _finalize_api_response(request, await call_next(request), req_t0, d1_stats)
+            if request.method in MUTATING_METHODS:
+                origin_allowed = is_canonical_allowed_origin(request, settings)
+                if not origin_allowed and settings.deployment_mode == "saas":
+                    db_dep = app.dependency_overrides.get(get_db, get_db)
+                    origin_allowed = await run_in_threadpool(
+                        lambda: is_allowed_origin(request, settings, db_factory=db_dep)
                     )
-                finally:
-                    db_gen.close()
-
-            auth_hit = await run_in_threadpool(_verify_mcp_bearer)
-            if auth_hit is not None:
-                user, token_id = auth_hit
-                request.state.mcp_token_id = token_id
-        else:
-            raw_user = get_session_user(request, settings)
-            if raw_user is not None:
-                def _verify_session_membership() -> dict[str, Any] | None:
-                    needs_db = bool(
-                        settings.admin_team_set
-                        or settings.deployment_mode == "saas"
-                        or raw_user.get("active_org_id") is not None
-                        or raw_user.get("account_type") == "User"
+                if not origin_allowed:
+                    return _finalize_api_response(
+                        request,
+                        JSONResponse({"detail": "Cross-origin request rejected."}, status_code=403),
+                        req_t0,
+                        d1_stats,
                     )
-                    if not needs_db:
-                        return resolve_effective_org_user(settings, raw_user, use_cache=True)
+            if path in PUBLIC_API_PATHS:
+                return _finalize_api_response(request, await call_next(request), req_t0, d1_stats)
+
+            # Allow one-time BYOVM `X-Bisect-Setup-Token` during initial setup (before setup_complete).
+            if (
+                settings.deployment_mode == "self_hosted"
+                and settings.setup_token
+                and request.headers.get(SETUP_TOKEN_HEADER)
+            ):
+                def _check_setup_tok() -> bool:
                     db_dep = app.dependency_overrides.get(get_db, get_db)
                     db_gen = db_dep()
                     try:
                         auth_db = next(db_gen)
-                        return resolve_effective_org_user(
-                            settings, raw_user, use_cache=True, db=auth_db
+                        return is_valid_setup_token_request(request, settings, auth_db)
+                    finally:
+                        db_gen.close()
+
+                if await run_in_threadpool(_check_setup_tok):
+                    request.state.user = {
+                        "login": "setup",
+                        "role": "admin",
+                        "is_admin": True,
+                        "admin_reason": "setup_token",
+                        "org": settings.github_org,
+                    }
+                    return _finalize_api_response(
+                        request, await call_next(request), req_t0, d1_stats
+                    )
+
+            def _check_auth_cfg() -> str | None:
+                if settings.github_oauth_client_id and settings.github_oauth_client_secret:
+                    return auth_config_error(settings)
+                db_dep = app.dependency_overrides.get(get_db, get_db)
+                db_gen = db_dep()
+                try:
+                    auth_db = next(db_gen)
+                    return auth_config_error(settings, db=auth_db)
+                finally:
+                    db_gen.close()
+
+            err = await run_in_threadpool(_check_auth_cfg)
+            if err is not None:
+                return _finalize_api_response(
+                    request, JSONResponse({"detail": err}, status_code=503), req_t0, d1_stats
+                )
+            bearer = extract_bearer_token(request)
+            raw_org_header = (request.headers.get(ACTIVE_ORG_HEADER) or "").strip()
+            user: dict[str, Any] | None = None
+            if bearer and bearer.startswith(MCP_TOKEN_PREFIX):
+                transport, tool_name = mcp_headers_from_request(request)
+                if transport is None and path == "/api/mcp":
+                    transport = "streamable-http"
+
+                def _verify_mcp_bearer() -> tuple[dict[str, Any], int] | None:
+                    db_dep = app.dependency_overrides.get(get_db, get_db)
+                    db_gen = db_dep()
+                    try:
+                        auth_db = next(db_gen)
+                        return authenticate_persisted_mcp_token(
+                            auth_db, settings, bearer, transport=transport, tool_name=tool_name
                         )
                     finally:
                         db_gen.close()
 
-                user = await run_in_threadpool(_verify_session_membership)
-                if user is None:
-                    denied_org = str(raw_user.get("org") or settings.github_org)
-                    denied = JSONResponse(
-                        {
-                            "detail": (
-                                f"Active membership in GitHub organization '{denied_org}' "
-                                "is required."
+                auth_hit = await run_in_threadpool(_verify_mcp_bearer)
+                if auth_hit is not None:
+                    user, token_id = auth_hit
+                    request.state.mcp_token_id = token_id
+            else:
+                raw_user = get_session_user(request, settings)
+                if raw_user is not None:
+                    def _verify_session_membership() -> tuple[
+                        dict[str, Any] | None, tuple[int, str, str] | None
+                    ]:
+                        needs_db = bool(
+                            settings.admin_team_set
+                            or settings.deployment_mode == "saas"
+                            or raw_user.get("active_org_id") is not None
+                            or raw_user.get("account_type") == "User"
+                        )
+                        use_meta_fast_path = (
+                            resolve_effective_org_user is _DEFAULT_RESOLVE_EFFECTIVE_ORG_USER
+                        )
+                        if not needs_db:
+                            if use_meta_fast_path:
+                                return resolve_effective_org_user_with_meta(
+                                    settings, raw_user, use_cache=True, header_org=raw_org_header
+                                )
+                            return (
+                                resolve_effective_org_user(settings, raw_user, use_cache=True),
+                                None,
                             )
-                        },
-                        status_code=401,
-                    )
-                    if bearer is None:
-                        denied.delete_cookie(SESSION_COOKIE, path="/")
-                    return denied
-        if user is None:
-            return JSONResponse({"detail": "Authentication required."}, status_code=401)
-        request.state.user = user
-        return await call_next(request)
+                        db_dep = app.dependency_overrides.get(get_db, get_db)
+                        db_gen = db_dep()
+                        try:
+                            auth_db = next(db_gen)
+                            if use_meta_fast_path:
+                                return resolve_effective_org_user_with_meta(
+                                    settings,
+                                    raw_user,
+                                    use_cache=True,
+                                    db=auth_db,
+                                    header_org=raw_org_header,
+                                )
+                            return (
+                                resolve_effective_org_user(
+                                    settings, raw_user, use_cache=True, db=auth_db
+                                ),
+                                None,
+                            )
+                        finally:
+                            db_gen.close()
+
+                    user, verified_org_meta = await run_in_threadpool(_verify_session_membership)
+                    if verified_org_meta is not None:
+                        request.state.verified_org_id = verified_org_meta[0]
+                        request.state.verified_org_login = verified_org_meta[1]
+                        request.state.verified_org_header = verified_org_meta[2]
+                    if user is None:
+                        denied_org = str(raw_user.get("org") or settings.github_org)
+                        denied = JSONResponse(
+                            {
+                                "detail": (
+                                    f"Active membership in GitHub organization '{denied_org}' "
+                                    "is required."
+                                )
+                            },
+                            status_code=401,
+                        )
+                        if bearer is None:
+                            denied.delete_cookie(SESSION_COOKIE, path="/")
+                        return _finalize_api_response(request, denied, req_t0, d1_stats)
+            if user is None:
+                return _finalize_api_response(
+                    request,
+                    JSONResponse({"detail": "Authentication required."}, status_code=401),
+                    req_t0,
+                    d1_stats,
+                )
+            request.state.user = user
+            return _finalize_api_response(request, await call_next(request), req_t0, d1_stats)
+        finally:
+            reset_d1_request_timing(d1_tok)
 
     app.include_router(build_auth_router(settings))
 
@@ -1992,50 +2904,109 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     @app.get("/api/setup/status")
     def get_setup_status(request: Request, db: Session = Depends(get_db)) -> dict[str, Any]:
         setup_complete = is_instance_setup_complete(db, settings)
-        has_app = has_configured_github_app(settings, db=db)
-        slug = resolve_github_app_slug(settings, db=db)
-        install_url = resolve_github_app_install_url(settings, db=db)
-        org = db.scalar(
-            select(Organization)
-            .where(Organization.installation_id.is_not(None))
-            .order_by(Organization.id.asc())
-            .limit(1)
+        db_app = get_platform_github_app(db)
+        has_app = bool(settings.has_github_app or db_app is not None)
+        env_slug = (settings.github_app_slug or "").strip()
+        slug = (
+            env_slug
+            if (env_slug and all(ch.isascii() and (ch.isalnum() or ch == "-") for ch in env_slug))
+            else (
+                db_app.app_slug.strip()
+                if db_app is not None and db_app.app_slug
+                else resolve_github_app_slug(settings, db=None, allow_network=False)
+            )
         )
-        if org is None:
-            org = db.scalar(select(Organization).order_by(Organization.id.asc()).limit(1))
-        has_installation = bool(
-            (org is not None and org.installation_id is not None and org.installation_status == "active")
-            or settings.github_app_installation_id is not None
-            or settings.github_token
-        )
-        provider_state = list_org_configured_providers(
-            db, settings, org_id=org.id if org is not None else None
-        )
-        configured = provider_state["configured_providers"]
-        has_llm_key = bool(
-            is_org_agy_allowed(db, settings, org=org, require_local_runtime=False)
-            or any(configured.values())
-        )
-        repo_stmt = select(func.count(Repo.id)).where(Repo.is_archived.is_(False))
-        if org is not None:
-            clause = org_id_filter_clause(Repo.org_id, org.id, db, settings)
-            if clause is not None:
-                repo_stmt = repo_stmt.where(clause)
-        repos_count = int(db.scalar(repo_stmt) or 0)
-
-        # Requires setup token only while setup is incomplete, token is configured,
-        # and the caller has not already unlocked via setup token or admin cookie.
+        install_url = f"https://github.com/apps/{slug}/installations/new" if slug else None
+        strict_multi = is_multi_org_strict(db, settings)
         has_admin_cookie = False
+        caller_org: Organization | None = None
         if settings.auth_enabled:
             cookie_user = get_cookie_session_user(request, settings)
             if cookie_user is not None:
                 eff = resolve_effective_org_user(settings, cookie_user, use_cache=True, db=db)
-                has_admin_cookie = eff is not None and eff.get("is_admin") is True
+                if eff is not None:
+                    has_admin_cookie = eff.get("is_admin") is True
+                    eff_org_id = eff.get("active_org_id")
+                    if eff_org_id is not None:
+                        try:
+                            caller_org = db.get(Organization, int(eff_org_id))
+                        except (TypeError, ValueError):
+                            caller_org = None
+                    if caller_org is None and eff.get("org"):
+                        caller_org = db.scalar(
+                            select(Organization).where(
+                                func.lower(Organization.github_login) == str(eff["org"]).lower()
+                            )
+                        )
+        has_setup_tok = is_valid_setup_token_request(request, settings, db)
+        is_privileged = (not settings.auth_enabled) or has_admin_cookie or has_setup_tok
+
+        if strict_multi:
+            # In multi-org / SaaS mode, scope strictly to the caller's verified org (never Tenant #1).
+            org = (
+                caller_org
+                if has_admin_cookie
+                else (resolve_request_org(request, db, settings) if not settings.auth_enabled else None)
+            )
+            has_installation = bool(
+                (
+                    org is not None
+                    and org.installation_id is not None
+                    and org.installation_status == "active"
+                )
+                or (
+                    not setup_complete
+                    and db.scalar(
+                        select(Organization.id)
+                        .where(
+                            Organization.installation_id.is_not(None),
+                            Organization.installation_status == "active",
+                        )
+                        .limit(1)
+                    )
+                    is not None
+                )
+                or settings.github_app_installation_id is not None
+                or settings.github_token
+            )
+        else:
+            org = caller_org or db.scalar(
+                select(Organization)
+                .order_by(Organization.installation_id.is_(None).asc(), Organization.id.asc())
+                .limit(1)
+            )
+            has_installation = bool(
+                (org is not None and org.installation_id is not None and org.installation_status == "active")
+                or settings.github_app_installation_id is not None
+                or settings.github_token
+            )
+
+        # Avoid leaking configured LLM providers or repo counts to unauthenticated or cross-org callers once setup is complete.
+        if setup_complete and (not is_privileged or (strict_multi and org is None)):
+            configured: dict[str, bool] = {}
+            has_llm_key = True
+            repos_count = 0
+        else:
+            provider_state = list_org_configured_providers(
+                db, settings, org_id=org.id if org is not None else None
+            )
+            configured = provider_state["configured_providers"]
+            has_llm_key = bool(
+                is_org_agy_allowed(db, settings, org=org, require_local_runtime=False)
+                or any(configured.values())
+            )
+            repo_stmt = select(func.count(Repo.id)).where(Repo.is_archived.is_(False))
+            if org is not None:
+                clause = org_id_filter_clause(Repo.org_id, org.id, db, settings)
+                if clause is not None:
+                    repo_stmt = repo_stmt.where(clause)
+            repos_count = int(db.scalar(repo_stmt) or 0)
+
         requires_setup_token = bool(
             not setup_complete
             and settings.deployment_mode == "self_hosted"
             and bool((settings.setup_token or "").strip())
-            and not is_valid_setup_token_request(request, settings, db)
+            and not has_setup_tok
             and not has_admin_cookie
         )
         return {
@@ -2240,9 +3211,17 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
 
                         if raw_repos:
                             for r_data in raw_repos:
-                                upsert_repo_from_payload(
-                                    db, r_data, org_id=installed_org_id, settings=settings
-                                )
+                                try:
+                                    upsert_repo_from_payload(
+                                        db, r_data, org_id=installed_org_id, settings=settings
+                                    )
+                                except CrossOrgRepoConflictError as conflict_exc:
+                                    logger.warning(
+                                        "Skipping cross-org conflicting repo %s during install callback for %s: %s",
+                                        r_data.get("full_name"),
+                                        installed_login,
+                                        conflict_exc,
+                                    )
                             db.commit()
 
                         # Bind the signed-in browser user to the newly installed workspace ONLY
@@ -2257,13 +3236,16 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                             user_gh_id = cookie_user.get("github_user_id")
                             verified_role: str | None = None
                             if installed_account_type == "User":
-                                if (
-                                    isinstance(user_gh_id, int)
-                                    and installed_account_id is not None
+                                if _is_personal_account_owner(
+                                    user_login=login,
+                                    org_login=installed_login,
+                                    user_github_id=(
+                                        int(user_gh_id)
+                                        if isinstance(user_gh_id, int)
+                                        else None
+                                    ),
+                                    org_github_account_id=installed_account_id,
                                 ):
-                                    if int(user_gh_id) == int(installed_account_id):
-                                        verified_role = "admin"
-                                elif login.lower() == installed_login.lower():
                                     verified_role = "admin"
                             else:
                                 db.rollback()
@@ -2279,26 +3261,19 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                                     verified_role = live[1] or "member"
 
                             if verified_role is not None:
-                                gh_user = db.scalar(
-                                    select(GitHubUser).where(
-                                        func.lower(GitHubUser.login) == login.lower()
-                                    )
-                                )
-                                if gh_user is None:
-                                    gh_user = GitHubUser(
-                                        github_id=(
+                                gh_user = _upsert_gh_user_record(
+                                    db,
+                                    {
+                                        "id": (
                                             int(user_gh_id)
                                             if isinstance(user_gh_id, int)
                                             else None
                                         ),
-                                        login=login,
-                                        name=cookie_user.get("name"),
-                                        avatar_url=cookie_user.get("avatar_url"),
-                                        is_bot=False,
-                                        is_org_member=True,
-                                    )
-                                    db.add(gh_user)
-                                    db.flush()
+                                        "login": login,
+                                        "name": cookie_user.get("name"),
+                                        "avatar_url": cookie_user.get("avatar_url"),
+                                    },
+                                )
                                 upsert_org_membership(
                                     db,
                                     org_id=installed_org_id,
@@ -2599,6 +3574,15 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             effective_review_model = settings.review_model
             effective_fast_model = settings.fast_model
             effective_provider = settings.llm_provider
+        if settings_override is None and settings.agy_runtime_enabled:
+            with _AGY_CACHE_LOCK:
+                cached_q = _AGY_QUOTA_CACHE.get(settings.agy_bin)
+                needs_warm = (
+                    cached_q is None
+                    or (time.monotonic() - cached_q[0]) >= (_AGY_QUOTA_STALE_MAX_SECONDS / 2.0)
+                )
+            if needs_warm:
+                _refresh_agy_quota_in_background(settings.agy_bin)
         return {
             "status": "ok",
             "version": CURRENT_VERSION,
@@ -2669,11 +3653,28 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                     if isinstance(inst_payload, dict) and inst_payload.get("id") is not None
                     else None
                 )
+                repo_payload = payload.get("repository")
+                webhook_repo_name = (
+                    str(repo_payload.get("name") or repo_payload.get("full_name") or "").strip()
+                    if isinstance(repo_payload, dict)
+                    and event
+                    not in (
+                        "installation",
+                        "installation_repositories",
+                        "organization",
+                        "member",
+                        "membership",
+                        "team",
+                    )
+                    else ""
+                )
+                webhook_repos = [webhook_repo_name] if webhook_repo_name else None
                 gh_factory = (
                     (
                         lambda: create_github_client(
                             settings,
                             installation_id=inst_id,
+                            repositories=webhook_repos,
                             db=db,
                             timeout=5.0,
                             max_retries=0,
@@ -2722,8 +3723,10 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         def _claim_sync() -> dict[str, Any] | None:
             now = datetime.now(UTC)
             if body.job_type == "review":
-                stale_cutoff = now - timedelta(
-                    minutes=max(1, int(settings.worker_stale_lock_minutes))
+                safe_stale_minutes = max(1, int(settings.worker_stale_lock_minutes))
+                stale_cutoff = now - timedelta(minutes=safe_stale_minutes)
+                max_runtime_cutoff = now - timedelta(
+                    minutes=max(safe_stale_minutes, int(settings.worker_max_runtime_minutes))
                 )
                 max_attempts = max(1, int(settings.worker_max_attempts))
                 with sf() as db:
@@ -2740,7 +3743,10 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                     stale_running_clause = and_(
                         ReviewJob.status == "running",
                         ReviewJob.locked_at.is_not(None),
-                        func.coalesce(ReviewJob.heartbeat_at, ReviewJob.locked_at) < stale_cutoff,
+                        or_(
+                            func.coalesce(ReviewJob.heartbeat_at, ReviewJob.locked_at) < stale_cutoff,
+                            ReviewJob.locked_at < max_runtime_cutoff,
+                        ),
                     )
                     claimed = db.execute(
                         sql_update(ReviewJob)
@@ -2905,36 +3911,41 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             return None
 
         def _execute_claimed_with_metering() -> dict[str, Any]:
-            with metering_session_scope(sf):
+            with metering_session_scope(sf), agy_egress_health_scope() as recycle_reasons:
                 if body.job_type == "review":
                     final_status = process_review_job(sf, settings, body.job_id)
-                    return {
+                    payload: dict[str, Any] = {
                         "status": final_status,
                         "job_type": "review",
                         "job_id": body.job_id,
                     }
-                if body.job_type == "kb_refresh":
+                elif body.job_type == "kb_refresh":
                     res = process_kb_refresh_job(sf, settings, body.job_id)
-                    return {
+                    payload = {
                         "status": str(res.get("status") or "completed"),
                         "job_type": "kb_refresh",
                         "job_id": body.job_id,
                         "result": res,
                     }
-                if body.job_type == "autofix":
+                elif body.job_type == "autofix":
                     final_status = process_autofix_job(sf, settings, body.job_id)
-                    return {
+                    payload = {
                         "status": str(final_status or "completed"),
                         "job_type": "autofix",
                         "job_id": body.job_id,
                     }
-                res = process_audit_run_by_id(sf, settings, body.job_id)
-                return {
-                    "status": str(res.get("status") or "completed"),
-                    "job_type": "audit",
-                    "job_id": body.job_id,
-                    "result": res,
-                }
+                else:
+                    res = process_audit_run_by_id(sf, settings, body.job_id)
+                    payload = {
+                        "status": str(res.get("status") or "completed"),
+                        "job_type": "audit",
+                        "job_id": body.job_id,
+                        "result": res,
+                    }
+                if recycle_reasons:
+                    payload["recycle_container"] = True
+                    payload["recycle_reason"] = recycle_reasons[0]
+                return payload
 
         immediate = await asyncio.to_thread(_claim_sync)
         if immediate is not None:
@@ -2965,17 +3976,16 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                     logger.exception(
                         "Internal streaming job %s#%d failed", body.job_type, body.job_id
                     )
-                    yield (
-                        json.dumps(
-                            {
-                                "type": "error",
-                                "job_type": body.job_type,
-                                "job_id": body.job_id,
-                                "detail": str(exc)[:400],
-                            }
-                        )
-                        + "\n"
-                    ).encode("utf-8")
+                    err_frame: dict[str, Any] = {
+                        "type": "error",
+                        "job_type": body.job_type,
+                        "job_id": body.job_id,
+                        "detail": str(exc)[:400],
+                    }
+                    if is_agy_location_unsupported_error(str(exc)):
+                        err_frame["recycle_container"] = True
+                        err_frame["recycle_reason"] = "location_unsupported"
+                    yield (json.dumps(err_frame) + "\n").encode("utf-8")
                     return
                 yield (json.dumps({"type": "result", **result}) + "\n").encode("utf-8")
 
@@ -3077,6 +4087,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             max_attempts=settings.worker_max_attempts,
             org_id=org.id,
             limit=max_scheduled_enqueues,
+            max_runtime_minutes=settings.worker_max_runtime_minutes,
         )
         remaining_scheduled_budget = max(0, max_scheduled_enqueues - len(reclaimed_review_job_ids))
         enqueued_job_ids: list[int] = []
@@ -3518,23 +4529,59 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
 
     @app.post("/webhooks/slack/events")
     async def slack_events_webhook(request: Request) -> dict[str, Any]:
-        if not settings.slack_signing_secret:
-            raise HTTPException(
-                status_code=503, detail="BISECT_SLACK_SIGNING_SECRET is not configured."
-            )
         raw_body = await request.body()
-        ts = request.headers.get("X-Slack-Request-Timestamp")
-        sig = request.headers.get("X-Slack-Signature")
-        if not verify_slack_signature(raw_body, ts, sig, settings.slack_signing_secret):
-            raise HTTPException(status_code=401, detail="Invalid Slack signature.")
         try:
-            payload = await request.json()
+            payload = json.loads(raw_body.decode("utf-8"))
         except Exception as exc:
             raise HTTPException(status_code=400, detail="Invalid JSON Slack payload.") from exc
         if not isinstance(payload, dict):
             raise HTTPException(status_code=400, detail="Slack payload must be a JSON object.")
-        if payload.get("type") == "url_verification":
+
+        is_url_verification = payload.get("type") == "url_verification"
+        slack_team_id = extract_slack_team_id(payload)
+        db_dep = app.dependency_overrides.get(get_db, get_db)
+
+        def _resolve_slack_binding() -> tuple[int | None, str | None, str | None, bool]:
+            gen = db_dep()
+            try:
+                sess = next(gen)
+                org_id_val, secret_val, reason_val = resolve_slack_event_binding(
+                    sess,
+                    settings,
+                    team_id=slack_team_id,
+                    allow_url_verification_fallback=is_url_verification,
+                )
+                strict_multi = is_multi_org_strict(sess, settings)
+                return org_id_val, secret_val, reason_val, strict_multi
+            finally:
+                gen.close()
+
+        bound_org_id, signing_secret, reject_reason, strict_multi = await run_in_threadpool(
+            _resolve_slack_binding
+        )
+        if reject_reason is not None or not signing_secret:
+            if reject_reason == "slack_signing_secret_unconfigured" or (
+                reject_reason is None and not signing_secret
+            ):
+                raise HTTPException(
+                    status_code=503, detail="BISECT_SLACK_SIGNING_SECRET is not configured."
+                )
+            raise HTTPException(
+                status_code=403,
+                detail="Slack workspace is not bound to an authorized Bisect organization.",
+            )
+
+        ts = request.headers.get("X-Slack-Request-Timestamp")
+        sig = request.headers.get("X-Slack-Signature")
+        if not verify_slack_signature(raw_body, ts, sig, signing_secret):
+            raise HTTPException(status_code=401, detail="Invalid Slack signature.")
+        if is_url_verification:
             return {"challenge": str(payload.get("challenge") or "")}
+        if bound_org_id is None and strict_multi:
+            raise HTTPException(
+                status_code=403,
+                detail="Slack workspace is not bound to an authorized Bisect organization.",
+            )
         if request.headers.get("X-Slack-Retry-Num"):
             return {"ok": True, "ignored": "retry"}
         event_id = str(payload.get("event_id") or "").strip()
@@ -3584,6 +4631,8 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                                     channel=channel,
                                     thread_ts=thread_ts,
                                     text=text,
+                                    org_id=bound_org_id,
+                                    team_id=slack_team_id,
                                 )
                         except Exception:
                             logger.exception("Background Slack app_mention handler failed.")
@@ -3664,60 +4713,13 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         response.headers["Cache-Control"] = _ANALYTICS_CACHE_CONTROL
         org_id = resolve_request_org_id(request, db, settings)
         strict_multi = is_multi_org_strict(db, settings)
-        epoch = analytics_cache.epoch
+        epoch = analytics_cache.epoch_for(org_id)
         ckey = ("filters", epoch, org_id, strict_multi, _filters_db_watermark(db))
         cached = analytics_cache.get(ckey)
         if cached is not None:
             return cached
-        payload = list_filter_options(db)
-        if strict_multi:
-            allowed_repos = (
-                set(db.scalars(select(Repo.full_name).where(Repo.org_id == org_id)).all())
-                if org_id is not None
-                else set()
-            )
-            allowed_teams = (
-                set(db.scalars(select(GitHubTeam.slug).where(GitHubTeam.org_id == org_id)).all())
-                if org_id is not None
-                else set()
-            )
-            allowed_authors: set[str] = set()
-            if org_id is not None:
-                member_logins = db.scalars(
-                    select(GitHubUser.login)
-                    .join(OrgMembership, OrgMembership.user_id == GitHubUser.id)
-                    .where(OrgMembership.org_id == org_id)
-                ).all()
-                pr_logins = db.scalars(
-                    select(PullRequest.author_login)
-                    .join(Repo, Repo.id == PullRequest.repo_id)
-                    .where(Repo.org_id == org_id, PullRequest.author_login.is_not(None))
-                ).all()
-                run_logins = db.scalars(
-                    select(BotReviewRun.pr_author_login)
-                    .join(Repo, Repo.id == BotReviewRun.repo_id)
-                    .where(Repo.org_id == org_id, BotReviewRun.pr_author_login.is_not(None))
-                ).all()
-                allowed_authors = {
-                    str(login).lower()
-                    for login in (*member_logins, *pr_logins, *run_logins)
-                    if login
-                }
-            payload = {
-                **payload,
-                "repositories": [
-                    r for r in payload.get("repositories", []) if r.get("full_name") in allowed_repos
-                ],
-                "teams": [
-                    t for t in payload.get("teams", []) if t.get("slug") in allowed_teams
-                ],
-                "authors": [
-                    a
-                    for a in payload.get("authors", [])
-                    if str(a.get("login") or "").lower() in allowed_authors
-                ],
-            }
-        analytics_cache.set(ckey, payload, expected_epoch=epoch)
+        payload = list_filter_options(db, org_id=org_id, strict_multi_org=strict_multi)
+        analytics_cache.set(ckey, payload, expected_epoch=epoch, org_id=org_id)
         return payload
 
     @app.get("/api/analytics/overview")
@@ -3737,21 +4739,32 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         response.headers["Cache-Control"] = _ANALYTICS_CACHE_CONTROL
         org_id = resolve_request_org_id(request, db, settings)
-        scoped_repo = _scope_repo_names_for_org(db, org_id, repo)
+        strict_multi = is_multi_org_strict(db, settings)
         flt = _build_filters(
-            start_time, end_time, time_zone, granularity, team, scoped_repo, author, exclude_bots, source
+            start_time,
+            end_time,
+            time_zone,
+            granularity,
+            team,
+            repo,
+            author,
+            exclude_bots,
+            source,
+            org_id=org_id,
+            strict_multi_org=strict_multi,
         )
         effective_backend = resolve_backend(db, settings, org_id=org_id)
         live_quota = (
-            _live_parsed_agy_quota(settings.agy_bin)[1]
+            _live_parsed_agy_quota(settings.agy_bin, allow_cold_sync=False)[1]
             if effective_backend == "agy"
             else None
         )
-        epoch = analytics_cache.epoch
+        epoch = analytics_cache.epoch_for(org_id)
         ckey = (
             "overview",
             epoch,
             org_id,
+            strict_multi,
             effective_backend,
             live_quota.get("captured_at") if isinstance(live_quota, dict) else None,
             _filter_cache_tuple(flt, explicit_range=start_time is not None),
@@ -3763,7 +4776,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         payload = get_analytics_overview(db, flt, live_agy_quota=live_quota)
         payload["backend"] = effective_backend
         payload["cli_quota_live"] = live_quota
-        analytics_cache.set(ckey, payload, expected_epoch=epoch)
+        analytics_cache.set(ckey, payload, expected_epoch=epoch, org_id=org_id)
         return payload
 
     @app.get("/api/analytics/findings")
@@ -3781,24 +4794,35 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         pr_state: Literal["all", "open", "closed"] = "all",
         sort: Literal["newest", "oldest", "severity"] = "newest",
         security: bool = False,
-        search: str | None = None,
+        search: str | None = Query(default=None, max_length=200),
         exclude_bots: bool = True,
         source: Literal["all", "bisect", "greptile"] = "all",
         limit: int = Query(default=25, ge=1, le=100),
-        offset: int = Query(default=0, ge=0),
+        offset: int = Query(default=0, ge=0, le=50_000),
         db: Session = Depends(get_db),
     ) -> dict[str, Any]:
         response.headers["Cache-Control"] = _ANALYTICS_CACHE_CONTROL
         org_id = resolve_request_org_id(request, db, settings)
-        scoped_repo = _scope_repo_names_for_org(db, org_id, repo)
+        strict_multi = is_multi_org_strict(db, settings)
         flt = _build_filters(
-            start_time, end_time, time_zone, "auto", team, scoped_repo, author, exclude_bots, source
+            start_time,
+            end_time,
+            time_zone,
+            "auto",
+            team,
+            repo,
+            author,
+            exclude_bots,
+            source,
+            org_id=org_id,
+            strict_multi_org=strict_multi,
         )
-        epoch = analytics_cache.epoch
+        epoch = analytics_cache.epoch_for(org_id)
         ckey = (
             "findings",
             epoch,
             org_id,
+            strict_multi,
             _filter_cache_tuple(flt, explicit_range=start_time is not None),
             tuple(sorted(severity)) if severity else (),
             security,
@@ -3825,7 +4849,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             limit=limit,
             offset=offset,
         )
-        analytics_cache.set(ckey, payload, expected_epoch=epoch)
+        analytics_cache.set(ckey, payload, expected_epoch=epoch, org_id=org_id)
         return payload
 
     @app.get("/api/analytics/users")
@@ -3845,21 +4869,32 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         response.headers["Cache-Control"] = _ANALYTICS_CACHE_CONTROL
         org_id = resolve_request_org_id(request, db, settings)
-        scoped_repo = _scope_repo_names_for_org(db, org_id, repo)
+        strict_multi = is_multi_org_strict(db, settings)
         flt = _build_filters(
-            start_time, end_time, time_zone, "auto", team, scoped_repo, None, exclude_bots, source
+            start_time,
+            end_time,
+            time_zone,
+            "auto",
+            team,
+            repo,
+            None,
+            exclude_bots,
+            source,
+            org_id=org_id,
+            strict_multi_org=strict_multi,
         )
         effective_backend = resolve_backend(db, settings, org_id=org_id)
         live_quota = (
-            _live_parsed_agy_quota(settings.agy_bin)[1]
+            _live_parsed_agy_quota(settings.agy_bin, allow_cold_sync=False)[1]
             if effective_backend == "agy"
             else None
         )
-        epoch = analytics_cache.epoch
+        epoch = analytics_cache.epoch_for(org_id)
         ckey = (
             "users",
             epoch,
             org_id,
+            strict_multi,
             effective_backend,
             live_quota.get("captured_at") if isinstance(live_quota, dict) else None,
             _filter_cache_tuple(flt, explicit_range=start_time is not None),
@@ -3884,34 +4919,70 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             "total": len(users),
             "items": users,
         }
-        analytics_cache.set(ckey, payload, expected_epoch=epoch)
+        analytics_cache.set(ckey, payload, expected_epoch=epoch, org_id=org_id)
         return payload
 
     @app.get("/api/analytics/users/{login}")
     def analytics_user_detail(
         login: str,
         request: Request,
+        response: Response,
         start_time: datetime | None = None,
         end_time: datetime | None = None,
         time_zone: str = "UTC",
+        team: list[str] | None = Query(default=None),
+        repo: list[str] | None = Query(default=None),
         source: Literal["all", "bisect", "greptile"] = "all",
         db: Session = Depends(get_db),
     ) -> dict[str, Any]:
+        response.headers["Cache-Control"] = _ANALYTICS_CACHE_CONTROL
         org_id = resolve_request_org_id(request, db, settings)
-        scoped_repo = _scope_repo_names_for_org(db, org_id, None)
+        strict_multi = is_multi_org_strict(db, settings)
         flt = _build_filters(
-            start_time, end_time, time_zone, "auto", None, scoped_repo, [login], False, source
+            start_time,
+            end_time,
+            time_zone,
+            "auto",
+            team,
+            repo,
+            [login],
+            False,
+            source,
+            org_id=org_id,
+            strict_multi_org=strict_multi,
         )
+        effective_backend = resolve_backend(db, settings, org_id=org_id)
         live_quota = (
-            _live_parsed_agy_quota(settings.agy_bin)[1]
-            if resolve_backend(db, settings, org_id=org_id) == "agy"
+            _live_parsed_agy_quota(settings.agy_bin, allow_cold_sync=False)[1]
+            if effective_backend == "agy"
             else None
         )
-        rows = list_user_analytics(db, flt, live_agy_quota=live_quota)
+        epoch = analytics_cache.epoch_for(org_id)
+        ckey = (
+            "user_detail",
+            epoch,
+            org_id,
+            strict_multi,
+            effective_backend,
+            live_quota.get("captured_at") if isinstance(live_quota, dict) else None,
+            _filter_cache_tuple(flt, explicit_range=start_time is not None),
+            _analytics_db_watermark(db),
+        )
+        cached = analytics_cache.get(ckey)
+        if cached is not None:
+            return cached
+        rows = list_user_analytics(
+            db,
+            flt,
+            admin_teams=effective_admin_teams_for_org(db, settings, org_id=org_id),
+            live_agy_quota=live_quota,
+        )
         if not rows:
             raise HTTPException(status_code=404, detail=f"No activity found for user {login!r}")
         recent_findings = list_analytics_findings(db, flt, limit=20, offset=0)["items"]
-        return {"user": rows[0], "recent_findings": recent_findings}
+        payload = {"user": rows[0], "recent_findings": recent_findings}
+        analytics_cache.set(ckey, payload, expected_epoch=epoch, org_id=org_id)
+        return payload
 
     @app.get("/api/analytics/usage")
     def analytics_usage(
@@ -3930,50 +5001,49 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         db: Session = Depends(get_db),
     ) -> dict[str, Any]:
         org_id = resolve_request_org_id(request, db, settings)
-        scoped_repo = _scope_repo_names_for_org(db, org_id, repo)
+        strict_multi = is_multi_org_strict(db, settings)
         flt = _build_filters(
-            start_time, end_time, time_zone, granularity, team, scoped_repo, author, exclude_bots, source
+            start_time,
+            end_time,
+            time_zone,
+            granularity,
+            team,
+            repo,
+            author,
+            exclude_bots,
+            source,
+            org_id=org_id,
+            strict_multi_org=strict_multi,
         )
-        org_settings = effective_settings(db, settings, org_id=org_id)
-        effective_backend = org_settings.backend
-        eff_review_model, _ = resolve_models(db, settings, org_id=org_id)
-        org_repo_ids: set[int] | None = None
-        org_repo_names: set[str] | None = None
-        if is_multi_org_strict(db, settings):
-            if org_id is not None:
-                org_repos = db.execute(
-                    select(Repo.id, Repo.full_name).where(Repo.org_id == org_id)
-                ).all()
-                org_repo_ids = {int(rid) for rid, _ in org_repos}
-                org_repo_names = {str(fname).lower() for _, fname in org_repos}
-            else:
-                org_repo_ids = set()
-                org_repo_names = set()
-        org_agy_local = is_org_agy_allowed(
-            db, settings, org_id=org_id, require_local_runtime=True
-        )
+        usage_ctx = resolve_usage_context(db, settings, org_id=org_id)
+        effective_backend = usage_ctx["backend"]
+        eff_review_model = usage_ctx["review_model"]
+        org_agy_local = bool(usage_ctx["org_agy_local"])
+        daily_budget_usd = float(usage_ctx["daily_budget_usd"])
+        monthly_budget_usd = float(usage_ctx["monthly_budget_usd"])
         raw_quota: dict[str, Any] | None = None
         parsed_quota: dict[str, Any] | None = None
         if org_agy_local and (include_agy_quota or effective_backend == "agy"):
             raw_quota, parsed_quota = _live_parsed_agy_quota(
                 settings.agy_bin, refresh=include_agy_quota
             )
-        epoch: int | None = None
+        epoch: tuple[int, int] | None = None
         if org_agy_local and include_agy_quota:
             response.headers["Cache-Control"] = "no-store"
-            analytics_cache.invalidate()
+            analytics_cache.invalidate(org_id=org_id)
             ckey = None
         else:
             response.headers["Cache-Control"] = _ANALYTICS_CACHE_CONTROL
-            epoch = analytics_cache.epoch
+            epoch = analytics_cache.epoch_for(org_id)
             ckey = (
                 "usage",
                 epoch,
                 org_id,
+                strict_multi,
                 effective_backend,
                 eff_review_model,
-                org_settings.daily_budget_usd,
-                org_settings.monthly_budget_usd,
+                daily_budget_usd,
+                monthly_budget_usd,
                 parsed_quota.get("captured_at") if isinstance(parsed_quota, dict) else None,
                 _filter_cache_tuple(flt, explicit_range=start_time is not None),
                 _analytics_db_watermark(db),
@@ -3981,15 +5051,27 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             cached = analytics_cache.get(ckey)
             if cached is not None:
                 return cached
+        org_repo_ids: set[int] | None = None
+        org_repo_names: set[str] | None = None
+        if strict_multi:
+            if org_id is not None:
+                org_repo_map = get_cached_org_repo_map(
+                    db, org_id=org_id, strict_multi_org=True
+                )
+                org_repo_ids = set(org_repo_map.keys())
+                org_repo_names = {r.full_name.lower() for r in org_repo_map.values()}
+            else:
+                org_repo_ids = set()
+                org_repo_names = set()
         payload = get_usage_analytics(
             db,
             flt,
-            greptile_credit_usd=org_settings.greptile_credit_usd,
-            daily_budget_usd=org_settings.daily_budget_usd,
-            monthly_budget_usd=org_settings.monthly_budget_usd,
-            max_cost_usd_per_run=org_settings.max_cost_usd_per_run,
-            kb_refresh_enabled=org_settings.kb_refresh_enabled,
-            kb_refresh_hour_utc=org_settings.kb_refresh_hour_utc,
+            greptile_credit_usd=settings.greptile_credit_usd,
+            daily_budget_usd=daily_budget_usd,
+            monthly_budget_usd=monthly_budget_usd,
+            max_cost_usd_per_run=settings.max_cost_usd_per_run,
+            kb_refresh_enabled=settings.kb_refresh_enabled,
+            kb_refresh_hour_utc=settings.kb_refresh_hour_utc,
             kb_model=eff_review_model,
             live_agy_quota=parsed_quota,
             org_repo_ids=org_repo_ids,
@@ -4001,7 +5083,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         if raw_quota is not None:
             payload["agy_quota"] = raw_quota
         if ckey is not None:
-            analytics_cache.set(ckey, payload, expected_epoch=epoch)
+            analytics_cache.set(ckey, payload, expected_epoch=epoch, org_id=org_id)
         return payload
 
     @app.get("/api/analytics/export", response_model=None)
@@ -4020,15 +5102,29 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         exclude_bots: bool = True,
         source: Literal["all", "bisect", "greptile"] = "all",
         pr_state: Literal["all", "open", "closed"] = "all",
+        severity: list[str] | None = Query(default=None),
+        security: bool = False,
+        status: list[str] | None = Query(default=None),
+        search: str | None = Query(default=None, max_length=200),
         db: Session = Depends(get_db),
     ) -> Any:
         org_id = resolve_request_org_id(request, db, settings)
-        scoped_repo = _scope_repo_names_for_org(db, org_id, repo)
+        strict_multi = is_multi_org_strict(db, settings)
         flt = _build_filters(
-            start_time, end_time, time_zone, "auto", team, scoped_repo, author, exclude_bots, source
+            start_time,
+            end_time,
+            time_zone,
+            "auto",
+            team,
+            repo,
+            author,
+            exclude_bots,
+            source,
+            org_id=org_id,
+            strict_multi_org=strict_multi,
         )
         live_quota = (
-            _live_parsed_agy_quota(settings.agy_bin)[1]
+            _live_parsed_agy_quota(settings.agy_bin, allow_cold_sync=False)[1]
             if resolve_backend(db, settings, org_id=org_id) == "agy"
             and dataset in ("users", "runs")
             else None
@@ -4049,7 +5145,15 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             rows = list_kb_snapshots_export(db, flt, kb_model=eff_review_model)
         else:
             rows = list_analytics_findings(
-                db, flt, pr_state=pr_state, limit=10_000, offset=0
+                db,
+                flt,
+                severities=severity,
+                security_only=security,
+                statuses=status,
+                pr_state=pr_state,
+                search=search,
+                limit=10_000,
+                offset=0,
             )["items"]
         if fmt == "json":
             return {"dataset": dataset, "count": len(rows), "items": rows}
@@ -4057,7 +5161,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         if rows:
             flat_rows = [
                 {
-                    k: (
+                    k: _sanitize_csv_cell(
                         v.get("label", "")
                         if k == "pr_merge_status" and isinstance(v, dict)
                         else v
@@ -4081,7 +5185,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     def list_pulls_inbox(
         request: Request,
         state: PrStateFilter = "open",
-        q: str | None = None,
+        q: str | None = Query(default=None, max_length=500),
         repo: list[str] | None = Query(default=None),
         exclude_repo: list[str] | None = Query(default=None),
         author: list[str] | None = Query(default=None),
@@ -4094,15 +5198,59 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         confidence_val: int | None = Query(default=None, ge=1, le=5),
         exclude_bots: bool = False,
         sort: InboxSort = "activity",
-        page: int = Query(default=1, ge=1),
+        sort_dir: SortDir = "desc",
+        page: int = Query(default=1, ge=1, le=5_000),
         page_size: int = Query(default=20, ge=10, le=100),
-        refresh_live: bool = True,
+        refresh_live: bool = False,
+        include_facets: bool = True,
+        include_recent_runs: bool = False,
         db: Session = Depends(get_db),
     ) -> dict[str, Any]:
         user = getattr(request.state, "user", None)
         current_login = str(user.get("login") or "").strip() if isinstance(user, dict) else None
         org_id = resolve_request_org_id(request, db, settings)
-        payload = query_pulls_inbox(
+        strict_multi = is_multi_org_strict(db, settings)
+        use_d1_cache = is_d1_session(db) and not refresh_live
+        epoch: tuple[int, int] | None = None
+        ckey: tuple[Any, ...] | None = None
+        if use_d1_cache:
+            epoch = analytics_cache.epoch_for(org_id)
+            ckey = (
+                "inbox",
+                epoch,
+                org_id,
+                strict_multi,
+                (current_login or "").lower(),
+                state,
+                q or "",
+                tuple(repo or ()),
+                tuple(exclude_repo or ()),
+                tuple(author or ()),
+                tuple(exclude_author or ()),
+                review_requested_for or "",
+                source,
+                tuple(merge_status or ()),
+                tuple(impact or ()),
+                confidence_op,
+                confidence_val,
+                exclude_bots,
+                sort,
+                sort_dir,
+                page,
+                page_size,
+                include_facets,
+                include_recent_runs,
+                _inbox_db_watermark(db),
+            )
+            cached = analytics_cache.get(ckey)
+            if cached is not None:
+                return {**cached, "server_time": datetime.now(UTC).isoformat()}
+
+        single_repo = repo[0] if repo and len(repo) == 1 else None
+        active_jobs_limit = 100
+
+        # Batch 1 (1 D1 RTT): active review jobs + inbox state_counts/rows/facets + optional recent runs.
+        plan = prepare_inbox_batch1(
             db,
             settings,
             state=state,
@@ -4120,18 +5268,177 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             confidence_val=confidence_val,
             exclude_bots=exclude_bots,
             sort=sort,
+            sort_dir=sort_dir,
             page=page,
             page_size=page_size,
-            refresh_live=refresh_live,
+            include_facets=include_facets,
             org_id=org_id,
         )
-        single_repo = repo[0] if repo and len(repo) == 1 else None
-        active_jobs, active_counts = _query_active_review_jobs(
-            db, settings, repo=single_repo, pr=None, source=source, org_id=org_id
+
+        b1_stmts: list[Any] = []
+        idx_active_jobs: int | None = None
+        active_overflow_counts_stmt: Any = None
+        if source != "greptile":
+            active_rows_stmt, active_overflow_counts_stmt = _build_active_review_jobs_queries(
+                db,
+                settings,
+                repo=single_repo,
+                pr=None,
+                limit=active_jobs_limit,
+                org_id=org_id,
+            )
+            idx_active_jobs = len(b1_stmts)
+            b1_stmts.append(active_rows_stmt)
+
+        inbox_b1_start = len(b1_stmts)
+        b1_stmts.extend(plan.batch1_stmts)
+        inbox_b1_end = len(b1_stmts)
+
+        idx_recent_rows: int | None = None
+        idx_recent_total: int | None = None
+        if include_recent_runs:
+            recent_stmt, recent_cnt_stmt = _build_pulls_items_queries(
+                db,
+                source=source,
+                limit=12,
+                offset=0,
+                org_id=org_id,
+                settings=settings,
+            )
+            idx_recent_rows = len(b1_stmts)
+            b1_stmts.append(recent_stmt)
+            idx_recent_total = len(b1_stmts)
+            b1_stmts.append(recent_cnt_stmt)
+
+        b1_res = execute_read_batch(db, b1_stmts)
+
+        active_job_rows = (
+            list(b1_res[idx_active_jobs].all()) if idx_active_jobs is not None else []
+        )
+        active_counts = {"running": 0, "queued": 0}
+        need_active_overflow = (
+            active_overflow_counts_stmt is not None and len(active_job_rows) >= active_jobs_limit
+        )
+        if not need_active_overflow:
+            for j, _ in active_job_rows:
+                if j.status in active_counts:
+                    active_counts[j.status] += 1
+        active_jobs_complete = not need_active_overflow
+
+        stage = process_inbox_batch1(
+            db,
+            settings,
+            plan,
+            b1_res[inbox_b1_start:inbox_b1_end],
+            refresh_live=refresh_live,
+            include_active_jobs_in_hydration=not active_jobs_complete,
+        )
+
+        # Reuse PullRequest metadata already fetched in Batch 1 to skip redundant PR lookups in Batch 2.
+        known_pr_by_id: dict[int, tuple[str, str]] = {}
+        known_pr_by_pair: dict[tuple[int, int], tuple[str, str]] = {}
+        known_active_pr_meta: dict[tuple[int, int], tuple[str, str, str]] = {}
+        for pr_obj, _ in stage.rows_to_hydrate:
+            t_str = pr_obj.title or ""
+            u_str = pr_obj.url or ""
+            a_str = pr_obj.author_login or ""
+            known_pr_by_id[int(pr_obj.id)] = (t_str, u_str)
+            known_pr_by_pair[(int(pr_obj.repo_id), int(pr_obj.number))] = (t_str, u_str)
+            known_active_pr_meta[(int(pr_obj.repo_id), int(pr_obj.number))] = (t_str, u_str, a_str)
+
+        recent_run_rows = (
+            list(b1_res[idx_recent_rows].mappings().all())
+            if idx_recent_rows is not None
+            else []
+        )
+        recent_total_raw = (
+            int(b1_res[idx_recent_total].scalar() or 0)
+            if idx_recent_total is not None
+            else 0
+        )
+
+        # Batch 2 (1 D1 RTT): active-job PR meta/overflow + inbox hydration + recent-run hydration.
+        b2_stmts: list[Any] = []
+        idx_b2_active_overflow: int | None = None
+        if need_active_overflow and active_overflow_counts_stmt is not None:
+            idx_b2_active_overflow = len(b2_stmts)
+            b2_stmts.append(active_overflow_counts_stmt)
+
+        active_job_pairs = {(j.repo_id, j.pr_number) for j, _ in active_job_rows}
+        missing_active_pairs = sorted(active_job_pairs - set(known_active_pr_meta.keys()))
+        b2_active_meta_start = len(b2_stmts)
+        b2_stmts.extend(_build_active_jobs_pr_meta_stmts(missing_active_pairs))
+        b2_active_meta_end = len(b2_stmts)
+
+        b2_inbox_start = len(b2_stmts)
+        b2_stmts.extend(stage.hydration_stmts)
+        b2_inbox_end = len(b2_stmts)
+
+        b2_recent_start = len(b2_stmts)
+        recent_n_count_stmts = 0
+        if include_recent_runs and recent_run_rows:
+            recent_meta_stmts, recent_n_count_stmts, _ = _build_pulls_items_hydration_stmts(
+                recent_run_rows,
+                known_pr_by_id=known_pr_by_id,
+                known_pr_by_pair=known_pr_by_pair,
+            )
+            b2_stmts.extend(recent_meta_stmts)
+        b2_recent_end = len(b2_stmts)
+
+        b2_res = execute_read_batch(db, b2_stmts) if b2_stmts else []
+
+        if idx_b2_active_overflow is not None:
+            for st, cnt in b2_res[idx_b2_active_overflow].all():
+                if st in active_counts:
+                    active_counts[st] = int(cnt or 0)
+        for res_meta in b2_res[b2_active_meta_start:b2_active_meta_end]:
+            for rid, num, title, url, author in res_meta.all():
+                if (rid, num) in active_job_pairs:
+                    known_active_pr_meta[(rid, num)] = (title or "", url or "", author or "")
+
+        active_jobs, active_counts = _assemble_active_review_jobs(
+            active_job_rows,
+            settings=settings,
+            counts=active_counts,
+            pr_meta=known_active_pr_meta,
+        )
+        payload = finalize_inbox_batch2(
+            db,
+            settings,
+            plan,
+            stage,
+            b2_res[b2_inbox_start:b2_inbox_end],
+            preloaded_active_jobs=active_jobs if active_jobs_complete else None,
         )
         payload["active_jobs"] = active_jobs
         payload["active_counts"] = active_counts
+
+        if include_recent_runs:
+            org_agy_local = is_org_agy_allowed(
+                db, settings, org_id=org_id, require_local_runtime=True
+            )
+            recent_runs = _assemble_pulls_items_rows(
+                db,
+                recent_run_rows,
+                b2_res[b2_recent_start:b2_recent_end],
+                recent_n_count_stmts,
+                agy_bin=settings.agy_bin if org_agy_local else None,
+                known_pr_by_id=known_pr_by_id,
+                known_pr_by_pair=known_pr_by_pair,
+            )
+            runs_total = (
+                len(recent_runs)
+                if len(recent_runs) < 12
+                else max(recent_total_raw, len(recent_runs))
+            )
+            payload["recent_runs"] = recent_runs
+            payload["runs_total"] = runs_total
+
         payload["server_time"] = datetime.now(UTC).isoformat()
+        if refresh_live:
+            analytics_cache.invalidate(org_id=org_id)
+        elif ckey is not None:
+            analytics_cache.set(ckey, payload, expected_epoch=epoch, org_id=org_id)
         return payload
 
     @app.get("/api/pulls")
@@ -4140,13 +5447,28 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         repo: str | None = None,
         pr: int | None = Query(default=None, ge=1),
         source: Literal["all", "bisect", "greptile"] = "all",
+        sort_by: PullsRunsSortBy = "started_at",
+        sort_dir: SortDir = "desc",
         limit: int = Query(default=30, ge=1, le=100),
-        offset: int = Query(default=0, ge=0),
+        offset: int = Query(default=0, ge=0, le=50_000),
+        include_total: bool = True,
+        include_active_jobs: bool = True,
         db: Session = Depends(get_db),
     ) -> dict[str, Any]:
         org_id = resolve_request_org_id(request, db, settings)
         return _build_pulls_snapshot(
-            db, settings, repo=repo, pr=pr, source=source, limit=limit, offset=offset, org_id=org_id
+            db,
+            settings,
+            repo=repo,
+            pr=pr,
+            source=source,
+            sort_by=sort_by,
+            sort_dir=sort_dir,
+            limit=limit,
+            offset=offset,
+            org_id=org_id,
+            include_total=include_total,
+            include_active_jobs=include_active_jobs,
         )
 
     @app.get("/api/pulls/stream")
@@ -4384,105 +5706,470 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             )
         )
 
+    @app.get("/api/evals/vendors")
+    def list_eval_vendors(request: Request, db: Session = Depends(get_db)) -> dict[str, Any]:
+        """List supported PR review backtest vendors and auto-detected incumbents for this org."""
+        from roe_bisect.backfill.vendors import detect_imported_vendors, list_vendor_specs
+
+        org_id = resolve_request_org_id(request, db, settings)
+        if is_multi_org_strict(db, settings) and org_id is None:
+            raise HTTPException(status_code=403, detail="Active organization is required.")
+        org_clause = org_id_filter_clause(Repo.org_id, org_id, db, settings)
+        repo_filter = (
+            and_(Repo.is_archived.is_(False), org_clause)
+            if org_clause is not None
+            else Repo.is_archived.is_(False)
+        )
+        detected = detect_imported_vendors(db, repo_filter=repo_filter)
+        return {
+            "supported": [spec.to_public_dict() for spec in list_vendor_specs()],
+            "detected": detected,
+        }
+
     @app.get("/api/evals/experiments")
     def list_eval_experiments(request: Request, db: Session = Depends(get_db)) -> dict[str, Any]:
+        from roe_bisect.backfill.vendors import VENDOR_SPECS
+        from roe_bisect.evals.report import DEFAULT_REVIEWS_PER_PR, resolve_baseline_vendor
+
         org_id = resolve_request_org_id(request, db, settings)
         eval_org_clause = _eval_case_org_filter(db, org_id)
-        stmt = (
-            select(EvalRun, EvalCase)
-            .join(EvalCase, EvalCase.id == EvalRun.case_id)
-            .order_by(EvalRun.created_at.desc())
-        )
+        dialect_name = ""
+        try:
+            dialect_name = getattr(getattr(db.get_bind(), "dialect", None), "name", "") or ""
+        except Exception:
+            dialect_name = ""
+
+        # Project scalar + JSON-key fields only — skips giant summary_markdown, pr_body,
+        # prior_threads_json, ground_truth_json, and full findings_json arrays over D1.
+        if dialect_name == "sqlite":
+            findings_len_expr = sql_case(
+                (
+                    func.json_type(EvalRun.findings_json) == "array",
+                    func.json_array_length(EvalRun.findings_json),
+                ),
+                else_=0,
+            )
+            stmt = (
+                select(
+                    EvalRun.experiment_name,
+                    EvalRun.ablation,
+                    EvalRun.model,
+                    EvalRun.thinking_level,
+                    EvalRun.recall_score,
+                    EvalRun.false_positive_hits,
+                    EvalRun.valid_anchor_rate,
+                    EvalRun.prompt_tokens,
+                    EvalRun.cached_tokens,
+                    EvalRun.cost_usd,
+                    EvalRun.latency_ms,
+                    EvalRun.judge_cost_usd,
+                    EvalRun.judge_result_json["extra_likely_real_bugs"].as_string(),
+                    EvalRun.judge_result_json["candidate_vs_baseline"].as_string(),
+                    findings_len_expr,
+                    EvalCase.greptile_baseline_json["cost_usd"].as_string(),
+                    EvalCase.greptile_baseline_json["latency_ms"].as_string(),
+                    EvalCase.greptile_baseline_json["vendor"].as_string(),
+                    EvalCase.greptile_baseline_json["vendor_label"].as_string(),
+                    EvalCase.greptile_baseline_json["model"].as_string(),
+                    EvalCase.greptile_baseline_json["total_rounds"].as_string(),
+                    EvalRun.judge_result_json["_max_budget_usd"].as_string(),
+                    EvalRun.judge_result_json["_budget_stopped"].as_string(),
+                    EvalRun.judge_result_json["_budget_stop_reason"].as_string(),
+                    EvalRun.judge_result_json["_cases_skipped_for_budget"].as_string(),
+                )
+                .join(EvalCase, EvalCase.id == EvalRun.case_id)
+                .order_by(EvalRun.created_at.desc(), EvalRun.id.desc())
+            )
+        else:
+            stmt = (
+                select(
+                    EvalRun.experiment_name,
+                    EvalRun.ablation,
+                    EvalRun.model,
+                    EvalRun.thinking_level,
+                    EvalRun.recall_score,
+                    EvalRun.false_positive_hits,
+                    EvalRun.valid_anchor_rate,
+                    EvalRun.prompt_tokens,
+                    EvalRun.cached_tokens,
+                    EvalRun.cost_usd,
+                    EvalRun.latency_ms,
+                    EvalRun.judge_cost_usd,
+                    EvalRun.judge_result_json,
+                    EvalRun.findings_json,
+                    EvalCase.greptile_baseline_json,
+                )
+                .join(EvalCase, EvalCase.id == EvalRun.case_id)
+                .order_by(EvalRun.created_at.desc(), EvalRun.id.desc())
+            )
         if eval_org_clause is not None:
             stmt = stmt.where(eval_org_clause)
-        pairs = db.execute(stmt).all()
-        grouped: dict[str, list[tuple[EvalRun, EvalCase]]] = {}
-        for r, c in pairs:
-            grouped.setdefault(r.experiment_name, []).append((r, c))
-        items = []
+        raw_rows = db.execute(stmt).all()
+
         default_greptile_cost = float(settings.greptile_credit_usd)
-        for name, grp in grouped.items():
-            runs = [r for r, _ in grp]
-            recalls = [r.recall_score for r in runs if r.recall_score is not None]
-            cache_rates = [
-                (r.cached_tokens / r.prompt_tokens) * 100.0
-                for r in runs
-                if r.prompt_tokens > 0
-            ]
-            greptile_costs = [
-                float((c.greptile_baseline_json or {}).get("cost_usd", default_greptile_cost))
-                for _, c in grp
-            ]
-            greptile_lats = [
-                float(lat) / 1000.0
-                for _, c in grp
-                if (lat := (c.greptile_baseline_json or {}).get("latency_ms")) is not None
-            ]
+        grouped: dict[str, dict[str, Any]] = {}
+        for row in raw_rows:
+            exp_name = str(row[0])
+            ablation = row[1]
+            model_name = row[2]
+            thinking_level = row[3]
+            recall_score = row[4]
+            fp_hits = int(row[5] or 0)
+            anchor_rate = float(row[6] or 0.0)
+            prompt_toks = int(row[7] or 0)
+            cached_toks = int(row[8] or 0)
+            cost_val = float(row[9] or 0.0)
+            latency_val = int(row[10] or 0)
+            judge_cost_val = float(row[11] or 0.0)
+            if dialect_name == "sqlite":
+                (
+                    extra_bugs_raw,
+                    verdict_raw,
+                    f_len_raw,
+                    g_cost_raw,
+                    g_lat_raw,
+                    v_raw,
+                    v_label_raw,
+                    b_model_raw,
+                    rounds_raw,
+                    max_bud_raw,
+                    bud_stop_raw,
+                    bud_reason_raw,
+                    bud_skip_raw,
+                ) = row[12:25]
+                try:
+                    extra_bugs = int(float(extra_bugs_raw)) if extra_bugs_raw is not None else 0
+                except (TypeError, ValueError):
+                    extra_bugs = 0
+                verdict = str(verdict_raw) if verdict_raw is not None else None
+                f_len = int(f_len_raw or 0)
+                base_stub: dict[str, Any] = {
+                    "vendor": v_raw,
+                    "vendor_label": v_label_raw,
+                    "model": b_model_raw,
+                    "cost_usd": g_cost_raw,
+                }
+                v_id, v_label, g_cost = resolve_baseline_vendor(
+                    base_stub, default_greptile_cost=default_greptile_cost
+                )
+                try:
+                    g_lat_s = float(g_lat_raw) / 1000.0 if g_lat_raw is not None else None
+                except (TypeError, ValueError):
+                    g_lat_s = None
+                try:
+                    rounds_val = float(rounds_raw) if rounds_raw is not None else None
+                except (TypeError, ValueError):
+                    rounds_val = None
+                try:
+                    row_max_budget = float(max_bud_raw) if max_bud_raw is not None else None
+                except (TypeError, ValueError):
+                    row_max_budget = None
+                row_budget_stopped = (
+                    str(bud_stop_raw).strip().lower() in ("1", "true")
+                    if bud_stop_raw is not None
+                    else False
+                )
+                row_budget_reason = str(bud_reason_raw) if bud_reason_raw else None
+                try:
+                    row_budget_skipped = int(float(bud_skip_raw)) if bud_skip_raw is not None else 0
+                except (TypeError, ValueError):
+                    row_budget_skipped = 0
+            else:
+                judge_d = row[12] if isinstance(row[12], dict) else {}
+                f_list = row[13] if isinstance(row[13], list) else []
+                base_d = row[14] if isinstance(row[14], dict) else {}
+                extra_bugs = int(judge_d.get("extra_likely_real_bugs") or 0)
+                verdict = judge_d.get("candidate_vs_baseline")
+                f_len = len(f_list)
+                v_id, v_label, g_cost = resolve_baseline_vendor(
+                    base_d, default_greptile_cost=default_greptile_cost
+                )
+                g_lat_raw = base_d.get("latency_ms")
+                g_lat_s = float(g_lat_raw) / 1000.0 if g_lat_raw is not None else None
+                rounds_raw = base_d.get("total_rounds")
+                rounds_val = float(rounds_raw) if rounds_raw is not None else None
+                row_max_budget = (
+                    float(judge_d["_max_budget_usd"])
+                    if judge_d.get("_max_budget_usd") is not None
+                    else None
+                )
+                row_budget_stopped = bool(judge_d.get("_budget_stopped", False))
+                row_budget_reason = judge_d.get("_budget_stop_reason")
+                row_budget_skipped = int(judge_d.get("_cases_skipped_for_budget") or 0)
+
+            agg = grouped.setdefault(
+                exp_name,
+                {
+                    "experiment_name": exp_name,
+                    "ablation": ablation,
+                    "model": model_name,
+                    "thinking_level": thinking_level,
+                    "cases": 0,
+                    "recall_sum": 0.0,
+                    "recall_cnt": 0,
+                    "fp_hits": 0,
+                    "extra_real_bugs": 0,
+                    "judge_wins": 0,
+                    "judge_ties": 0,
+                    "judge_losses": 0,
+                    "findings_sum": 0,
+                    "anchor_sum": 0.0,
+                    "cache_sum": 0.0,
+                    "cache_cnt": 0,
+                    "cost_sum": 0.0,
+                    "judge_cost_sum": 0.0,
+                    "g_cost_sum": 0.0,
+                    "lat_sum": 0.0,
+                    "g_lat_sum": 0.0,
+                    "g_lat_cnt": 0,
+                    "rounds_sum": 0.0,
+                    "rounds_cnt": 0,
+                    "vendors": {},
+                    "vendor_labels": {},
+                    "budget_captured": False,
+                    "max_budget_usd": None,
+                    "budget_stopped": False,
+                    "budget_stop_reason": None,
+                    "cases_skipped_for_budget": 0,
+                },
+            )
+            agg["cases"] += 1
+            agg["vendors"][v_id] = agg["vendors"].get(v_id, 0) + 1
+            agg["vendor_labels"][v_id] = v_label
+            if not agg["budget_captured"]:
+                agg["budget_captured"] = True
+                agg["max_budget_usd"] = row_max_budget
+                agg["budget_stopped"] = row_budget_stopped
+                agg["budget_stop_reason"] = row_budget_reason
+                agg["cases_skipped_for_budget"] = row_budget_skipped
+            if recall_score is not None:
+                agg["recall_sum"] += float(recall_score)
+                agg["recall_cnt"] += 1
+            agg["fp_hits"] += fp_hits
+            agg["extra_real_bugs"] += extra_bugs
+            if verdict == "candidate":
+                agg["judge_wins"] += 1
+            elif verdict == "tie":
+                agg["judge_ties"] += 1
+            elif verdict == "baseline":
+                agg["judge_losses"] += 1
+            agg["findings_sum"] += f_len
+            agg["anchor_sum"] += anchor_rate
+            if prompt_toks > 0:
+                agg["cache_sum"] += (cached_toks / prompt_toks) * 100.0
+                agg["cache_cnt"] += 1
+            agg["cost_sum"] += cost_val
+            agg["judge_cost_sum"] += judge_cost_val
+            agg["g_cost_sum"] += g_cost
+            agg["lat_sum"] += latency_val
+            if g_lat_s is not None:
+                agg["g_lat_sum"] += g_lat_s
+                agg["g_lat_cnt"] += 1
+            if rounds_val is not None and rounds_val > 0:
+                agg["rounds_sum"] += rounds_val
+                agg["rounds_cnt"] += 1
+
+        items = []
+        for agg in grouped.values():
+            n = agg["cases"]
+            vendor_map: dict[str, int] = agg["vendors"]
+            if len(vendor_map) == 1:
+                inc_vendor = next(iter(vendor_map.keys()))
+                inc_label = agg["vendor_labels"][inc_vendor]
+            elif len(vendor_map) > 1:
+                inc_vendor = "mixed"
+                ordered_v = sorted(vendor_map.keys(), key=lambda k: (-vendor_map[k], k))
+                inc_label = " + ".join(agg["vendor_labels"][k] for k in ordered_v)
+            else:
+                inc_vendor = "greptile"
+                inc_label = VENDOR_SPECS["greptile"].display_name
+
+            avg_cost = agg["cost_sum"] / n if n > 0 else 0.0
+            avg_inc_cost = agg["g_cost_sum"] / n if n > 0 else None
+            avg_inc_lat = (
+                round(agg["g_lat_sum"] / agg["g_lat_cnt"], 1) if agg["g_lat_cnt"] > 0 else None
+            )
+            avg_rounds = (
+                agg["rounds_sum"] / agg["rounds_cnt"]
+                if agg["rounds_cnt"] > 0
+                else DEFAULT_REVIEWS_PER_PR
+            )
+            savings_per_pr = (
+                round((avg_inc_cost - avg_cost) * avg_rounds, 2)
+                if avg_inc_cost is not None
+                else None
+            )
+            savings_pct = (
+                round(((avg_inc_cost - avg_cost) / avg_inc_cost) * 100.0, 1)
+                if avg_inc_cost is not None and avg_inc_cost > 0
+                else None
+            )
+            total_review_cost = round(agg["cost_sum"], 4)
+            total_judge_cost = round(agg["judge_cost_sum"], 4)
+            total_spend = round(total_review_cost + total_judge_cost, 4)
+
             items.append(
                 {
-                    "experiment_name": name,
-                    "ablation": runs[0].ablation,
-                    "model": runs[0].model,
-                    "thinking_level": runs[0].thinking_level,
-                    "cases": len(runs),
-                    "avg_recall": round(sum(recalls) / len(recalls), 4) if recalls else None,
-                    "false_positive_hits": sum(r.false_positive_hits or 0 for r in runs),
-                    "extra_real_bugs": sum(
-                        int((r.judge_result_json or {}).get("extra_likely_real_bugs") or 0)
-                        for r in runs
-                    ),
-                    "judge_wins": sum(
-                        1
-                        for r in runs
-                        if (r.judge_result_json or {}).get("candidate_vs_baseline") == "candidate"
-                    ),
-                    "judge_ties": sum(
-                        1
-                        for r in runs
-                        if (r.judge_result_json or {}).get("candidate_vs_baseline") == "tie"
-                    ),
-                    "judge_losses": sum(
-                        1
-                        for r in runs
-                        if (r.judge_result_json or {}).get("candidate_vs_baseline") == "baseline"
-                    ),
-                    "avg_findings": round(sum(len(r.findings_json or []) for r in runs) / len(runs), 2),
-                    "avg_anchor_rate": round(sum(r.valid_anchor_rate for r in runs) / len(runs), 4),
-                    "avg_cache_hit_pct": round(sum(cache_rates) / len(cache_rates), 1)
-                    if cache_rates
+                    "experiment_name": agg["experiment_name"],
+                    "ablation": agg["ablation"],
+                    "model": agg["model"],
+                    "thinking_level": agg["thinking_level"],
+                    "incumbent_vendor": inc_vendor,
+                    "incumbent_vendor_label": inc_label,
+                    "cases": n,
+                    "avg_recall": round(agg["recall_sum"] / agg["recall_cnt"], 4)
+                    if agg["recall_cnt"] > 0
                     else None,
-                    "avg_cost_usd": round(sum(r.cost_usd for r in runs) / len(runs), 4),
-                    "avg_greptile_cost_usd": round(sum(greptile_costs) / len(greptile_costs), 4)
-                    if greptile_costs
+                    "false_positive_hits": agg["fp_hits"],
+                    "extra_real_bugs": agg["extra_real_bugs"],
+                    "judge_wins": agg["judge_wins"],
+                    "judge_ties": agg["judge_ties"],
+                    "judge_losses": agg["judge_losses"],
+                    "avg_findings": round(agg["findings_sum"] / n, 2),
+                    "avg_anchor_rate": round(agg["anchor_sum"] / n, 4),
+                    "avg_cache_hit_pct": round(agg["cache_sum"] / agg["cache_cnt"], 1)
+                    if agg["cache_cnt"] > 0
                     else None,
-                    "avg_latency_s": round(sum(r.latency_ms for r in runs) / len(runs) / 1000.0, 2),
-                    "avg_greptile_latency_s": round(sum(greptile_lats) / len(greptile_lats), 1)
-                    if greptile_lats
-                    else None,
+                    "avg_cost_usd": round(avg_cost, 4),
+                    "total_cost_usd": total_review_cost,
+                    "total_judge_cost_usd": total_judge_cost,
+                    "total_spend_usd": total_spend,
+                    "avg_greptile_cost_usd": round(avg_inc_cost, 4) if avg_inc_cost is not None else None,
+                    "avg_incumbent_cost_usd": round(avg_inc_cost, 4) if avg_inc_cost is not None else None,
+                    "avg_latency_s": round(agg["lat_sum"] / n / 1000.0, 2),
+                    "avg_greptile_latency_s": avg_inc_lat,
+                    "avg_incumbent_latency_s": avg_inc_lat,
+                    "max_budget_usd": agg["max_budget_usd"],
+                    "budget_stopped": agg["budget_stopped"],
+                    "budget_stop_reason": agg["budget_stop_reason"],
+                    "cases_skipped_for_budget": agg["cases_skipped_for_budget"],
+                    "estimated_savings_per_pr_usd": savings_per_pr,
+                    "estimated_savings_pct": savings_pct,
                 }
             )
         return {"items": items}
 
-    @app.get("/api/evals/experiments/{experiment_name}/cases")
-    def list_eval_experiment_cases(
-        experiment_name: str, request: Request, db: Session = Depends(get_db)
+    @app.get("/api/evals/experiments/{experiment_name}/report")
+    def get_eval_experiment_report(
+        experiment_name: str,
+        request: Request,
+        monthly_prs: int = Query(default=100, ge=1, le=100_000),
+        team_size: int = Query(default=10, ge=1, le=50_000),
+        reviews_per_pr: float | None = Query(default=None, gt=0.0, le=50.0),
+        incumbent_pricing_model: Literal["auto", "per_review", "per_seat", "custom"] = "auto",
+        incumbent_cost_per_review_usd: float | None = Query(default=None, ge=0.0, le=1000.0),
+        incumbent_seat_usd_monthly: float | None = Query(default=None, ge=0.0, le=10_000.0),
+        include_bisect_platform_fee: bool = True,
+        include_markdown: bool = True,
+        db: Session = Depends(get_db),
     ) -> dict[str, Any]:
-        """Return unblinded side-by-side bisect vs. Greptile findings and judge rationale."""
+        """Return end-of-run Bisect vs. incumbent quality, latency, budget, and ROI savings report."""
+        from roe_bisect.evals.report import (
+            RoiAssumptions,
+            build_experiment_summary_report,
+            render_backtest_report_markdown,
+        )
+
         org_id = resolve_request_org_id(request, db, settings)
         eval_org_clause = _eval_case_org_filter(db, org_id)
         stmt = (
             select(EvalRun, EvalCase)
             .join(EvalCase, EvalCase.id == EvalRun.case_id)
+            .options(
+                defer(EvalRun.summary_markdown),
+                defer(EvalCase.pr_body),
+                defer(EvalCase.prior_threads_json),
+            )
             .where(EvalRun.experiment_name == experiment_name)
-            .order_by(EvalCase.id.asc(), EvalRun.id.desc())
+            .order_by(EvalRun.id.asc())
         )
         if eval_org_clause is not None:
             stmt = stmt.where(eval_org_clause)
-        rows = db.execute(stmt).all()
+        rows = list(db.execute(stmt).all())
+        if not rows:
+            raise HTTPException(status_code=404, detail="Experiment not found")
+
+        vote_stmt = (
+            select(EvalVote)
+            .join(EvalRun, EvalRun.id == EvalVote.eval_run_id)
+            .join(EvalCase, EvalCase.id == EvalRun.case_id)
+            .where(EvalRun.experiment_name == experiment_name)
+        )
+        if eval_org_clause is not None:
+            vote_stmt = vote_stmt.where(eval_org_clause)
+        votes = list(db.scalars(vote_stmt).all())
+        report = build_experiment_summary_report(
+            experiment_name=experiment_name,
+            runs_with_cases=[(run, case) for run, case in rows],
+            votes=votes,
+            assumptions=RoiAssumptions(
+                monthly_prs=monthly_prs,
+                team_size=team_size,
+                reviews_per_pr=reviews_per_pr,
+                pricing_model=incumbent_pricing_model,
+                incumbent_cost_per_review_usd=incumbent_cost_per_review_usd,
+                incumbent_seat_usd_monthly=incumbent_seat_usd_monthly,
+                include_bisect_platform_fee=include_bisect_platform_fee,
+            ),
+            backend=settings.backend,
+            default_greptile_cost=float(settings.greptile_credit_usd),
+        )
+        payload = report.to_dict()
+        if include_markdown:
+            payload["markdown"] = render_backtest_report_markdown(report)
+        return payload
+
+    @app.get("/api/evals/experiments/{experiment_name}/cases")
+    def list_eval_experiment_cases(
+        experiment_name: str,
+        request: Request,
+        verdict: Literal["all", "candidate", "tie", "baseline"] = "all",
+        limit: int | None = Query(default=None, ge=1, le=100),
+        offset: int = Query(default=0, ge=0, le=50_000),
+        db: Session = Depends(get_db),
+    ) -> dict[str, Any]:
+        """Return unblinded side-by-side Bisect vs. incumbent findings and judge rationale."""
+        from roe_bisect.evals.report import resolve_baseline_vendor
+
+        org_id = resolve_request_org_id(request, db, settings)
+        eval_org_clause = _eval_case_org_filter(db, org_id)
+        stmt = (
+            select(EvalRun, EvalCase)
+            .join(EvalCase, EvalCase.id == EvalRun.case_id)
+            .options(
+                defer(EvalCase.pr_body),
+                defer(EvalCase.prior_threads_json),
+            )
+            .where(EvalRun.experiment_name == experiment_name)
+        )
+        if eval_org_clause is not None:
+            stmt = stmt.where(eval_org_clause)
+        if verdict != "all":
+            stmt = stmt.where(EvalRun.judge_result_json["candidate_vs_baseline"].as_string() == verdict)
+        total = int(
+            db.scalar(select(func.count()).select_from(stmt.with_only_columns(EvalRun.id).subquery()))
+            or 0
+        )
+        ordered_stmt = stmt.order_by(EvalCase.id.asc(), EvalRun.id.desc())
+        if offset > 0:
+            ordered_stmt = ordered_stmt.offset(offset)
+        if limit is not None:
+            ordered_stmt = ordered_stmt.limit(limit)
+        rows = db.execute(ordered_stmt).all() if total > offset else []
         items = []
         for run, case in rows:
             baseline = case.greptile_baseline_json or {}
             judge = run.judge_result_json or {}
+            v_id, v_label, inc_cost = resolve_baseline_vendor(
+                baseline, default_greptile_cost=float(settings.greptile_credit_usd)
+            )
+            inc_lat = (
+                round(float(baseline["latency_ms"]) / 1000.0, 1)
+                if baseline.get("latency_ms") is not None
+                else None
+            )
+            inc_findings = baseline.get("findings") or []
+            inc_model = baseline.get("model") or ("greptile-base" if v_id == "greptile" else v_id)
             cache_pct = (
                 round((run.cached_tokens / run.prompt_tokens) * 100.0, 1)
                 if run.prompt_tokens > 0
@@ -4499,8 +6186,12 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                     "pr_url": f"https://github.com/{case.repo_full_name}/pull/{case.pr_number}",
                     "head_sha": case.head_sha,
                     "trigger_hint": case.trigger_hint,
+                    "incumbent_vendor": v_id,
+                    "incumbent_vendor_label": v_label,
+                    "incumbent_bot_login": baseline.get("bot_login"),
                     "confidence_score": run.confidence_score,
                     "greptile_confidence_score": baseline.get("confidence_score"),
+                    "incumbent_confidence_score": baseline.get("confidence_score"),
                     "recall_score": run.recall_score,
                     "false_positive_hits": run.false_positive_hits,
                     "valid_anchor_rate": run.valid_anchor_rate,
@@ -4508,14 +6199,14 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                     "cost_usd": run.cost_usd,
                     "judge_cost_usd": run.judge_cost_usd,
                     "latency_s": round(run.latency_ms / 1000.0, 1),
-                    "greptile_cost_usd": float(
-                        baseline.get("cost_usd", settings.greptile_credit_usd)
-                    ),
-                    "greptile_model": baseline.get("model") or "greptile-base",
+                    "greptile_cost_usd": inc_cost,
+                    "incumbent_cost_usd": inc_cost,
+                    "greptile_model": inc_model,
+                    "incumbent_model": inc_model,
                     "greptile_total_rounds": baseline.get("total_rounds"),
-                    "greptile_latency_s": round(float(baseline["latency_ms"]) / 1000.0, 1)
-                    if baseline.get("latency_ms") is not None
-                    else None,
+                    "incumbent_total_rounds": baseline.get("total_rounds"),
+                    "greptile_latency_s": inc_lat,
+                    "incumbent_latency_s": inc_lat,
                     "model": run.model,
                     "thinking_level": run.thinking_level,
                     "kb_docs_loaded": judge.get("_kb_docs_loaded") or [],
@@ -4523,7 +6214,8 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                     "dropped_findings": judge.get("_dropped_findings") or [],
                     "bisect_summary": run.summary_markdown,
                     "bisect_findings": run.findings_json or [],
-                    "greptile_findings": baseline.get("findings") or [],
+                    "greptile_findings": inc_findings,
+                    "incumbent_findings": inc_findings,
                     "ground_truth": case.ground_truth_json or [],
                     "judge_verdict": judge.get("candidate_vs_baseline"),
                     "judge_summary": judge.get("summary"),
@@ -4532,13 +6224,22 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                     "judge_matches": judge.get("matches") or [],
                 }
             )
-        return {"experiment_name": experiment_name, "total": len(items), "items": items}
+        return {
+            "experiment_name": experiment_name,
+            "total": total,
+            "limit": limit if limit is not None else len(items),
+            "offset": offset,
+            "has_more": offset + len(items) < total,
+            "items": items,
+        }
 
     @app.get("/api/evals/blind/{experiment_name}")
     def get_blind_bakeoff(
         experiment_name: str,
         request: Request,
-        voter_login: str = Query(..., min_length=1),
+        voter_login: str = Query(..., min_length=1, max_length=128),
+        limit: int | None = Query(default=None, ge=1, le=100),
+        offset: int = Query(default=0, ge=0, le=50_000),
         db: Session = Depends(get_db),
     ) -> dict[str, Any]:
         """Return anonymized Review A vs. Review B pairs deterministically shuffled per voter."""
@@ -4550,12 +6251,27 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         stmt = (
             select(EvalRun, EvalCase)
             .join(EvalCase, EvalCase.id == EvalRun.case_id)
+            .options(
+                defer(EvalRun.summary_markdown),
+                defer(EvalRun.judge_result_json),
+                defer(EvalCase.pr_body),
+                defer(EvalCase.prior_threads_json),
+                defer(EvalCase.ground_truth_json),
+            )
             .where(EvalRun.experiment_name == experiment_name)
-            .order_by(EvalCase.id)
         )
         if eval_org_clause is not None:
             stmt = stmt.where(eval_org_clause)
-        rows = db.execute(stmt).all()
+        total = int(
+            db.scalar(select(func.count()).select_from(stmt.with_only_columns(EvalRun.id).subquery()))
+            or 0
+        )
+        ordered_stmt = stmt.order_by(EvalCase.id)
+        if offset > 0:
+            ordered_stmt = ordered_stmt.offset(offset)
+        if limit is not None:
+            ordered_stmt = ordered_stmt.limit(limit)
+        rows = db.execute(ordered_stmt).all() if total > offset else []
         run_ids = [run.id for run, _ in rows]
         voted = (
             {
@@ -4580,13 +6296,13 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 for i, f in enumerate(run.findings_json or [])
                 if (clean := sanitize_finding_for_judge(f, index=i))
             ]
-            greptile_clean = [
+            baseline_clean = [
                 {k: clean[k] for k in ("path", "start_line", "severity", "title", "body")}
                 for i, f in enumerate((case.greptile_baseline_json or {}).get("findings") or [])
                 if (clean := sanitize_finding_for_judge(f, index=i))
             ]
             review_a, review_b = (
-                (bisect_clean, greptile_clean) if side == "A" else (greptile_clean, bisect_clean)
+                (bisect_clean, baseline_clean) if side == "A" else (baseline_clean, bisect_clean)
             )
             pairs.append(
                 {
@@ -4602,7 +6318,15 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                     "already_voted": run.id in voted,
                 }
             )
-        return {"experiment_name": experiment_name, "voter_login": voter_login, "items": pairs}
+        return {
+            "experiment_name": experiment_name,
+            "voter_login": voter_login,
+            "total": total,
+            "limit": limit if limit is not None else len(pairs),
+            "offset": offset,
+            "has_more": offset + len(pairs) < total,
+            "items": pairs,
+        }
 
     @app.post("/api/evals/votes")
     def submit_blind_vote(
@@ -4620,11 +6344,14 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         hit = db.execute(run_stmt).first()
         if hit is None:
             raise HTTPException(status_code=404, detail="EvalRun not found")
-        run, _case = hit
+        run, case = hit
         session_user = getattr(request.state, "user", None)
         voter = str(session_user["login"]) if (session_user and session_user.get("login")) else body.voter_login
         side = _bisect_side_for(run.id, voter)
-        winner = "tie" if body.picked_side == "tie" else ("bisect" if body.picked_side == side else "greptile")
+        base_vendor = str((case.greptile_baseline_json or {}).get("vendor") or "greptile").strip().lower()
+        if not base_vendor or len(base_vendor) > 16:
+            base_vendor = "baseline"
+        winner = "tie" if body.picked_side == "tie" else ("bisect" if body.picked_side == side else base_vendor)
         existing = db.scalar(
             select(EvalVote).where(EvalVote.eval_run_id == run.id, EvalVote.voter_login == voter)
         )
@@ -4646,54 +6373,201 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         return {"status": "saved", "eval_run_id": run.id, "recorded_winner_hidden": True}
 
     @app.get("/api/settings/repos")
-    def list_repo_settings(request: Request, db: Session = Depends(get_db)) -> dict[str, Any]:
+    def list_repo_settings(
+        request: Request,
+        include_kb_costs: bool = True,
+        search: str | None = Query(default=None, max_length=200),
+        limit: int | None = Query(default=None, ge=1, le=200),
+        offset: int = Query(default=0, ge=0, le=50_000),
+        db: Session = Depends(get_db),
+    ) -> dict[str, Any]:
         org_id = resolve_request_org_id(request, db, settings)
-        repo_stmt = select(Repo).where(Repo.is_archived.is_(False)).order_by(Repo.full_name)
+        repo_conds: list[Any] = [Repo.is_archived.is_(False)]
         org_clause = org_id_filter_clause(Repo.org_id, org_id, db, settings)
         if org_clause is not None:
-            repo_stmt = repo_stmt.where(org_clause)
-        repos = db.scalars(repo_stmt).all()
-        repo_ids = [r.id for r in repos]
-        indexed_ids = (
-            set(
-                db.scalars(
-                    select(KbSnapshot.repo_id).where(
-                        KbSnapshot.is_current.is_(True), KbSnapshot.repo_id.in_(repo_ids)
-                    )
-                ).all()
+            repo_conds.append(org_clause)
+        if search and search.strip():
+            escaped = (
+                search.strip()
+                .replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_")
             )
-            if repo_ids
-            else set()
+            repo_conds.append(Repo.full_name.ilike(f"%{escaped}%", escape="\\"))
+
+        matching_repo_ids_sq = select(Repo.id).where(*repo_conds)
+        last_rev_subq = (
+            select(
+                BotReviewRun.repo_id.label("repo_id"),
+                func.max(BotReviewRun.started_at).label("last_reviewed_at"),
+            )
+            .where(BotReviewRun.repo_id.in_(matching_repo_ids_sq))
+            .group_by(BotReviewRun.repo_id)
+            .subquery()
         )
-        latest_jobs: dict[int, KbRefreshJob] = {}
-        if repo_ids:
-            ranked_jobs = (
-                select(
-                    KbRefreshJob.id.label("job_id"),
-                    func.row_number()
-                    .over(
-                        partition_by=KbRefreshJob.repo_id,
-                        order_by=(KbRefreshJob.created_at.desc(), KbRefreshJob.id.desc()),
-                    )
-                    .label("rn"),
+        last_rev_col = last_rev_subq.c.last_reviewed_at
+        repo_stmt = (
+            select(Repo, last_rev_col.label("last_reviewed_at"))
+            .outerjoin(last_rev_subq, last_rev_subq.c.repo_id == Repo.id)
+            .where(*repo_conds)
+        )
+        total: int | None = None
+        last_reviewed_by_repo: dict[int, datetime] = {}
+        pushed_by_repo: dict[int, datetime] = {}
+        last_activity_by_repo: dict[int, datetime] = {}
+        if limit is not None or offset > 0:
+            is_pg = db.bind is not None and db.bind.dialect.name == "postgresql"
+            pushed_cmp = (
+                Repo.pushed_at
+                if is_pg
+                else func.substr(func.replace(Repo.pushed_at, "T", " "), 1, 19)
+            )
+            reviewed_cmp = (
+                last_rev_col
+                if is_pg
+                else func.substr(func.replace(last_rev_col, "T", " "), 1, 19)
+            )
+            activity_cmp = sql_case(
+                (Repo.pushed_at.is_(None), reviewed_cmp),
+                (last_rev_col.is_(None), pushed_cmp),
+                (pushed_cmp >= reviewed_cmp, pushed_cmp),
+                else_=reviewed_cmp,
+            )
+            ordered_stmt = repo_stmt.order_by(
+                sql_case(
+                    (and_(Repo.pushed_at.is_(None), last_rev_col.is_(None)), 1),
+                    else_=0,
+                ).asc(),
+                activity_cmp.desc(),
+                func.lower(Repo.full_name).asc(),
+            )
+            if offset > 0:
+                ordered_stmt = ordered_stmt.offset(offset)
+            if limit is not None:
+                ordered_stmt = ordered_stmt.limit(limit)
+            cnt_stmt = select(func.count(Repo.id)).where(*repo_conds)
+            r_cnt, r_repos = execute_read_batch(db, [cnt_stmt, ordered_stmt])
+            total = int(r_cnt.scalar() or 0)
+            raw_rows = list(r_repos.all()) if total > offset else []
+            repos = []
+            for r_obj, raw_rev_dt in raw_rows:
+                repos.append(r_obj)
+                pushed_dt = _parse_sql_dt(r_obj.pushed_at)
+                rev_dt = _parse_sql_dt(raw_rev_dt)
+                if pushed_dt is not None:
+                    pushed_by_repo[r_obj.id] = pushed_dt
+                if rev_dt is not None:
+                    last_reviewed_by_repo[r_obj.id] = rev_dt
+                act_dt = max(
+                    (dt for dt in (pushed_dt, rev_dt) if dt is not None),
+                    default=None,
                 )
-                .where(KbRefreshJob.repo_id.in_(repo_ids))
-                .subquery()
+                if act_dt is not None:
+                    last_activity_by_repo[r_obj.id] = act_dt
+        else:
+            raw_rows = list(db.execute(repo_stmt.order_by(func.lower(Repo.full_name).asc())).all())
+            ranked: list[tuple[Repo, datetime | None]] = []
+            for r_obj, raw_rev_dt in raw_rows:
+                pushed_dt = _parse_sql_dt(r_obj.pushed_at)
+                rev_dt = _parse_sql_dt(raw_rev_dt)
+                if pushed_dt is not None:
+                    pushed_by_repo[r_obj.id] = pushed_dt
+                if rev_dt is not None:
+                    last_reviewed_by_repo[r_obj.id] = rev_dt
+                act_dt = max(
+                    (dt for dt in (pushed_dt, rev_dt) if dt is not None),
+                    default=None,
+                )
+                if act_dt is not None:
+                    last_activity_by_repo[r_obj.id] = act_dt
+                ranked.append((r_obj, act_dt))
+            ranked.sort(
+                key=lambda entry: (
+                    0 if entry[1] is not None else 1,
+                    -(entry[1].timestamp()) if entry[1] is not None else 0.0,
+                    entry[0].full_name.lower(),
+                )
             )
-            for job in db.scalars(
-                select(KbRefreshJob)
-                .join(ranked_jobs, ranked_jobs.c.job_id == KbRefreshJob.id)
-                .where(ranked_jobs.c.rn == 1)
-            ).all():
-                latest_jobs[job.repo_id] = job
-        eff_review_model, _ = resolve_models(db, settings, org_id=org_id)
-        eff_backend = resolve_backend(
-            db, settings, org_id=org_id, require_local_runtime=False
-        )
-        cost_by_repo, kb_spend_summary = _build_kb_cost_context(
-            db, repos, eff_review_model, effective_backend=eff_backend
-        )
+            repos = [entry[0] for entry in ranked]
+            total = len(repos)
+        repo_ids = [r.id for r in repos]
+        indexed_ids: set[int] = set()
+        latest_jobs: dict[int, KbRefreshJob] = {}
+        cost_by_repo: dict[int, dict[str, Any]] = {}
+        kb_spend_summary: dict[str, Any] | None = None
+        all_org_repo_pairs: list[tuple[int, str]] | None = None
+
+        aux_stmts: list[Any] = []
+        idx_indexed_ranges: list[int] = []
+        idx_job_ranges: list[int] = []
+        idx_org_scope: int | None = None
+
+        for i in range(0, len(repo_ids), 80):
+            chunk_rids = repo_ids[i : i + 80]
+            idx_indexed_ranges.append(len(aux_stmts))
+            aux_stmts.append(
+                select(KbSnapshot.repo_id).where(
+                    KbSnapshot.is_current.is_(True), KbSnapshot.repo_id.in_(chunk_rids)
+                )
+            )
+            if include_kb_costs:
+                ranked_jobs = (
+                    select(
+                        KbRefreshJob.id.label("job_id"),
+                        func.row_number()
+                        .over(
+                            partition_by=KbRefreshJob.repo_id,
+                            order_by=(KbRefreshJob.created_at.desc(), KbRefreshJob.id.desc()),
+                        )
+                        .label("rn"),
+                    )
+                    .where(KbRefreshJob.repo_id.in_(chunk_rids))
+                    .subquery()
+                )
+                idx_job_ranges.append(len(aux_stmts))
+                aux_stmts.append(
+                    select(KbRefreshJob)
+                    .join(ranked_jobs, ranked_jobs.c.job_id == KbRefreshJob.id)
+                    .where(ranked_jobs.c.rn == 1)
+                )
+
+        if include_kb_costs and (limit is not None or offset > 0 or (search and search.strip())):
+            org_scope_stmt = select(Repo.id, Repo.kb_tier).where(Repo.is_archived.is_(False))
+            if org_clause is not None:
+                org_scope_stmt = org_scope_stmt.where(org_clause)
+            idx_org_scope = len(aux_stmts)
+            aux_stmts.append(org_scope_stmt)
+
+        if aux_stmts:
+            aux_res = execute_read_batch(db, aux_stmts)
+            for idx in idx_indexed_ranges:
+                indexed_ids.update(aux_res[idx].scalars().all())
+            for idx in idx_job_ranges:
+                for job in aux_res[idx].scalars().all():
+                    latest_jobs[job.repo_id] = job
+            if idx_org_scope is not None:
+                all_org_repo_pairs = [
+                    (int(rid), str(tier or "standard"))
+                    for rid, tier in aux_res[idx_org_scope].all()
+                ]
+
+        if include_kb_costs:
+            eff_review_model, _ = resolve_models(db, settings, org_id=org_id)
+            eff_backend = resolve_backend(
+                db, settings, org_id=org_id, require_local_runtime=False
+            )
+            cost_by_repo, kb_spend_summary = _build_kb_cost_context(
+                db,
+                repos,
+                eff_review_model,
+                effective_backend=eff_backend,
+                all_org_repos=all_org_repo_pairs,
+            )
         return {
+            "total": total,
+            "limit": limit if limit is not None else len(repos),
+            "offset": offset,
+            "has_more": offset + len(repos) < total,
             "kb_spend_summary": kb_spend_summary,
             "items": [
                 {
@@ -4703,6 +6577,10 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                     "kb_indexed": r.id in indexed_ids,
                     "kb_tier": normalize_kb_tier(r.kb_tier),
                     "security_audit_cadence": str(r.security_audit_cadence or "off"),
+                    "security_deep_audit_mode": str(
+                        getattr(r, "security_deep_audit_mode", None) or "off"
+                    ),
+                    "security_sandbox_verify": bool(getattr(r, "security_sandbox_verify", False)),
                     "test_audit_cadence": str(r.test_audit_cadence or "off"),
                     "security_autofix_mode": str(r.security_autofix_mode or "manual"),
                     "test_autofix_mode": str(r.test_autofix_mode or "manual"),
@@ -4719,6 +6597,10 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                     "summary_settings": sanitize_summary_settings(getattr(r, "summary_settings", None)),
                     "routing_rules": sanitize_routing_rules(getattr(r, "routing_rules", None)),
                     "auto_merge_enabled": r.auto_merge_enabled,
+                    "auto_approve_on_5": bool(r.auto_approve_on_5 or r.auto_merge_enabled),
+                    "auto_approve_admins_only": bool(
+                        getattr(r, "auto_approve_admins_only", False)
+                    ),
                     "auto_merge_max_impact": str(
                         getattr(r, "auto_merge_max_impact", None) or "critical"
                     ),
@@ -4731,6 +6613,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                         reviews_enabled=r.reviews_enabled,
                         trigger_mode=r.trigger_mode,
                         auto_merge_enabled=r.auto_merge_enabled,
+                        auto_approve_on_5=r.auto_approve_on_5,
                     ),
                     "github_ruleset_id": r.github_ruleset_id,
                     "github_gate_sync_error": r.github_gate_sync_error,
@@ -4739,6 +6622,19 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                     "auto_merge_opt_in_label": r.auto_merge_opt_in_label,
                     "opt_out_labels": r.opt_out_labels,
                     "require_human_paths": r.require_human_paths,
+                    "pushed_at": (
+                        pushed_by_repo[r.id].isoformat() if r.id in pushed_by_repo else None
+                    ),
+                    "last_reviewed_at": (
+                        last_reviewed_by_repo[r.id].isoformat()
+                        if r.id in last_reviewed_by_repo
+                        else None
+                    ),
+                    "last_activity_at": (
+                        last_activity_by_repo[r.id].isoformat()
+                        if r.id in last_activity_by_repo
+                        else None
+                    ),
                     "last_synced_at": r.last_synced_at.isoformat() if r.last_synced_at else None,
                 }
                 for r in repos
@@ -4753,6 +6649,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         installation_id: int | None = None,
         timeout: float | None = None,
         max_retries: int | None = None,
+        repositories: list[str] | tuple[str, ...] | None = None,
     ) -> Any:
         inst_id = (
             installation_id
@@ -4764,6 +6661,8 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             kwargs["timeout"] = timeout
         if max_retries is not None:
             kwargs["max_retries"] = max_retries
+        if repositories:
+            kwargs["repositories"] = list(repositories)
         if inst_id is not None or (
             not settings.has_github_app
             and not settings.github_token
@@ -4771,11 +6670,17 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         ):
             kwargs["installation_id"] = inst_id
             kwargs["db"] = db
-        return create_github_client(settings, **kwargs)
+        try:
+            return create_github_client(settings, **kwargs)
+        except TypeError:
+            if "repositories" in kwargs:
+                kwargs.pop("repositories", None)
+                return create_github_client(settings, **kwargs)
+            raise
 
     def _sync_repos_github_gates(
         db: Session,
-        snapshots: list[tuple[int, str, bool, str, bool, int | None]],
+        snapshots: list[tuple[int, str, bool, str, bool, bool, int | None]],
     ) -> dict[int, GateSyncResult]:
         """Synchronize `Bisect 5/5 Gate` rulesets over GitHub HTTP outside open DB writes."""
         if not snapshots or not (
@@ -4784,46 +6689,54 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             return {}
         db_app = get_platform_github_app(db)
         eff_app_id = settings.github_app_id or (str(db_app.app_id) if db_app is not None else None)
-        grouped: dict[int | None, list[tuple[int, str, bool, str, bool, int | None]]] = {}
+        resolved_snaps: list[
+            tuple[int | None, tuple[int, str, bool, str, bool, bool, int | None]]
+        ] = []
         for snap in snapshots:
             rid = snap[0]
             repo_row = db.get(Repo, rid)
             inst_id = resolve_org_installation_id(db, repo=repo_row, settings=settings)
-            grouped.setdefault(inst_id, []).append(snap)
+            resolved_snaps.append((inst_id, snap))
         results: dict[int, GateSyncResult] = {}
-        for inst_id, group_snaps in grouped.items():
+        for inst_id, snap in resolved_snaps:
+            rid, full_name, rev_on, trig, auto_m, auto_app, tracked_id = snap
+            repo_short_name = full_name.rsplit("/", 1)[-1].strip() if full_name else ""
             try:
-                gh = _open_app_github_client(db, installation_id=inst_id)
+                gh = _open_app_github_client(
+                    db,
+                    installation_id=inst_id,
+                    repositories=[repo_short_name] if repo_short_name else None,
+                )
                 if hasattr(gh, "set_request_policy"):
                     gh.set_request_policy(timeout=10.0, max_retries=0)
             except Exception as exc:
                 err_msg = f"Could not authenticate to GitHub to sync ruleset: {str(exc)[:200]}"
                 logger.warning("%s", err_msg)
-                for rid, _full_name, rev_on, trig, auto_m, tracked_id in group_snaps:
-                    gated = is_repo_strict_5_gated(
+                gated = is_repo_strict_5_gated(
+                    reviews_enabled=rev_on,
+                    trigger_mode=trig,
+                    auto_merge_enabled=auto_m,
+                    auto_approve_on_5=auto_app,
+                )
+                results[rid] = GateSyncResult(
+                    ok=False,
+                    gated=gated,
+                    ruleset_action="error",
+                    ruleset_id=tracked_id,
+                    error=err_msg,
+                )
+            else:
+                with gh:
+                    results[rid] = sync_repo_github_gate(
+                        gh,
+                        full_name=full_name,
                         reviews_enabled=rev_on,
                         trigger_mode=trig,
                         auto_merge_enabled=auto_m,
+                        auto_approve_on_5=auto_app,
+                        tracked_ruleset_id=tracked_id,
+                        app_id=eff_app_id,
                     )
-                    results[rid] = GateSyncResult(
-                        ok=False,
-                        gated=gated,
-                        ruleset_action="error",
-                        ruleset_id=tracked_id,
-                        error=err_msg,
-                    )
-            else:
-                with gh:
-                    for rid, full_name, rev_on, trig, auto_m, tracked_id in group_snaps:
-                        results[rid] = sync_repo_github_gate(
-                            gh,
-                            full_name=full_name,
-                            reviews_enabled=rev_on,
-                            trigger_mode=trig,
-                            auto_merge_enabled=auto_m,
-                            tracked_ruleset_id=tracked_id,
-                            app_id=eff_app_id,
-                        )
         for rid, res in results.items():
             repo_row = db.get(Repo, rid)
             if repo_row is not None:
@@ -4856,7 +6769,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         if not repos:
             raise HTTPException(status_code=404, detail="No matching repositories found.")
         updated_repos: list[Repo] = []
-        gate_sync_snapshots: list[tuple[int, str, bool, str, bool, int | None]] = []
+        gate_sync_snapshots: list[tuple[int, str, bool, str, bool, bool, int | None]] = []
         before_by_repo: dict[str, Any] = {}
         disable_kb_names: list[str] = []
         for repo in repos:
@@ -4874,6 +6787,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                             bool(repo.reviews_enabled),
                             normalize_trigger_mode(repo.trigger_mode),
                             bool(repo.auto_merge_enabled),
+                            bool(repo.auto_approve_on_5),
                             repo.github_ruleset_id,
                         )
                     )
@@ -4948,6 +6862,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             bool(repo.reviews_enabled),
             normalize_trigger_mode(repo.trigger_mode),
             bool(repo.auto_merge_enabled),
+            bool(repo.auto_approve_on_5),
             repo.github_ruleset_id,
         )
         db.commit()
@@ -4962,16 +6877,23 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             "kb_enabled": repo.kb_enabled,
             "kb_tier": normalize_kb_tier(repo.kb_tier),
             "security_audit_cadence": str(repo.security_audit_cadence or "off"),
+            "security_deep_audit_mode": str(
+                getattr(repo, "security_deep_audit_mode", None) or "off"
+            ),
+            "security_sandbox_verify": bool(getattr(repo, "security_sandbox_verify", False)),
             "test_audit_cadence": str(repo.test_audit_cadence or "off"),
             "security_autofix_mode": str(repo.security_autofix_mode or "manual"),
             "test_autofix_mode": str(repo.test_autofix_mode or "manual"),
             "reviews_enabled": repo.reviews_enabled,
             "trigger_mode": normalize_trigger_mode(repo.trigger_mode),
             "auto_merge_enabled": repo.auto_merge_enabled,
+            "auto_approve_on_5": bool(repo.auto_approve_on_5 or repo.auto_merge_enabled),
+            "auto_approve_admins_only": bool(getattr(repo, "auto_approve_admins_only", False)),
             "strict_5_gated": is_repo_strict_5_gated(
                 reviews_enabled=repo.reviews_enabled,
                 trigger_mode=repo.trigger_mode,
                 auto_merge_enabled=repo.auto_merge_enabled,
+                auto_approve_on_5=repo.auto_approve_on_5,
             ),
             "github_ruleset_id": repo.github_ruleset_id,
             "github_gate_sync_error": repo.github_gate_sync_error,
@@ -5024,6 +6946,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                     reviews_enabled=repo.reviews_enabled,
                     trigger_mode=repo.trigger_mode,
                     auto_merge_enabled=repo.auto_merge_enabled,
+                    auto_approve_on_5=repo.auto_approve_on_5,
                 ),
                 "github_ruleset_id": repo.github_ruleset_id,
                 "github_gate_sync_error": perm_err,
@@ -5033,6 +6956,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                         reviews_enabled=repo.reviews_enabled,
                         trigger_mode=repo.trigger_mode,
                         auto_merge_enabled=repo.auto_merge_enabled,
+                        auto_approve_on_5=repo.auto_approve_on_5,
                     ),
                     "ruleset_action": "error",
                     "ruleset_id": repo.github_ruleset_id,
@@ -5046,6 +6970,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             bool(repo.reviews_enabled),
             normalize_trigger_mode(repo.trigger_mode),
             bool(repo.auto_merge_enabled),
+            bool(repo.auto_approve_on_5),
             repo.github_ruleset_id,
         )
         res = _sync_repos_github_gates(db, [snapshot]).get(repo.id)
@@ -5070,6 +6995,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 reviews_enabled=repo.reviews_enabled,
                 trigger_mode=repo.trigger_mode,
                 auto_merge_enabled=repo.auto_merge_enabled,
+                auto_approve_on_5=repo.auto_approve_on_5,
             ),
             "github_ruleset_id": repo.github_ruleset_id,
             "github_gate_sync_error": repo.github_gate_sync_error,
@@ -5238,6 +7164,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 "ok": False,
                 "detail": f"No {body.provider} API key provided or stored for this organization.",
             }
+        db.rollback()
         ok, detail = test_provider_api_key(
             body.provider,
             raw_key,
@@ -5411,7 +7338,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             db, settings, org_id=org_id, require_local_runtime=True
         )
         before_override = (
-            load_backend_override(db, org_id=org_id, allow_app_fallback=True)
+            load_backend_override(db, org_id=org_id, allow_app_fallback=(not strict))
             if (not strict or org_agy_local)
             else None
         )
@@ -5423,7 +7350,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         )
         changed = False
         if before_override is not None and (not strict or org_agy_local):
-            clear_backend_override(db, org_id=org_id, clear_app_setting=True)
+            clear_backend_override(db, org_id=org_id, clear_app_setting=(not strict))
             record_audit_log(
                 db,
                 actor_login=actor,
@@ -5623,6 +7550,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     def list_recent_incidents(
         request: Request,
         limit: int = Query(default=30, ge=1, le=100),
+        offset: int = Query(default=0, ge=0, le=50_000),
         db: Session = Depends(get_db),
     ) -> dict[str, Any]:
         org_id = resolve_request_org_id(request, db, settings)
@@ -5632,7 +7560,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         )
         if is_multi_org_strict(db, settings):
             if org_id is None:
-                return {"items": []}
+                return {"total": 0, "limit": limit, "offset": offset, "has_more": False, "items": []}
             stmt = stmt.where(
                 or_(
                     IncidentEvent.org_id == org_id,
@@ -5646,29 +7574,47 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                     IncidentEvent.org_id.is_(None),
                 )
             )
-        rows = db.execute(
-            stmt.order_by(IncidentEvent.created_at.desc(), IncidentEvent.id.desc())
-            .limit(limit)
-        ).all()
+        total = int(
+            db.scalar(
+                select(func.count()).select_from(
+                    stmt.with_only_columns(IncidentEvent.id).subquery()
+                )
+            )
+            or 0
+        )
+        rows = (
+            db.execute(
+                stmt.order_by(IncidentEvent.created_at.desc(), IncidentEvent.id.desc())
+                .offset(offset)
+                .limit(limit)
+            ).all()
+            if total > offset
+            else []
+        )
+        items = [
+            {
+                "id": ev.id,
+                "provider": ev.provider,
+                "external_event_id": ev.external_event_id,
+                "repository": rname,
+                "title": ev.title,
+                "culprit": ev.culprit,
+                "environment": ev.environment,
+                "release_sha": ev.release_sha,
+                "stack_files": ev.stack_files or [],
+                "matched_pr_number": ev.matched_pr_number,
+                "kb_doc_path": ev.kb_doc_path,
+                "status": ev.status,
+                "created_at": ev.created_at.isoformat() if ev.created_at else None,
+            }
+            for ev, rname in rows
+        ]
         return {
-            "items": [
-                {
-                    "id": ev.id,
-                    "provider": ev.provider,
-                    "external_event_id": ev.external_event_id,
-                    "repository": rname,
-                    "title": ev.title,
-                    "culprit": ev.culprit,
-                    "environment": ev.environment,
-                    "release_sha": ev.release_sha,
-                    "stack_files": ev.stack_files or [],
-                    "matched_pr_number": ev.matched_pr_number,
-                    "kb_doc_path": ev.kb_doc_path,
-                    "status": ev.status,
-                    "created_at": ev.created_at.isoformat() if ev.created_at else None,
-                }
-                for ev, rname in rows
-            ]
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "has_more": offset + len(items) < total,
+            "items": items,
         }
 
     @app.post("/api/settings/integrations/linear/test")
@@ -5919,10 +7865,21 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         return {"dismissed": dismissed}
 
     @app.get("/api/settings/notifications")
-    def get_notification_settings(db: Session = Depends(get_db)) -> dict[str, Any]:
-        if is_multi_org_strict(db, settings):
+    def get_notification_settings(
+        request: Request,
+        db: Session = Depends(get_db),
+    ) -> dict[str, Any]:
+        org_id = resolve_request_org_id(request, db, settings)
+        strict = is_multi_org_strict(db, settings)
+        if strict and org_id is None:
             return _unconfigured_notification_settings_payload(settings)
-        return serialize_notification_settings(db, settings)
+        return serialize_notification_settings(
+            db,
+            settings,
+            org_id=org_id,
+            allow_app_fallback=(not strict),
+            allow_env_fallback=(not strict),
+        )
 
     @app.put("/api/settings/notifications")
     def update_notification_settings(
@@ -5931,8 +7888,13 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         db: Session = Depends(get_db),
     ) -> dict[str, Any]:
         actor = admin_actor_login(require_org_admin(request, settings, db=db))
-        _require_single_org_global_setting(db, settings)
         org_id = resolve_request_org_id(request, db, settings)
+        strict = is_multi_org_strict(db, settings)
+        if strict and org_id is None:
+            raise HTTPException(
+                status_code=403,
+                detail="An active organization is required to update Slack notification settings.",
+            )
         try:
             before, after = save_notification_settings(
                 db,
@@ -5941,6 +7903,9 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 enabled=body.enabled,
                 webhook_url=body.webhook_url,
                 weekly_digest_enabled=body.weekly_digest_enabled,
+                org_id=org_id,
+                allow_app_fallback=(not strict),
+                allow_env_fallback=(not strict),
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -5960,7 +7925,13 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 org_id=org_id,
             )
         db.commit()
-        return serialize_notification_settings(db, settings)
+        return serialize_notification_settings(
+            db,
+            settings,
+            org_id=org_id,
+            allow_app_fallback=(not strict),
+            allow_env_fallback=(not strict),
+        )
 
     @app.post("/api/settings/notifications/send-digest")
     def send_weekly_pr_digest_now(
@@ -5968,10 +7939,21 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         db: Session = Depends(get_db),
     ) -> dict[str, Any]:
         actor = admin_actor_login(require_org_admin(request, settings, db=db))
-        _require_single_org_global_setting(db, settings)
         active_org = resolve_request_org(request, db, settings)
         org_id = active_org.id if active_org is not None else None
-        eff = effective_notification_settings(db, settings)
+        strict = is_multi_org_strict(db, settings)
+        if strict and org_id is None:
+            raise HTTPException(
+                status_code=403,
+                detail="An active organization is required to send the weekly PR digest.",
+            )
+        eff = effective_notification_settings(
+            db,
+            settings,
+            org_id=org_id,
+            allow_app_fallback=(not strict),
+            allow_env_fallback=(not strict),
+        )
         if not (eff.oncall_slack_webhook_url or (eff.slack_bot_token and eff.oncall_slack_channel)):
             raise HTTPException(
                 status_code=422,
@@ -6062,9 +8044,21 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         db: Session = Depends(get_db),
     ) -> dict[str, Any]:
         actor = admin_actor_login(require_org_admin(request, settings, db=db))
-        _require_single_org_global_setting(db, settings)
         org_id = resolve_request_org_id(request, db, settings)
-        before, after = clear_saved_webhook(db, settings, actor=actor)
+        strict = is_multi_org_strict(db, settings)
+        if strict and org_id is None:
+            raise HTTPException(
+                status_code=403,
+                detail="An active organization is required to remove the Slack webhook.",
+            )
+        before, after = clear_saved_webhook(
+            db,
+            settings,
+            actor=actor,
+            org_id=org_id,
+            allow_app_fallback=(not strict),
+            allow_env_fallback=(not strict),
+        )
         changed_before, changed_after = diff_dicts(before, after)
         if changed_before or changed_after:
             record_audit_log(
@@ -6079,7 +8073,13 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 org_id=org_id,
             )
         db.commit()
-        return serialize_notification_settings(db, settings)
+        return serialize_notification_settings(
+            db,
+            settings,
+            org_id=org_id,
+            allow_app_fallback=(not strict),
+            allow_env_fallback=(not strict),
+        )
 
     @app.post("/api/settings/notifications/test")
     def test_notification_delivery(
@@ -6088,8 +8088,13 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         db: Session = Depends(get_db),
     ) -> dict[str, Any]:
         actor = admin_actor_login(require_org_admin(request, settings, db=db))
-        _require_single_org_global_setting(db, settings)
         org_id = resolve_request_org_id(request, db, settings)
+        strict = is_multi_org_strict(db, settings)
+        if strict and org_id is None:
+            raise HTTPException(
+                status_code=403,
+                detail="An active organization is required to test Slack delivery.",
+            )
         override_url: str | None = None
         raw_override = (body.webhook_url or "").strip() if body is not None else ""
         if raw_override:
@@ -6098,7 +8103,14 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-        notif_settings = effective_notification_settings(db, settings)
+        notif_settings = effective_notification_settings(
+            db,
+            settings,
+            org_id=org_id,
+            allow_app_fallback=(not strict),
+            allow_env_fallback=(not strict),
+        )
+        db.rollback()
         base_url = settings.public_url.rstrip("/")
         test_msg = (
             f":white_check_mark: *Bisect OnCall Slack Test* — triggered by `@{actor}` from Settings.\n"
@@ -6497,11 +8509,21 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         action: str | None = None,
         pr: int | None = Query(default=None, ge=1),
         limit: int = Query(default=50, ge=1, le=200),
-        offset: int = Query(default=0, ge=0),
+        offset: int = Query(default=0, ge=0, le=50_000),
         db: Session = Depends(get_db),
     ) -> dict[str, Any]:
         org_id = resolve_request_org_id(request, db, settings)
-        stmt = select(AutoMergeEvent, Repo.full_name).join(Repo, Repo.id == AutoMergeEvent.repo_id)
+        stmt = (
+            select(AutoMergeEvent, Repo.full_name, PullRequest.title, PullRequest.url)
+            .join(Repo, Repo.id == AutoMergeEvent.repo_id)
+            .outerjoin(
+                PullRequest,
+                and_(
+                    PullRequest.repo_id == AutoMergeEvent.repo_id,
+                    PullRequest.number == AutoMergeEvent.pr_number,
+                ),
+            )
+        )
         count_stmt = select(func.count(AutoMergeEvent.id)).join(Repo, Repo.id == AutoMergeEvent.repo_id)
         org_clause = org_id_filter_clause(Repo.org_id, org_id, db, settings)
         if org_clause is not None:
@@ -6518,13 +8540,14 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             stmt = stmt.where(AutoMergeEvent.pr_number == pr)
             count_stmt = count_stmt.where(AutoMergeEvent.pr_number == pr)
         total = int(db.scalar(count_stmt) or 0)
-        rows = db.execute(
-            stmt.order_by(AutoMergeEvent.created_at.desc(), AutoMergeEvent.id.desc())
-            .offset(offset)
-            .limit(limit)
-        ).all()
-        _, pr_by_pair = _load_pr_meta(
-            db, repo_pr_pairs={(ev.repo_id, ev.pr_number) for ev, _ in rows}
+        rows = (
+            db.execute(
+                stmt.order_by(AutoMergeEvent.created_at.desc(), AutoMergeEvent.id.desc())
+                .offset(offset)
+                .limit(limit)
+            ).all()
+            if total > offset
+            else []
         )
         return {
             "total": total,
@@ -6535,10 +8558,10 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 _serialize_auto_merge_event(
                     ev,
                     repo_name,
-                    pr_by_pair.get((ev.repo_id, ev.pr_number), ("", ""))[0],
-                    pr_by_pair.get((ev.repo_id, ev.pr_number), ("", ""))[1],
+                    pr_title or "",
+                    pr_url or "",
                 )
-                for ev, repo_name in rows
+                for ev, repo_name, pr_title, pr_url in rows
             ],
         }
 
@@ -6560,14 +8583,43 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 status_code=400, detail="Automated reviews are disabled for this repository."
             )
         owner, name = repo_row.full_name.split("/", 1)
+        repo_id_val = repo_row.id
+        repo_full_name = repo_row.full_name
+        repo_org_id = repo_row.org_id if repo_row.org_id is not None else org_id
         repo_org = db.get(Organization, repo_row.org_id) if repo_row.org_id is not None else None
         repo_inst_id = repo_org.installation_id if repo_org is not None else None
+        use_db_gh = repo_inst_id is not None or (
+            not settings.has_github_app
+            and not settings.github_token
+            and has_configured_github_app(settings, db=db)
+        )
+        eff_backend = resolve_backend(db, settings, org_id=repo_org_id)
+        # Release any open DB transaction before outbound GitHub HTTP I/O.
+        db.rollback()
         try:
-            gh_ctx = (
-                create_github_client(settings, installation_id=repo_inst_id, db=db)
-                if (repo_inst_id is not None or not settings.has_github_app and not settings.github_token and has_configured_github_app(settings, db=db))
-                else create_github_client(settings)
-            )
+            if use_db_gh:
+                try:
+                    gh_ctx = create_github_client(
+                        settings,
+                        installation_id=repo_inst_id,
+                        repositories=[name],
+                        db=db,
+                        timeout=10.0,
+                        max_retries=1,
+                    )
+                except TypeError:
+                    gh_ctx = create_github_client(
+                        settings, installation_id=repo_inst_id, db=db
+                    )
+            else:
+                try:
+                    gh_ctx = create_github_client(
+                        settings, repositories=[name], timeout=10.0, max_retries=1
+                    )
+                except TypeError:
+                    gh_ctx = create_github_client(settings)
+            if use_db_gh:
+                db.rollback()
             with gh_ctx as gh:
                 live_pr = gh.get_pull_request(owner, name, body.pr_number)
         except httpx.HTTPStatusError as exc:
@@ -6591,18 +8643,26 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         pr_author = str((live_pr.get("user") or {}).get("login") or "") or None
         session_user = getattr(request.state, "user", None)
         actor = str(session_user["login"]) if (session_user and session_user.get("login")) else None
+        trigger_settings = (
+            settings
+            if eff_backend == settings.backend
+            else settings.model_copy(update={"backend": eff_backend})
+        )
         ok, reason = check_trigger_authorized(
             triggered_by=actor,
             pr_author=pr_author,
-            settings=effective_settings(db, settings, org_id=repo_row.org_id if repo_row.org_id is not None else org_id),
+            settings=trigger_settings,
         )
         if not ok:
             raise HTTPException(status_code=403, detail=reason or "Not authorized to trigger reviews.")
 
+        repo_row_fresh = db.get(Repo, repo_id_val)
+        if repo_row_fresh is None:
+            raise HTTPException(status_code=404, detail="Repository not found.")
         cleaned_hint = (body.hint or "").strip() or None
         job = enqueue_review_job(
             db,
-            repo=repo_row,
+            repo=repo_row_fresh,
             pr_number=body.pr_number,
             head_sha=head_sha,
             trigger_type="retrigger",
@@ -6615,7 +8675,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             existing = db.scalar(
                 select(ReviewJob)
                 .where(
-                    ReviewJob.repo_id == repo_row.id,
+                    ReviewJob.repo_id == repo_id_val,
                     ReviewJob.pr_number == body.pr_number,
                     ReviewJob.head_sha == head_sha,
                     ReviewJob.shadow_mode.is_(False),
@@ -6630,22 +8690,28 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             return {
                 "status": "already_queued",
                 "job_id": existing.id,
-                "repository": repo_row.full_name,
+                "repository": repo_full_name,
                 "pr_number": body.pr_number,
                 "head_sha": head_sha,
             }
 
         db.commit()
-        dispatch_cloudflare_job(
-            "review",
-            job.id,
-            repo_row.org_id if repo_row.org_id is not None else org_id,
+        dispatch_cloudflare_job("review", job.id, repo_org_id, settings)
+        publish_coordinator_event(
+            repo_org_id,
+            "job.queued",
+            {
+                "job_id": job.id,
+                "repository": repo_full_name,
+                "pr_number": body.pr_number,
+                "trigger_type": "retrigger",
+            },
             settings,
         )
         return {
             "status": "queued",
             "job_id": job.id,
-            "repository": repo_row.full_name,
+            "repository": repo_full_name,
             "pr_number": body.pr_number,
             "head_sha": head_sha,
         }
@@ -6662,15 +8728,21 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         if is_multi_org_strict(db, settings) and not _repo_belongs_to_org(db, repo, org_id):
             raise HTTPException(status_code=404, detail="Review run not found")
         repo_name = repo.full_name if repo else ""
-        pr_row = (
-            db.get(PullRequest, run.pull_request_id)
+        pr_meta_row = (
+            db.execute(
+                select(PullRequest.title, PullRequest.url).where(
+                    PullRequest.id == run.pull_request_id
+                )
+            ).first()
             if run.pull_request_id is not None
-            else db.scalar(
-                select(PullRequest).where(
+            else db.execute(
+                select(PullRequest.title, PullRequest.url).where(
                     PullRequest.repo_id == run.repo_id, PullRequest.number == run.pr_number
                 )
-            )
+            ).first()
         )
+        pr_title_str = str(pr_meta_row[0] or "") if pr_meta_row else ""
+        pr_url_str = str(pr_meta_row[1] or "") if pr_meta_row else ""
         findings = db.scalars(
             select(BotFinding).where(BotFinding.run_id == run.id).order_by(BotFinding.severity, BotFinding.id)
         ).all()
@@ -6704,10 +8776,6 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 else None
             )
             cli_cal = resolve_cli_quota_calibration(db, live_quota=parsed_live)
-            if org_agy_local and cli_cal is None and parsed_live is None:
-                _, parsed_live = _live_parsed_agy_quota(settings.agy_bin, allow_cold_sync=True)
-                if parsed_live is not None:
-                    cli_cal = resolve_cli_quota_calibration(db, live_quota=parsed_live)
             weekly_window_start = resolve_live_weekly_window_start(parsed_live)
         cli = extract_run_cli_usage(run, cli_cal, weekly_window_start=weekly_window_start)
         trace_dict = resolved_trace if isinstance(resolved_trace, dict) else {}
@@ -6802,8 +8870,6 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             if (open_for_prompt or serialized_ci_failures)
             else None
         )
-        pr_title_str = pr_row.title if pr_row else ""
-        pr_url_str = pr_row.url if pr_row else ""
         return {
             "id": run.id,
             "source": run.source,
@@ -6830,8 +8896,8 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             "conversation_id": run.conversation_id,
             "repository": repo_name,
             "pr_number": run.pr_number,
-            "pr_title": pr_row.title if pr_row else "",
-            "pr_url": github_pr_url(repo_name, run.pr_number, pr_row.url if pr_row else None),
+            "pr_title": pr_title_str,
+            "pr_url": github_pr_url(repo_name, run.pr_number, pr_url_str or None),
             "pr_author": run.pr_author_login,
             "triggered_by": run.triggered_by,
             "trigger_hint": run.trigger_hint,
@@ -6884,19 +8950,32 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
 
     @app.get("/api/pulls/{run_id}/live")
     def get_review_live_github_state(
-        run_id: int, request: Request, db: Session = Depends(get_db)
+        run_id: int,
+        request: Request,
+        include_files: bool = True,
+        db: Session = Depends(get_db),
     ) -> dict[str, Any]:
         """Fetch live GitHub mergeability, CI check runs, and PR file patches for the PR Cockpit."""
         org_id = resolve_request_org_id(request, db, settings)
-        run = db.get(BotReviewRun, run_id)
-        if run is None:
+        run_meta = db.execute(
+            select(
+                BotReviewRun.repo_id,
+                BotReviewRun.pr_number,
+                BotReviewRun.head_sha,
+            ).where(BotReviewRun.id == run_id)
+        ).first()
+        if run_meta is None:
             raise HTTPException(status_code=404, detail="Review run not found")
-        repo = db.get(Repo, run.repo_id)
+        repo_id_val, pr_number, run_head_sha = (
+            int(run_meta[0]),
+            int(run_meta[1]),
+            run_meta[2],
+        )
+        repo = db.get(Repo, repo_id_val)
         if repo is None or "/" not in repo.full_name or not _repo_belongs_to_org(db, repo, org_id):
             raise HTTPException(status_code=404, detail="Repository not found")
-        owner, name = repo.full_name.split("/", 1)
-        pr_number = run.pr_number
-        run_head_sha = run.head_sha
+        repo_full_name = repo.full_name
+        owner, name = repo_full_name.split("/", 1)
         repo_inst_id = resolve_org_installation_id(db, repo=repo, settings=settings)
         use_db_gh = repo_inst_id is not None or (
             not settings.has_github_app
@@ -6906,62 +8985,90 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         # Release any read transaction before outbound GitHub HTTP calls.
         db.rollback()
         try:
-            gh_ctx = (
-                create_github_client(
-                    settings,
-                    installation_id=repo_inst_id,
-                    db=db,
-                    timeout=10.0,
-                    max_retries=0,
+            try:
+                gh_ctx = (
+                    create_github_client(
+                        settings,
+                        installation_id=repo_inst_id,
+                        repositories=[name],
+                        db=db,
+                        timeout=10.0,
+                        max_retries=0,
+                    )
+                    if use_db_gh
+                    else create_github_client(
+                        settings, repositories=[name], timeout=10.0, max_retries=0
+                    )
                 )
-                if use_db_gh
-                else create_github_client(settings, timeout=10.0, max_retries=0)
-            )
+            except TypeError:
+                gh_ctx = (
+                    create_github_client(
+                        settings,
+                        installation_id=repo_inst_id,
+                        db=db,
+                        timeout=10.0,
+                        max_retries=0,
+                    )
+                    if use_db_gh
+                    else create_github_client(settings, timeout=10.0, max_retries=0)
+                )
             if use_db_gh:
                 db.rollback()
             with gh_ctx as gh:
                 pr_data = gh.get_pull_request(owner, name, pr_number)
                 live_head_sha = str((pr_data.get("head") or {}).get("sha") or run_head_sha or "")
-                try:
-                    raw_checks = (
-                        gh.get_commit_check_runs(owner, name, live_head_sha)
-                        if live_head_sha
-                        else []
-                    )
-                except Exception as exc:
-                    logger.warning(
-                        "Failed to fetch check runs for %s#%d@%s: %s",
-                        repo.full_name,
-                        pr_number,
-                        live_head_sha[:7],
-                        exc,
-                    )
-                    raw_checks = []
-                try:
-                    combined = (
-                        gh.get_commit_combined_status(owner, name, live_head_sha)
-                        if live_head_sha
-                        else {}
-                    )
-                except Exception as exc:
-                    logger.warning(
-                        "Failed to fetch combined status for %s#%d@%s: %s",
-                        repo.full_name,
-                        pr_number,
-                        live_head_sha[:7],
-                        exc,
-                    )
-                    combined = {}
-                try:
-                    raw_files = gh.list_pull_request_files(owner, name, pr_number)
-                except Exception as exc:
-                    logger.warning(
-                        "Failed to fetch PR files for %s#%d: %s",
-                        repo.full_name,
-                        pr_number,
-                        exc,
-                    )
-                    raw_files = []
+
+                def _fetch_checks() -> list[dict[str, Any]]:
+                    if not live_head_sha:
+                        return []
+                    try:
+                        return list(gh.get_commit_check_runs(owner, name, live_head_sha))
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to fetch check runs for %s#%d@%s: %s",
+                            repo_full_name,
+                            pr_number,
+                            live_head_sha[:7],
+                            exc,
+                        )
+                        return []
+
+                def _fetch_combined() -> dict[str, Any]:
+                    if not live_head_sha:
+                        return {}
+                    try:
+                        return dict(gh.get_commit_combined_status(owner, name, live_head_sha))
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to fetch combined status for %s#%d@%s: %s",
+                            repo_full_name,
+                            pr_number,
+                            live_head_sha[:7],
+                            exc,
+                        )
+                        return {}
+
+                def _fetch_files() -> list[dict[str, Any]]:
+                    if not include_files:
+                        return []
+                    try:
+                        return _list_pr_files_bounded(gh, owner, name, pr_number, max_pages=1)
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to fetch PR files for %s#%d: %s",
+                            repo_full_name,
+                            pr_number,
+                            exc,
+                        )
+                        return []
+
+                with ThreadPoolExecutor(max_workers=3) as pool:
+                    fut_checks = pool.submit(_fetch_checks)
+                    fut_combined = pool.submit(_fetch_combined)
+                    fut_files = pool.submit(_fetch_files)
+                    raw_checks = fut_checks.result()
+                    combined = fut_combined.result()
+                    raw_files = fut_files.result()
         except Exception as exc:
             return {
                 "available": False,
@@ -6970,6 +9077,8 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 "files": [],
             }
 
+        raw_statuses = [st for st in (combined.get("statuses") or []) if isinstance(st, dict)]
+        checks_total = len(raw_checks) + len(raw_statuses)
         checks: list[dict[str, Any]] = []
         for c in raw_checks[:40]:
             checks.append(
@@ -6981,17 +9090,16 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                     "source": "check_run",
                 }
             )
-        for st in (combined.get("statuses") or [])[:20]:
-            if isinstance(st, dict):
-                checks.append(
-                    {
-                        "name": str(st.get("context") or "status"),
-                        "status": "completed",
-                        "conclusion": str(st.get("state") or ""),
-                        "html_url": st.get("target_url"),
-                        "source": "commit_status",
-                    }
-                )
+        for st in raw_statuses[:20]:
+            checks.append(
+                {
+                    "name": str(st.get("context") or "status"),
+                    "status": "completed",
+                    "conclusion": str(st.get("state") or ""),
+                    "html_url": st.get("target_url"),
+                    "source": "commit_status",
+                }
+            )
         files: list[dict[str, Any]] = []
         for f in raw_files[:60]:
             if not isinstance(f, dict) or not f.get("filename"):
@@ -7008,6 +9116,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                     "truncated": truncated,
                 }
             )
+        changed_files_count = int(pr_data.get("changed_files") or len(files))
         return {
             "available": True,
             "state": str(pr_data.get("state") or "").upper(),
@@ -7020,7 +9129,9 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             "head_sha": live_head_sha,
             "additions": int(pr_data.get("additions") or 0),
             "deletions": int(pr_data.get("deletions") or 0),
-            "changed_files_count": int(pr_data.get("changed_files") or len(files)),
+            "changed_files_count": changed_files_count,
+            "checks_total": checks_total,
+            "files_truncated": include_files and changed_files_count > len(files),
             "checks": checks,
             "files": files,
         }
@@ -7034,17 +9145,21 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         """Answer an engineer's follow-up question grounded in the PR diff, findings, and CI state."""
         org_id = resolve_request_org_id(request, db, settings)
-        run = db.get(BotReviewRun, run_id)
+        run = db.scalar(
+            select(BotReviewRun)
+            .where(BotReviewRun.id == run_id)
+            .options(defer(BotReviewRun.trace_json), defer(BotReviewRun.mermaid_diagram))
+        )
         if run is None:
             raise HTTPException(status_code=404, detail="Review run not found")
         repo = db.get(Repo, run.repo_id)
         if repo is None or "/" not in repo.full_name or not _repo_belongs_to_org(db, repo, org_id):
             raise HTTPException(status_code=404, detail="Repository not found")
-        pr_row = (
-            db.get(PullRequest, run.pull_request_id)
+        pr_title_val = (
+            db.scalar(select(PullRequest.title).where(PullRequest.id == run.pull_request_id))
             if run.pull_request_id is not None
             else db.scalar(
-                select(PullRequest).where(
+                select(PullRequest.title).where(
                     PullRequest.repo_id == run.repo_id, PullRequest.number == run.pr_number
                 )
             )
@@ -7090,7 +9205,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         )
         repo_full_name = repo.full_name
         pr_number = run.pr_number
-        pr_title = pr_row.title if pr_row else f"PR #{run.pr_number}"
+        pr_title = str(pr_title_val) if pr_title_val else f"PR #{run.pr_number}"
         head_sha = run.head_sha or ""
         summary_md = run.summary_markdown or ""
         findings_ctx = [
@@ -7125,21 +9240,37 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         file_patches: list[dict[str, Any]] = []
         owner, name = repo_full_name.split("/", 1)
         try:
-            gh_ctx = (
-                create_github_client(
-                    settings,
-                    installation_id=repo_inst_id,
-                    db=db,
-                    timeout=10.0,
-                    max_retries=0,
+            try:
+                gh_ctx = (
+                    create_github_client(
+                        settings,
+                        installation_id=repo_inst_id,
+                        repositories=[name],
+                        db=db,
+                        timeout=10.0,
+                        max_retries=0,
+                    )
+                    if use_db_gh
+                    else create_github_client(
+                        settings, repositories=[name], timeout=10.0, max_retries=0
+                    )
                 )
-                if use_db_gh
-                else create_github_client(settings, timeout=10.0, max_retries=0)
-            )
+            except TypeError:
+                gh_ctx = (
+                    create_github_client(
+                        settings,
+                        installation_id=repo_inst_id,
+                        db=db,
+                        timeout=10.0,
+                        max_retries=0,
+                    )
+                    if use_db_gh
+                    else create_github_client(settings, timeout=10.0, max_retries=0)
+                )
             if use_db_gh:
                 db.rollback()
             with gh_ctx as gh:
-                raw_files = gh.list_pull_request_files(owner, name, pr_number)
+                raw_files = _list_pr_files_bounded(gh, owner, name, pr_number, max_pages=1)
                 for f in raw_files[:40]:
                     if isinstance(f, dict) and f.get("filename"):
                         file_patches.append(
@@ -7191,7 +9322,15 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         org_id = resolve_request_org_id(request, db, settings)
         strict_multi = is_multi_org_strict(db, settings)
         snap_stmt = (
-            select(KbSnapshot, Repo)
+            select(
+                KbSnapshot.id,
+                KbSnapshot.version_id,
+                KbSnapshot.commit_sha,
+                KbSnapshot.created_at,
+                Repo.name,
+                Repo.full_name,
+                Repo.kb_tier,
+            )
             .join(Repo, Repo.id == KbSnapshot.repo_id)
             .where(KbSnapshot.is_current.is_(True))
             .order_by(Repo.full_name)
@@ -7200,26 +9339,34 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         if org_clause is not None:
             snap_stmt = snap_stmt.where(org_clause)
         snaps = db.execute(snap_stmt).all()
+
+        # Batch section counts for all current snapshots in 1 D1 /batch round-trip.
+        counts_by_snap: dict[int, dict[str, int]] = {}
+        snap_ids = [int(row[0]) for row in snaps]
+        if snap_ids:
+            count_stmts = [
+                select(KbDoc.snapshot_id, KbDoc.section, func.count(KbDoc.id))
+                .where(KbDoc.snapshot_id.in_(snap_ids[idx : idx + 80]))
+                .group_by(KbDoc.snapshot_id, KbDoc.section)
+                for idx in range(0, len(snap_ids), 80)
+            ]
+            for res_cnt in execute_read_batch(db, count_stmts):
+                for sid, sec, cnt in res_cnt.all():
+                    counts_by_snap.setdefault(int(sid), {})[str(sec)] = int(cnt or 0)
+
         items = []
         seen: set[str] = set()
-        for snap, repo in snaps:
-            seen.add(repo.name)
-            doc_counts = dict(
-                db.execute(
-                    select(KbDoc.section, func.count(KbDoc.id))
-                    .where(KbDoc.snapshot_id == snap.id)
-                    .group_by(KbDoc.section)
-                ).all()
-            )
+        for snap_id, version_id, commit_sha, created_at, repo_slug, full_name, kb_tier in snaps:
+            seen.add(repo_slug)
             items.append(
                 {
-                    "slug": repo.name,
-                    "full_name": repo.full_name,
-                    "tier": repo.kb_tier,
-                    "version_id": snap.version_id,
-                    "commit_sha": snap.commit_sha,
-                    "updated_at": snap.created_at.isoformat(),
-                    "counts": doc_counts,
+                    "slug": repo_slug,
+                    "full_name": full_name,
+                    "tier": kb_tier,
+                    "version_id": version_id,
+                    "commit_sha": commit_sha,
+                    "updated_at": created_at.isoformat() if created_at else None,
+                    "counts": counts_by_snap.get(int(snap_id), {}),
                 }
             )
         if not strict_multi:
@@ -7251,42 +9398,60 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         org_id = resolve_request_org_id(request, db, settings)
         strict_multi = is_multi_org_strict(db, settings)
-        repo_stmt = select(Repo).where((Repo.name == repo_name) | (Repo.full_name == repo_name))
+        snap_stmt = (
+            select(
+                Repo.full_name,
+                KbSnapshot.id,
+                KbSnapshot.version_id,
+                KbSnapshot.commit_sha,
+                KbSnapshot.created_at,
+                KbSnapshot.manifest_json,
+            )
+            .join(KbSnapshot, KbSnapshot.repo_id == Repo.id)
+            .where(
+                (Repo.name == repo_name) | (Repo.full_name == repo_name),
+                KbSnapshot.is_current.is_(True),
+            )
+            .order_by(KbSnapshot.id.desc())
+            .limit(1)
+        )
         org_clause = org_id_filter_clause(Repo.org_id, org_id, db, settings)
         if org_clause is not None:
-            repo_stmt = repo_stmt.where(org_clause)
-        repo = db.scalar(repo_stmt)
-        if repo is not None:
-            snap = db.scalar(
-                select(KbSnapshot).where(
-                    KbSnapshot.repo_id == repo.id, KbSnapshot.is_current.is_(True)
+            snap_stmt = snap_stmt.where(org_clause)
+        snap_row = db.execute(snap_stmt).first()
+        if snap_row is not None:
+            repo_full_name, snap_id, version_id, commit_sha, created_at, manifest_json = snap_row
+            # Project metadata columns only — never transfer KbDoc.content for the tree!
+            doc_rows = db.execute(
+                select(
+                    KbDoc.section,
+                    KbDoc.path,
+                    KbDoc.title,
+                    KbDoc.globs,
+                    KbDoc.character_count,
                 )
-            )
-            if snap is not None:
-                docs = db.scalars(
-                    select(KbDoc)
-                    .where(KbDoc.snapshot_id == snap.id)
-                    .order_by(KbDoc.section, KbDoc.path)
-                ).all()
-                raw_items = [
-                    {
-                        "section": d.section,
-                        "path": d.path,
-                        "title": d.title,
-                        "globs": d.globs,
-                        "character_count": d.character_count,
-                    }
-                    for d in docs
-                ]
-                categories, enriched_items = build_taxonomy_view(raw_items, snap.manifest_json)
-                return {
-                    "repository": repo.full_name,
-                    "version_id": snap.version_id,
-                    "commit_sha": snap.commit_sha,
-                    "updated_at": snap.created_at.isoformat(),
-                    "categories": categories,
-                    "items": enriched_items,
+                .where(KbDoc.snapshot_id == snap_id)
+                .order_by(KbDoc.section, KbDoc.path)
+            ).all()
+            raw_items = [
+                {
+                    "section": d_section,
+                    "path": d_path,
+                    "title": d_title,
+                    "globs": d_globs,
+                    "character_count": d_chars,
                 }
+                for d_section, d_path, d_title, d_globs, d_chars in doc_rows
+            ]
+            categories, enriched_items = build_taxonomy_view(raw_items, manifest_json)
+            return {
+                "repository": str(repo_full_name),
+                "version_id": version_id,
+                "commit_sha": commit_sha,
+                "updated_at": created_at.isoformat() if created_at else None,
+                "categories": categories,
+                "items": enriched_items,
+            }
         if strict_multi:
             raise HTTPException(status_code=404, detail="Knowledge base not found")
         fs_svc = RoeKbService(settings.kb_dir, org=settings.github_org)
@@ -7449,54 +9614,120 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         cleaned = normalize_kb_rel_path(path)
         if cleaned is None:
             raise HTTPException(status_code=404, detail="Knowledge base document not found")
-        repo_stmt = select(Repo).where((Repo.name == repo_name) | (Repo.full_name == repo_name))
+        # Single joined query fetches Repo + latest KbSnapshot (preferring is_current) + exact KbDoc
+        # in 1 D1 round-trip instead of 3 serial queries on the happy path!
+        joined_stmt = (
+            select(
+                Repo.full_name,
+                KbSnapshot.id,
+                KbSnapshot.commit_sha,
+                KbSnapshot.manifest_json,
+                KbDoc.path,
+                KbDoc.section,
+                KbDoc.title,
+                KbDoc.globs,
+                KbDoc.content,
+                KbDoc.character_count,
+                KbDoc.updated_at,
+            )
+            .join(KbSnapshot, KbSnapshot.repo_id == Repo.id)
+            .outerjoin(
+                KbDoc,
+                (KbDoc.snapshot_id == KbSnapshot.id) & (KbDoc.path == cleaned),
+            )
+            .where((Repo.name == repo_name) | (Repo.full_name == repo_name))
+            .order_by(KbSnapshot.is_current.desc(), KbSnapshot.id.desc())
+            .limit(1)
+        )
         org_clause = org_id_filter_clause(Repo.org_id, org_id, db, settings)
         if org_clause is not None:
-            repo_stmt = repo_stmt.where(org_clause)
-        repo = db.scalar(repo_stmt)
-        if repo is not None:
-            db_reader = DbKbReader.from_session(
-                db, repo_id=repo.id, repo_full_name=repo.full_name
+            joined_stmt = joined_stmt.where(org_clause)
+        joined_row = db.execute(joined_stmt).first()
+        if joined_row is not None:
+            (
+                repo_full_name_raw,
+                snap_id,
+                commit_sha,
+                raw_manifest,
+                d_path,
+                d_section,
+                d_title,
+                d_globs,
+                d_content,
+                d_chars,
+                d_updated,
+            ) = joined_row
+            repo_full_name = str(repo_full_name_raw)
+            manifest = raw_manifest if isinstance(raw_manifest, dict) else {}
+            doc_row = (
+                (d_path, d_section, d_title, d_globs, d_content, d_chars, d_updated)
+                if d_path is not None
+                else None
             )
-            if db_reader.snapshot_id is not None:
-                resolved_path = db_reader.resolve_path(cleaned)
-                if resolved_path is None:
-                    raise HTTPException(status_code=404, detail="Knowledge base document not found")
-                content = db_reader.read_raw_doc(resolved_path)
-                doc_meta = db_reader.get_doc_meta(resolved_path)
-                if content is None or doc_meta is None:
-                    raise HTTPException(status_code=404, detail="Knowledge base document not found")
-                _, enriched = build_taxonomy_view(
-                    [
-                        {
-                            "section": doc_meta.section,
-                            "path": doc_meta.path,
-                            "title": doc_meta.title,
-                            "globs": list(doc_meta.globs),
-                            "character_count": doc_meta.character_count,
-                        }
-                    ],
-                    db_reader.manifest,
+            if doc_row is None and cleaned.startswith("docs/"):
+                available_doc_paths = sorted(
+                    str(p)
+                    for p in db.scalars(
+                        select(KbDoc.path).where(
+                            KbDoc.snapshot_id == snap_id, KbDoc.path.like("docs/%")
+                        )
+                    ).all()
+                    if p
                 )
-                meta = enriched[0] if enriched else {}
-                payload: dict[str, Any] = {
-                    "repository": repo.full_name,
-                    "commit_sha": db_reader.commit_sha,
-                    "section": doc_meta.section,
-                    "path": doc_meta.path,
-                    "title": doc_meta.title,
-                    "category": meta.get("category"),
-                    "category_title": meta.get("category_title"),
-                    "summary": meta.get("summary") or "",
-                    "file_count": meta.get("file_count"),
-                    "globs": list(doc_meta.globs),
-                    "content": content,
-                    "character_count": doc_meta.character_count,
-                    "updated_at": doc_meta.updated_at.isoformat() if doc_meta.updated_at else None,
-                }
-                if doc_meta.path != cleaned:
-                    payload["resolved_from"] = cleaned
-                return payload
+                canonical = resolve_doc_path(cleaned, available_doc_paths, manifest)
+                if canonical:
+                    doc_row = db.execute(
+                        select(
+                            KbDoc.path,
+                            KbDoc.section,
+                            KbDoc.title,
+                            KbDoc.globs,
+                            KbDoc.content,
+                            KbDoc.character_count,
+                            KbDoc.updated_at,
+                        ).where(KbDoc.snapshot_id == snap_id, KbDoc.path == canonical)
+                    ).first()
+            if doc_row is None:
+                raise HTTPException(status_code=404, detail="Knowledge base document not found")
+            d_path, d_section, d_title, d_globs, d_content, d_chars, d_updated = doc_row
+            norm_path = normalize_kb_rel_path(str(d_path)) or str(d_path)
+            section = str(
+                d_section or ("overview" if norm_path == "index.md" else norm_path.split("/", 1)[0])
+            )
+            glob_list = [str(g) for g in (d_globs or []) if isinstance(g, str) and g.strip()]
+            text = str(d_content or "")
+            char_count = int(d_chars if d_chars is not None else len(text))
+            _, enriched = build_taxonomy_view(
+                [
+                    {
+                        "section": section,
+                        "path": norm_path,
+                        "title": str(d_title or norm_path),
+                        "globs": glob_list,
+                        "character_count": char_count,
+                    }
+                ],
+                manifest,
+            )
+            meta = enriched[0] if enriched else {}
+            payload: dict[str, Any] = {
+                "repository": repo_full_name,
+                "commit_sha": commit_sha,
+                "section": section,
+                "path": norm_path,
+                "title": str(d_title or norm_path),
+                "category": meta.get("category"),
+                "category_title": meta.get("category_title"),
+                "summary": meta.get("summary") or "",
+                "file_count": meta.get("file_count"),
+                "globs": glob_list,
+                "content": text,
+                "character_count": char_count,
+                "updated_at": d_updated.isoformat() if d_updated else None,
+            }
+            if norm_path != cleaned:
+                payload["resolved_from"] = cleaned
+            return payload
         if strict_multi:
             raise HTTPException(status_code=404, detail="Knowledge base document not found")
         fs_svc = RoeKbService(settings.kb_dir, org=settings.github_org)
@@ -7552,30 +9783,93 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         org_id = resolve_request_org_id(request, db, settings)
         strict_multi = is_multi_org_strict(db, settings)
-        repo_stmt = select(Repo).where((Repo.name == repo_name) | (Repo.full_name == repo_name))
+        repo_stmt = select(Repo.id, Repo.full_name).where(
+            (Repo.name == repo_name) | (Repo.full_name == repo_name)
+        )
         org_clause = org_id_filter_clause(Repo.org_id, org_id, db, settings)
         if org_clause is not None:
             repo_stmt = repo_stmt.where(org_clause)
-        repo = db.scalar(repo_stmt)
-        if repo is not None:
-            db_reader = DbKbReader.from_session(
-                db, repo_id=repo.id, repo_full_name=repo.full_name
-            )
-            if db_reader.snapshot_id is not None:
-                raw_results = db_reader.search_structured(q, limit=30)
-                _, enriched = build_taxonomy_view(
-                    [
-                        {
-                            "section": meta.section,
-                            "path": meta.path,
-                            "title": meta.title,
-                            "globs": list(meta.globs),
-                        }
-                        for p in db_reader.list_docs()
-                        if (meta := db_reader.get_doc_meta(p)) is not None
-                    ],
-                    db_reader.manifest,
+        repo_row = db.execute(repo_stmt).first()
+        if repo_row is not None:
+            repo_id_val = int(repo_row[0])
+            snap_row = db.execute(
+                select(KbSnapshot.id, KbSnapshot.manifest_json)
+                .where(KbSnapshot.repo_id == repo_id_val, KbSnapshot.is_current.is_(True))
+                .order_by(KbSnapshot.id.desc())
+                .limit(1)
+            ).first()
+            if snap_row is None:
+                snap_row = db.execute(
+                    select(KbSnapshot.id, KbSnapshot.manifest_json)
+                    .where(KbSnapshot.repo_id == repo_id_val)
+                    .order_by(KbSnapshot.id.desc())
+                    .limit(1)
+                ).first()
+            if snap_row is not None:
+                snap_id, raw_manifest = snap_row
+                manifest = raw_manifest if isinstance(raw_manifest, dict) else {}
+                needle = q.strip().lower()
+                if len(needle) < 2:
+                    return {"query": q, "results": []}
+                escaped = needle.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                pattern = f"%{escaped}%"
+                sec_order = sql_case(
+                    (KbDoc.path == "index.md", 0),
+                    (KbDoc.path.like("docs/%"), 1),
+                    (KbDoc.path.like("reverts/%"), 2),
+                    (KbDoc.path.like("learnings/%"), 3),
+                    else_=4,
                 )
+                matched_rows = db.execute(
+                    select(
+                        KbDoc.path,
+                        KbDoc.section,
+                        KbDoc.title,
+                        KbDoc.globs,
+                        KbDoc.content,
+                    )
+                    .where(
+                        KbDoc.snapshot_id == snap_id,
+                        KbDoc.content.ilike(pattern, escape="\\"),
+                    )
+                    .order_by(sec_order.asc(), KbDoc.path.asc())
+                    .limit(30)
+                ).all()
+                raw_results: list[dict[str, Any]] = []
+                tax_inputs: list[dict[str, Any]] = []
+                for d_path, d_section, d_title, d_globs, d_content in matched_rows:
+                    rel = normalize_kb_rel_path(str(d_path))
+                    if rel is None:
+                        continue
+                    matches: list[dict[str, Any]] = []
+                    for idx, line in enumerate(str(d_content or "").splitlines(), start=1):
+                        if needle in line.lower():
+                            matches.append({"lineNumber": idx, "snippet": line[:320]})
+                            if len(matches) >= 3:
+                                break
+                    if not matches:
+                        continue
+                    sec = str(
+                        d_section or ("overview" if rel == "index.md" else rel.split("/", 1)[0])
+                    )
+                    title_str = str(d_title or rel)
+                    raw_results.append(
+                        {
+                            "path": rel,
+                            "section": sec,
+                            "title": title_str,
+                            "matches": matches,
+                        }
+                    )
+                    tax_inputs.append(
+                        {
+                            "section": sec,
+                            "path": rel,
+                            "title": title_str,
+                            "globs": list(d_globs or []),
+                        }
+                    )
+                _, enriched = build_taxonomy_view(tax_inputs, manifest)
                 meta_by_path = {str(item["path"]): item for item in enriched}
                 results = []
                 for item in raw_results:
@@ -7644,13 +9938,36 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         rule_org_clause = org_id_filter_clause(Rule.org_id, org_id, db, settings)
         if rule_org_clause is not None:
             rule_stmt = rule_stmt.where(rule_org_clause)
-        rules = db.scalars(rule_stmt).all()
-        repo_stmt = select(Repo.id, Repo.full_name)
+        repo_stmt = (
+            select(Repo.id, Repo.full_name, Repo.is_archived)
+            .order_by(Repo.full_name.asc())
+        )
         repo_org_clause = org_id_filter_clause(Repo.org_id, org_id, db, settings)
         if repo_org_clause is not None:
             repo_stmt = repo_stmt.where(repo_org_clause)
-        repo_names = dict(db.execute(repo_stmt).all())
-        allowed_repo_names = set(repo_names.values())
+        indexed_stmt = (
+            select(KbSnapshot.repo_id)
+            .join(Repo, Repo.id == KbSnapshot.repo_id)
+            .where(KbSnapshot.is_current.is_(True), Repo.is_archived.is_(False))
+        )
+        if repo_org_clause is not None:
+            indexed_stmt = indexed_stmt.where(repo_org_clause)
+        r_rules, r_repos, r_indexed = execute_read_batch(
+            db, [rule_stmt, repo_stmt, indexed_stmt]
+        )
+        rules = r_rules.scalars().all()
+        repo_rows = r_repos.all()
+        indexed_repo_ids: set[int] = {int(rid) for rid in r_indexed.scalars().all()}
+        repo_names = {int(rid): str(fname) for rid, fname, _arch in repo_rows}
+        repositories = [
+            {
+                "id": int(rid),
+                "full_name": str(fname),
+                "kb_indexed": int(rid) in indexed_repo_ids,
+            }
+            for rid, fname, arch in repo_rows
+            if not arch
+        ]
         totals, addressed = load_rule_usage_counts(db, [r.id for r in rules])
         items = [
             serialize_rule(
@@ -7661,13 +9978,13 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             )
             for r in rules
         ]
-        inst_files = discover_repo_instruction_files(db, settings)
-        learnings = list_kb_learnings(db)
-        if strict_multi:
-            inst_files = [f for f in inst_files if f.get("repository") in allowed_repo_names]
-            learnings = [item for item in learnings if item.get("repository") in allowed_repo_names]
+        inst_files = discover_repo_instruction_files(
+            db, settings, org_id=org_id, org_clause=repo_org_clause
+        )
+        learnings = list_kb_learnings(db, org_clause=repo_org_clause)
         return {
             "items": items,
+            "repositories": repositories,
             "repo_instruction_files": inst_files,
             "learnings": learnings,
             "github_rule_creation_policy": load_github_rule_creation_policy(
@@ -7882,8 +10199,62 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         kind = _validate_audit_kind(audit_kind)
         org_id = resolve_request_org_id(request, db, settings)
+        caller_is_admin = is_request_org_admin(request, settings, db=db, org_id=org_id)
         return get_audit_overview(
-            db, settings, audit_kind=kind, repo_key=repo, org_id=org_id
+            db,
+            settings,
+            audit_kind=kind,
+            repo_key=repo,
+            org_id=org_id,
+            is_admin=caller_is_admin,
+        )
+
+    @app.get("/api/audits/security/attack-surface")
+    def security_attack_surface(
+        request: Request,
+        repo: str | None = None,
+        db: Session = Depends(get_db),
+    ) -> dict[str, Any]:
+        org_id = resolve_request_org_id(request, db, settings)
+        caller_is_admin = is_request_org_admin(request, settings, db=db, org_id=org_id)
+        return get_attack_surface_overview(
+            db,
+            settings,
+            repo_key=repo,
+            org_id=org_id,
+            is_admin=caller_is_admin,
+        )
+
+    @app.get("/api/audits/security/sarif")
+    def security_sarif_export(
+        request: Request,
+        repo: str | None = None,
+        status: str = Query(default="active", max_length=24),
+        db: Session = Depends(get_db),
+    ) -> JSONResponse:
+        actor = admin_actor_login(require_org_admin(request, settings, db=db))
+        org_id = resolve_request_org_id(request, db, settings)
+        sarif_doc = export_security_sarif(
+            db,
+            settings,
+            repo_key=repo,
+            status=status,
+            org_id=org_id,
+        )
+        record_audit_log(
+            db,
+            actor_login=actor,
+            action="audit.security_sarif_exported",
+            resource_type="audit",
+            resource_label=repo or "all",
+            after={"status": status, "results_count": len(sarif_doc["runs"][0]["results"])},
+            org_id=org_id,
+        )
+        db.commit()
+        return JSONResponse(
+            content=sarif_doc,
+            media_type="application/sarif+json",
+            headers={"Content-Disposition": 'attachment; filename="bisect-security.sarif.json"'},
         )
 
     @app.get("/api/audits/{audit_kind}/findings")
@@ -7896,15 +10267,19 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         action_type: str | None = None,
         risk_level: str | None = None,
         reachability: str | None = None,
+        verification_status: str | None = None,
+        asvs_id: str | None = None,
+        sensitivity: str | None = None,
         status: str | None = None,
         bundle_key: str | None = None,
-        search: str | None = None,
+        search: str | None = Query(default=None, max_length=200),
         limit: int = Query(default=50, ge=1, le=200),
-        offset: int = Query(default=0, ge=0),
+        offset: int = Query(default=0, ge=0, le=50_000),
         db: Session = Depends(get_db),
     ) -> dict[str, Any]:
         kind = _validate_audit_kind(audit_kind)
         org_id = resolve_request_org_id(request, db, settings)
+        caller_is_admin = is_request_org_admin(request, settings, db=db, org_id=org_id)
         return list_audit_findings(
             db,
             audit_kind=kind,
@@ -7914,6 +10289,9 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             action_type=action_type,
             risk_level=risk_level,
             reachability=reachability,
+            verification_status=verification_status,
+            asvs_id=asvs_id,
+            sensitivity=sensitivity,
             status=status,
             bundle_key=bundle_key,
             search=search,
@@ -7922,6 +10300,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             claim_ttl_hours=settings.audit_claim_ttl_hours,
             org_id=org_id,
             settings=settings,
+            is_admin=caller_is_admin,
         )
 
     @app.get("/api/audits/{audit_kind}/runs")
@@ -7930,10 +10309,12 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         request: Request,
         repo: str | None = None,
         limit: int = Query(default=30, ge=1, le=100),
+        offset: int = Query(default=0, ge=0, le=50_000),
         db: Session = Depends(get_db),
     ) -> dict[str, Any]:
         kind = _validate_audit_kind(audit_kind)
         org_id = resolve_request_org_id(request, db, settings)
+        caller_is_admin = is_request_org_admin(request, settings, db=db, org_id=org_id)
         stmt = (
             select(RepoAuditRun, Repo.full_name)
             .join(Repo, Repo.id == RepoAuditRun.repo_id)
@@ -7945,12 +10326,33 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         if repo:
             repo_row = resolve_repo_row(db, repo, org_id=org_id, settings=settings)
             if repo_row is None:
-                return {"items": []}
+                return {"total": 0, "limit": limit, "offset": offset, "has_more": False, "items": []}
             stmt = stmt.where(RepoAuditRun.repo_id == repo_row.id)
-        rows = db.execute(
-            stmt.order_by(RepoAuditRun.created_at.desc(), RepoAuditRun.id.desc()).limit(limit)
-        ).all()
-        return {"items": [serialize_audit_run(r, rname) for r, rname in rows]}
+        total = int(
+            db.scalar(select(func.count()).select_from(stmt.with_only_columns(RepoAuditRun.id).subquery()))
+            or 0
+        )
+        rows = (
+            db.execute(
+                stmt.options(defer(RepoAuditRun.summary_markdown))
+                .order_by(RepoAuditRun.created_at.desc(), RepoAuditRun.id.desc())
+                .offset(offset)
+                .limit(limit)
+            ).all()
+            if total > offset
+            else []
+        )
+        items = [
+            serialize_audit_run(r, rname, compact=True, is_admin=caller_is_admin)
+            for r, rname in rows
+        ]
+        return {
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "has_more": offset + len(items) < total,
+            "items": items,
+        }
 
     @app.post("/api/audits/{audit_kind}/scan")
     def trigger_audit_scan(
@@ -7982,6 +10384,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 audit_kind=kind,
                 requested_by=actor,
                 trigger_type="manual",
+                scan_mode=body.scan_mode,
             )
             if created:
                 record_audit_log(
@@ -7991,7 +10394,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                     resource_type="audit",
                     resource_id=repo_row.id,
                     resource_label=repo_row.full_name,
-                    after={"audit_kind": kind, "run_id": run.id},
+                    after={"audit_kind": kind, "run_id": run.id, "scan_mode": body.scan_mode},
                     org_id=repo_row.org_id if repo_row.org_id is not None else org_id,
                 )
             db.commit()
@@ -8034,6 +10437,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         org_id = resolve_request_org_id(request, db, settings)
         user = getattr(request.state, "user", None)
         actor = str(user["login"]) if (user and user.get("login")) else "local"
+        caller_is_admin = is_request_org_admin(request, settings, db=db, org_id=org_id)
         try:
             return claim_audit_findings(
                 db,
@@ -8044,7 +10448,10 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 bundle_key=body.bundle_key,
                 repo_key=body.repo,
                 org_id=org_id,
+                is_admin=caller_is_admin,
             )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except ValueError as exc:
             msg = str(exc)
             raise HTTPException(status_code=404 if "not found" in msg.lower() else 422, detail=msg) from exc
@@ -8073,6 +10480,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 metrics_patch["duration_before_s"] = body.duration_before_s
             if body.duration_after_s is not None:
                 metrics_patch["duration_after_s"] = body.duration_after_s
+        caller_is_admin = is_request_org_admin(request, settings, db=db, org_id=org_id)
         try:
             return resolve_audit_findings(
                 db,
@@ -8087,7 +10495,10 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 metrics_patch=metrics_patch,
                 org_id=org_id,
                 settings=settings,
+                is_admin=caller_is_admin,
             )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except ValueError as exc:
             msg = str(exc)
             raise HTTPException(status_code=404 if "not found" in msg.lower() else 422, detail=msg) from exc
@@ -8108,18 +10519,23 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Audit finding not found.")
         user = getattr(request.state, "user", None)
         actor = str(user["login"]) if (user and user.get("login")) else "local"
-        result = resolve_audit_findings(
-            db,
-            audit_kind=row.audit_kind,
-            finding_ids=[finding_id],
-            actor_login=actor,
-            resolution=body.resolution,
-            pr_number=body.pr_number,
-            reason=body.reason,
-            snooze_days=body.snooze_days,
-            org_id=org_id,
-            settings=settings,
-        )
+        caller_is_admin = is_request_org_admin(request, settings, db=db, org_id=org_id)
+        try:
+            result = resolve_audit_findings(
+                db,
+                audit_kind=row.audit_kind,
+                finding_ids=[finding_id],
+                actor_login=actor,
+                resolution=body.resolution,
+                pr_number=body.pr_number,
+                reason=body.reason,
+                snooze_days=body.snooze_days,
+                org_id=org_id,
+                settings=settings,
+                is_admin=caller_is_admin,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         return {"finding": result["findings"][0]}
 
     @app.get("/api/audits/{audit_kind}/autofix")
@@ -8129,6 +10545,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         repo: str | None = None,
         status: str | None = None,
         limit: int = Query(default=30, ge=1, le=100),
+        offset: int = Query(default=0, ge=0, le=50_000),
         db: Session = Depends(get_db),
     ) -> dict[str, Any]:
         kind = _validate_audit_kind(audit_kind)
@@ -8144,14 +10561,46 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         if repo:
             repo_row = resolve_repo_row(db, repo, org_id=org_id, settings=settings)
             if repo_row is None:
-                return {"items": []}
+                return {"total": 0, "limit": limit, "offset": offset, "has_more": False, "items": []}
             stmt = stmt.where(AuditAutofixJob.repo_id == repo_row.id)
         if status:
             stmt = stmt.where(AuditAutofixJob.status == status.strip().lower())
-        rows = db.execute(
-            stmt.order_by(AuditAutofixJob.created_at.desc(), AuditAutofixJob.id.desc()).limit(limit)
-        ).all()
-        return {"items": [serialize_autofix_job(j, rname) for j, rname in rows]}
+        total = int(
+            db.scalar(
+                select(func.count()).select_from(
+                    stmt.with_only_columns(AuditAutofixJob.id).subquery()
+                )
+            )
+            or 0
+        )
+        rows = (
+            db.execute(
+                stmt.options(
+                    defer(AuditAutofixJob.summary_markdown),
+                    defer(AuditAutofixJob.last_feedback),
+                )
+                .order_by(AuditAutofixJob.created_at.desc(), AuditAutofixJob.id.desc())
+                .offset(offset)
+                .limit(limit)
+            ).all()
+            if total > offset
+            else []
+        )
+        caller_is_admin = is_request_org_admin(request, settings, db=db, org_id=org_id)
+        restricted_af_ids = (
+            set() if caller_is_admin else restricted_autofix_job_ids(db, [j for j, _ in rows])
+        )
+        items = [
+            serialize_autofix_job(j, rname, compact=True, redacted=(j.id in restricted_af_ids))
+            for j, rname in rows
+        ]
+        return {
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "has_more": offset + len(items) < total,
+            "items": items,
+        }
 
     @app.post("/api/audits/{audit_kind}/autofix")
     def trigger_audit_autofix(
@@ -8199,6 +10648,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 ),
             )
 
+        caller_is_admin = is_request_org_admin(request, settings, db=db, org_id=org_id)
         try:
             job, created = enqueue_autofix_job(
                 db,
@@ -8209,6 +10659,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 finding_ids=body.finding_ids,
                 bundle_key=body.bundle_key,
                 trigger_type="manual",
+                is_admin=caller_is_admin,
             )
             if created:
                 record_audit_log(
@@ -8228,6 +10679,8 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 )
             db.commit()
             db.refresh(job)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         if created:
@@ -8237,9 +10690,10 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 repo_row.org_id if repo_row.org_id is not None else org_id,
                 settings,
             )
+        is_redacted = not caller_is_admin and autofix_job_has_restricted_findings(db, job)
         return {
             "status": "queued" if created else "already_active",
-            "job": serialize_autofix_job(job, repo_row.full_name),
+            "job": serialize_autofix_job(job, repo_row.full_name, redacted=is_redacted),
         }
 
     @app.get("/api/audits/autofix/{job_id}")
@@ -8255,6 +10709,12 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         repo = db.get(Repo, job.repo_id)
         if not _repo_belongs_to_org(db, repo, org_id):
             raise HTTPException(status_code=404, detail="Auto-PR job not found.")
+        caller_is_admin = is_request_org_admin(request, settings, db=db, org_id=org_id)
+        if not caller_is_admin and autofix_job_has_restricted_findings(db, job):
+            raise HTTPException(
+                status_code=403,
+                detail="Only organization admins can inspect Auto-PR jobs for restricted security findings.",
+            )
         return {"job": serialize_autofix_job(job, repo.full_name if repo else "")}
 
     @app.post("/api/audits/autofix/{job_id}/retry")
@@ -8270,6 +10730,20 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         repo = db.get(Repo, job.repo_id)
         if repo is None or not _repo_belongs_to_org(db, repo, org_id):
             raise HTTPException(status_code=404, detail="Auto-PR job not found.")
+        if autofix_job_has_restricted_findings(db, job):
+            if not is_request_org_admin(request, settings, db=db, org_id=org_id):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Only organization admins can retry Auto-PR jobs for restricted security findings.",
+                )
+            if not bool(getattr(repo, "is_private", True)):
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        "Auto-PRs for restricted security findings are blocked on public repositories "
+                        "to prevent public vulnerability disclosure."
+                    ),
+                )
         retry_org = (
             db.get(Organization, repo.org_id)
             if repo.org_id is not None
@@ -8386,6 +10860,13 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         repo = db.get(Repo, job.repo_id)
         if not _repo_belongs_to_org(db, repo, org_id):
             raise HTTPException(status_code=404, detail="Auto-PR job not found.")
+        if autofix_job_has_restricted_findings(db, job) and not is_request_org_admin(
+            request, settings, db=db, org_id=org_id
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Only organization admins can cancel Auto-PR jobs for restricted security findings.",
+            )
         if job.status not in ("queued", "awaiting_gates", "needs_human"):
             raise HTTPException(
                 status_code=409,
@@ -8481,11 +10962,25 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         )
 
     @app.get("/api/mcp/status")
-    def mcp_connection_status(request: Request, db: Session = Depends(get_db)) -> dict[str, Any]:
+    def mcp_connection_status(
+        request: Request,
+        tokens_limit: int = Query(default=30, ge=1, le=100),
+        tokens_offset: int = Query(default=0, ge=0, le=50_000),
+        prereviews_limit: int = Query(default=10, ge=1, le=50),
+        prereviews_offset: int = Query(default=0, ge=0, le=50_000),
+        db: Session = Depends(get_db),
+    ) -> dict[str, Any]:
         user = getattr(request.state, "user", None)
         login = str(user["login"]) if user and user.get("login") else None
+        active_org = resolve_request_org(request, db, settings)
+        org_id = active_org.id if active_org is not None else None
+        active_org_login = (
+            active_org.github_login if active_org is not None else settings.github_org
+        )
         now = datetime.now(UTC)
         token_items: list[dict[str, Any]] = []
+        tokens_total = 0
+        active_token_count = 0
         last_seen_at: str | None = None
         last_transport: str | None = None
         last_tool: str | None = None
@@ -8493,41 +10988,103 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         prereview_count = 0
         recent_prereviews: list[dict[str, Any]] = []
         if login:
-            rows = db.scalars(
-                select(McpToken)
-                .where(func.lower(McpToken.user_login) == login.lower())
-                .order_by(McpToken.revoked_at.is_not(None).asc(), McpToken.created_at.desc())
-                .limit(30)
-            ).all()
-            token_items = [serialize_mcp_token(r, now=now) for r in rows]
-            seen_active = [t for t in token_items if t["active"] and t["last_seen_at"]]
-            if seen_active:
-                seen_active.sort(key=lambda t: str(t["last_seen_at"]), reverse=True)
-                latest = seen_active[0]
-                connected = True
-                last_seen_at = latest["last_seen_at"]
-                last_transport = latest["last_transport"]
-                last_tool = latest["last_tool"]
-            prereview_count = int(
-                db.scalar(
-                    select(func.count(LocalPrereview.id)).where(
-                        func.lower(LocalPrereview.reviewer_login) == login.lower()
+            tok_filters: list[Any] = [func.lower(McpToken.user_login) == login.lower()]
+            tok_org_clause = org_id_filter_clause(McpToken.org_id, org_id, db, settings)
+            if tok_org_clause is not None:
+                tok_filters.append(tok_org_clause)
+            tok_base = select(McpToken).where(*tok_filters)
+            tok_stats = db.execute(
+                select(
+                    func.count(McpToken.id),
+                    func.sum(
+                        sql_case(
+                            (
+                                and_(
+                                    McpToken.revoked_at.is_(None),
+                                    McpToken.expires_at > now,
+                                ),
+                                1,
+                            ),
+                            else_=0,
+                        )
+                    ),
+                ).where(*tok_filters)
+            ).one()
+            tokens_total = int(tok_stats[0] or 0)
+            active_token_count = int(tok_stats[1] or 0)
+            rows = (
+                db.scalars(
+                    tok_base.order_by(
+                        McpToken.revoked_at.is_not(None).asc(), McpToken.created_at.desc()
                     )
-                )
-                or 0
+                    .offset(tokens_offset)
+                    .limit(tokens_limit)
+                ).all()
+                if tokens_total > tokens_offset
+                else []
             )
-            recent_prereviews = query_local_prereviews(db, reviewer=login, limit=10)["items"]
+            token_items = [serialize_mcp_token(r, now=now) for r in rows]
+            if tokens_offset == 0 and tokens_total <= len(token_items):
+                seen_active = [t for t in token_items if t["active"] and t["last_seen_at"]]
+                if seen_active:
+                    seen_active.sort(key=lambda t: str(t["last_seen_at"]), reverse=True)
+                    latest = seen_active[0]
+                    connected = True
+                    last_seen_at = latest["last_seen_at"]
+                    last_transport = latest["last_transport"]
+                    last_tool = latest["last_tool"]
+            elif active_token_count > 0:
+                latest_seen_row = db.scalar(
+                    tok_base.where(
+                        McpToken.revoked_at.is_(None),
+                        McpToken.expires_at > now,
+                        McpToken.last_seen_at.is_not(None),
+                    )
+                    .order_by(McpToken.last_seen_at.desc())
+                    .limit(1)
+                )
+                if latest_seen_row is not None:
+                    latest_ser = serialize_mcp_token(latest_seen_row, now=now)
+                    connected = True
+                    last_seen_at = latest_ser["last_seen_at"]
+                    last_transport = latest_ser["last_transport"]
+                    last_tool = latest_ser["last_tool"]
+
+            pr_cnt_stmt = (
+                select(func.count(LocalPrereview.id))
+                .join(Repo, Repo.id == LocalPrereview.repo_id)
+                .where(func.lower(LocalPrereview.reviewer_login) == login.lower())
+            )
+            repo_org_clause = org_id_filter_clause(Repo.org_id, org_id, db, settings)
+            if repo_org_clause is not None:
+                pr_cnt_stmt = pr_cnt_stmt.where(repo_org_clause)
+            prereview_count = int(db.scalar(pr_cnt_stmt) or 0)
+            if prereview_count > prereviews_offset:
+                recent_prereviews = query_local_prereviews(
+                    db,
+                    reviewer=login,
+                    limit=prereviews_limit,
+                    offset=prereviews_offset,
+                    org_id=org_id,
+                    settings=settings,
+                )["items"]
         return {
             "auth_required": settings.auth_enabled,
-            "org": settings.github_org,
+            "org": active_org_login,
             "server_url": settings.public_url.rstrip("/"),
             "user": user,
             "connected": connected,
             "last_seen_at": last_seen_at,
             "last_transport": last_transport,
             "last_tool": last_tool,
+            "tokens_total": tokens_total,
+            "active_token_count": active_token_count,
+            "tokens_limit": tokens_limit,
+            "tokens_offset": tokens_offset,
             "tokens": token_items,
             "prereview_count": prereview_count,
+            "prereviews_limit": prereviews_limit,
+            "prereviews_offset": prereviews_offset,
             "recent_prereviews": recent_prereviews,
             "tools": [
                 {
@@ -8552,10 +11109,13 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 )
         else:
             user = getattr(request.state, "user", None)
+        org_id = resolve_request_org_id(request, db, settings)
         row = db.get(McpToken, token_id)
         if row is None:
             raise HTTPException(status_code=404, detail="Token not found.")
         if user is not None and row.user_login.lower() != str(user["login"]).lower():
+            raise HTTPException(status_code=404, detail="Token not found.")
+        if is_multi_org_strict(db, settings) and (org_id is None or row.org_id != org_id):
             raise HTTPException(status_code=404, detail="Token not found.")
         if row.revoked_at is None:
             row.revoked_at = datetime.now(UTC)

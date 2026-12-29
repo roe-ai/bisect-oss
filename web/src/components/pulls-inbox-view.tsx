@@ -3,6 +3,8 @@
 import {
   AlertCircle,
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
   CheckCircle2,
   CircleDashed,
   Clock,
@@ -22,6 +24,8 @@ import { useAuth } from "@/components/auth-context";
 import { DashboardSkeleton } from "@/components/loading";
 import { ConfidencePill } from "@/components/severity-badge";
 import {
+  ariaSortValue,
+  buttonIconCls,
   buttonIconSmCls,
   buttonSecondarySmCls,
   EmptyState,
@@ -30,10 +34,12 @@ import {
   SearchInput,
   SegmentedControl,
   Select,
+  SortHeaderButton,
   TableSectionHeader,
   tableHeaderRowCls,
   tableRowHoverCls,
   toolbarCls,
+  type SortDirection,
 } from "@/components/ui";
 import {
   apiFetch,
@@ -56,7 +62,30 @@ import type {
 } from "@/lib/types";
 
 export type PrInboxState = "open" | "closed" | "all";
-type InboxSortOption = "activity" | "created" | "confidence" | "impact";
+type InboxSortOption =
+  | "activity"
+  | "created"
+  | "confidence"
+  | "impact"
+  | "merge_status"
+  | "findings"
+  | "size"
+  | "title";
+
+const VALID_INBOX_SORTS: ReadonlySet<string> = new Set([
+  "activity",
+  "created",
+  "confidence",
+  "impact",
+  "merge_status",
+  "findings",
+  "size",
+  "title",
+]);
+
+function defaultInboxSortDir(key: InboxSortOption): SortDirection {
+  return key === "title" ? "asc" : "desc";
+}
 
 export function PrMergeStatusBadge({
   status,
@@ -196,8 +225,12 @@ const CONFIDENCE_OPTIONS: Array<{ value: string; label: string }> = [
 const SORT_OPTIONS: Array<{ value: InboxSortOption; label: string }> = [
   { value: "activity", label: "Sort: Recent activity" },
   { value: "created", label: "Sort: Newest opened" },
-  { value: "impact", label: "Sort: Highest impact" },
+  { value: "impact", label: "Sort: Impact" },
   { value: "confidence", label: "Sort: Confidence" },
+  { value: "merge_status", label: "Sort: Merge status" },
+  { value: "findings", label: "Sort: Open findings" },
+  { value: "size", label: "Sort: PR size" },
+  { value: "title", label: "Sort: Title" },
 ];
 
 export interface PullsInboxViewProps {
@@ -213,9 +246,27 @@ export interface PullsInboxViewProps {
     stateCounts: { open: number; closed: number; all: number };
     activeJobs?: ActiveReviewJob[];
     activeCounts?: { running: number; queued: number };
+    recentRuns?: import("@/lib/types").ReviewRunSummary[];
+    runsTotal?: number;
     effectiveBackend?: ReviewerBackend;
     lastUpdatedAt: string;
   }) => void;
+  manualRefreshToken?: number;
+  onRefreshSettled?: () => void;
+}
+
+const DEFAULT_INBOX_CACHE_KEY =
+  "/api/pulls/inbox|state=open|source=all|sort=activity|page=1|page_size=20";
+
+function isDefaultInboxUrl(): boolean {
+  if (typeof window === "undefined") return false;
+  const sp = new URLSearchParams(window.location.search);
+  const st = (sp.get("state") || "").trim().toLowerCase();
+  if (st && st !== "open") return false;
+  for (const k of ["page", "page_size", "q", "repo", "author", "status", "impact", "confidence", "sort", "sort_dir", "review_requested"]) {
+    if (sp.get(k)) return false;
+  }
+  return true;
 }
 
 export function PullsInboxView({
@@ -227,7 +278,9 @@ export function PullsInboxView({
   retriggeringPrKey,
   activeJobsByPr,
   refreshToken,
+  manualRefreshToken = 0,
   onSyncMeta,
+  onRefreshSettled,
 }: PullsInboxViewProps) {
   const { auth, agyEnabled } = useAuth();
   const currentLogin = auth?.user?.login?.toLowerCase() || "";
@@ -240,27 +293,50 @@ export function PullsInboxView({
   const [mergeStatusFilter, setMergeStatusFilter] = useState("");
   const [impactFilter, setImpactFilter] = useState("");
   const [confidenceFilter, setConfidenceFilter] = useState("");
-  const [sort, setSort] = useState<InboxSortOption>("activity");
+  const [sortState, setSortState] = useState<{ key: InboxSortOption; dir: SortDirection }>({
+    key: "activity",
+    dir: "desc",
+  });
+  const sort = sortState.key;
+  const sortDir = sortState.dir;
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
   const [urlReady, setUrlReady] = useState(false);
 
-  const [data, setData] = useState<PullsInboxResponse | null>(
-    () =>
-      getCachedApiEntry<PullsInboxResponse>(
-        "/api/pulls/inbox|state=open|source=all|sort=activity|page=1|page_size=20"
-      )?.data ?? null
+  const [data, setData] = useState<PullsInboxResponse | null>(() =>
+    isDefaultInboxUrl()
+      ? getCachedApiEntry<PullsInboxResponse>(DEFAULT_INBOX_CACHE_KEY)?.data ?? null
+      : null
   );
-  const [loading, setLoading] = useState(
-    () =>
-      !getCachedApiEntry<PullsInboxResponse>(
-        "/api/pulls/inbox|state=open|source=all|sort=activity|page=1|page_size=20"
-      )
+  const [loading, setLoading] = useState(() =>
+    isDefaultInboxUrl()
+      ? !getCachedApiEntry<PullsInboxResponse>(DEFAULT_INBOX_CACHE_KEY)
+      : true
   );
   const [error, setError] = useState<string | null>(null);
+  const [cachedRepos, setCachedRepos] = useState<string[]>(() =>
+    isDefaultInboxUrl()
+      ? getCachedApiEntry<PullsInboxResponse>(DEFAULT_INBOX_CACHE_KEY)?.data?.repos ?? []
+      : []
+  );
+  const [cachedAuthors, setCachedAuthors] = useState<string[]>(() =>
+    isDefaultInboxUrl()
+      ? getCachedApiEntry<PullsInboxResponse>(DEFAULT_INBOX_CACHE_KEY)?.data?.authors ?? []
+      : []
+  );
+  const cachedReposRef = useRef(cachedRepos);
+  cachedReposRef.current = cachedRepos;
+  const cachedAuthorsRef = useRef(cachedAuthors);
+  cachedAuthorsRef.current = cachedAuthors;
   const ctrlRef = useRef<AbortController | null>(null);
   const reqIdRef = useRef(0);
+  const pendingLiveRefreshRef = useRef(false);
   const lastRefreshTokenRef = useRef(refreshToken);
+  const lastManualRefreshTokenRef = useRef(manualRefreshToken);
+  const facetsLoadedRef = useRef(cachedRepos.length > 0 || cachedAuthors.length > 0);
+  const recentRunsLoadedRef = useRef(false);
+  const lastRecentRunsSourceRef = useRef<SourceFilter | null>(null);
+  const skipNextLoadRef = useRef(false);
 
   // Hydrate pagination & filter params from URL on mount (supports /pulls?page=3&state=open etc.)
   useEffect(() => {
@@ -291,8 +367,16 @@ export function PullsInboxView({
       setConfidenceFilter(confParam);
     }
     const sortParam = (sp.get("sort") || "").trim().toLowerCase();
-    if (sortParam === "activity" || sortParam === "created" || sortParam === "confidence" || sortParam === "impact") {
-      setSort(sortParam);
+    const dirParam = (sp.get("sort_dir") || "").trim().toLowerCase();
+    const hydratedSort: InboxSortOption = VALID_INBOX_SORTS.has(sortParam)
+      ? (sortParam as InboxSortOption)
+      : "activity";
+    const hydratedDir: SortDirection =
+      dirParam === "asc" || dirParam === "desc"
+        ? dirParam
+        : defaultInboxSortDir(hydratedSort);
+    if (hydratedSort !== "activity" || hydratedDir !== "desc") {
+      setSortState({ key: hydratedSort, dir: hydratedDir });
     }
     const reqParam = sp.get("review_requested");
     if (reqParam === "1" || reqParam === "true") setReviewRequestedOnly(true);
@@ -310,7 +394,7 @@ export function PullsInboxView({
 
   // Reset to page 1 whenever filters change (after URL hydration)
   const prevFilterSigRef = useRef<string | null>(null);
-  const filterSig = `${prState}|${source}|${debouncedQ}|${repoFilter}|${authorFilter}|${reviewRequestedOnly}|${mergeStatusFilter}|${impactFilter}|${confidenceFilter}|${sort}|${pageSize}`;
+  const filterSig = `${prState}|${source}|${debouncedQ}|${repoFilter}|${authorFilter}|${reviewRequestedOnly}|${mergeStatusFilter}|${impactFilter}|${confidenceFilter}|${sort}|${sortDir}|${pageSize}`;
   const isFilterPageResetPending =
     urlReady &&
     prevFilterSigRef.current !== null &&
@@ -346,8 +430,14 @@ export function PullsInboxView({
     else url.searchParams.delete("impact");
     if (confidenceFilter) url.searchParams.set("confidence", confidenceFilter);
     else url.searchParams.delete("confidence");
-    if (sort === "activity") url.searchParams.delete("sort");
-    else url.searchParams.set("sort", sort);
+    if (sort === "activity" && sortDir === "desc") {
+      url.searchParams.delete("sort");
+      url.searchParams.delete("sort_dir");
+    } else {
+      url.searchParams.set("sort", sort);
+      if (sortDir === defaultInboxSortDir(sort)) url.searchParams.delete("sort_dir");
+      else url.searchParams.set("sort_dir", sortDir);
+    }
     if (reviewRequestedOnly) url.searchParams.set("review_requested", "1");
     else url.searchParams.delete("review_requested");
     window.history.replaceState(null, "", url.pathname + url.search);
@@ -363,11 +453,15 @@ export function PullsInboxView({
     impactFilter,
     confidenceFilter,
     sort,
+    sortDir,
     reviewRequestedOnly,
   ]);
 
-  const loadInbox = useCallback(async (opts?: { force?: boolean }) => {
-    if (!urlReady || isFilterPageResetPending) return;
+  const loadInbox = useCallback(async (opts?: { force?: boolean; refreshLive?: boolean }) => {
+    if (!urlReady || isFilterPageResetPending) {
+      if (opts?.refreshLive) onRefreshSettled?.();
+      return;
+    }
     ctrlRef.current?.abort();
     const ctrl = new AbortController();
     ctrlRef.current = ctrl;
@@ -376,6 +470,7 @@ export function PullsInboxView({
       prState === "open" &&
       source === "all" &&
       sort === "activity" &&
+      sortDir === "desc" &&
       page === 1 &&
       pageSize === 20 &&
       !debouncedQ &&
@@ -385,13 +480,18 @@ export function PullsInboxView({
       !mergeStatusFilter &&
       !impactFilter &&
       !confidenceFilter;
-    const DEFAULT_INBOX_KEY =
-      "/api/pulls/inbox|state=open|source=all|sort=activity|page=1|page_size=20";
-    const hasWarmCache = isDefaultQuery && Boolean(getCachedApiEntry<PullsInboxResponse>(DEFAULT_INBOX_KEY));
+    const useDefaultCacheLane = isDefaultQuery && !opts?.force && !opts?.refreshLive;
+    const hasWarmCache = isDefaultQuery && Boolean(getCachedApiEntry<PullsInboxResponse>(DEFAULT_INBOX_CACHE_KEY));
     if (!opts?.force && !hasWarmCache) {
       setLoading(true);
     }
     setError(null);
+    const wantFacets = useDefaultCacheLane || !facetsLoadedRef.current || Boolean(opts?.refreshLive);
+    const wantRecentRuns =
+      useDefaultCacheLane ||
+      !recentRunsLoadedRef.current ||
+      lastRecentRunsSourceRef.current !== source ||
+      Boolean(opts?.force);
     try {
       const sp = new URLSearchParams({
         state: prState,
@@ -400,6 +500,10 @@ export function PullsInboxView({
         page: String(page),
         page_size: String(pageSize),
       });
+      if (sortDir !== "desc") sp.set("sort_dir", sortDir);
+      if (!wantFacets) sp.set("include_facets", "false");
+      if (wantRecentRuns) sp.set("include_recent_runs", "true");
+      if (opts?.refreshLive) sp.set("refresh_live", "true");
       if (debouncedQ) sp.set("q", debouncedQ);
       if (repoFilter) sp.append("repo", repoFilter);
       if (authorFilter) sp.append("author", authorFilter);
@@ -418,31 +522,44 @@ export function PullsInboxView({
         sp.set("confidence_val", val);
       }
 
-      const res =
-        isDefaultQuery && !opts?.force
-          ? await apiFetchCached<PullsInboxResponse>(
-              DEFAULT_INBOX_KEY,
-              `/api/pulls/inbox?${sp.toString()}`
-            )
-          : await apiFetch<PullsInboxResponse>(`/api/pulls/inbox?${sp.toString()}`, {
-              signal: ctrl.signal,
-              timeoutMs: 20_000,
-            });
+      const res = useDefaultCacheLane
+        ? await apiFetchCached<PullsInboxResponse>(
+            DEFAULT_INBOX_CACHE_KEY,
+            `/api/pulls/inbox?${sp.toString()}`
+          )
+        : await apiFetch<PullsInboxResponse>(`/api/pulls/inbox?${sp.toString()}`, {
+            signal: ctrl.signal,
+            timeoutMs: 20_000,
+          });
       if (ctrl.signal.aborted || reqId !== reqIdRef.current) return;
-      if (isDefaultQuery && opts?.force) {
-        setCachedApiData(DEFAULT_INBOX_KEY, res);
+      if (wantFacets) {
+        facetsLoadedRef.current = true;
+        setCachedRepos(res.repos || []);
+        setCachedAuthors(res.authors || []);
+      }
+      if (Array.isArray(res.recent_runs)) {
+        recentRunsLoadedRef.current = true;
+        lastRecentRunsSourceRef.current = source;
+      }
+      if (isDefaultQuery && (opts?.force || opts?.refreshLive)) {
+        setCachedApiData(DEFAULT_INBOX_CACHE_KEY, {
+          ...res,
+          repos: wantFacets ? res.repos : cachedReposRef.current,
+          authors: wantFacets ? res.authors : cachedAuthorsRef.current,
+        });
       }
       setData(res);
-      if (res.page !== page) {
-        setPage(res.page);
-      }
-      if (res.state !== prState) {
-        onPrStateChange(res.state);
+      if (res.page !== page || res.state !== prState) {
+        skipNextLoadRef.current = true;
+        if (res.page !== page) setPage(res.page);
+        if (res.state !== prState) onPrStateChange(res.state);
       }
       onSyncMeta?.({
         stateCounts: res.state_counts,
         activeJobs: res.active_jobs,
         activeCounts: res.active_counts,
+        recentRuns: res.recent_runs,
+        runsTotal: res.runs_total,
         effectiveBackend: res.effective_backend,
         lastUpdatedAt: new Date().toISOString(),
       });
@@ -453,6 +570,11 @@ export function PullsInboxView({
       if (ctrlRef.current === ctrl) ctrlRef.current = null;
       if (!ctrl.signal.aborted && reqId === reqIdRef.current) {
         setLoading(false);
+        onRefreshSettled?.();
+        if (pendingLiveRefreshRef.current) {
+          pendingLiveRefreshRef.current = false;
+          void loadInboxRef.current({ force: true });
+        }
       }
     }
   }, [
@@ -462,6 +584,7 @@ export function PullsInboxView({
     onPrStateChange,
     source,
     sort,
+    sortDir,
     page,
     pageSize,
     debouncedQ,
@@ -473,14 +596,44 @@ export function PullsInboxView({
     impactFilter,
     confidenceFilter,
     onSyncMeta,
+    onRefreshSettled,
   ]);
 
+  const loadInboxRef = useRef(loadInbox);
+  loadInboxRef.current = loadInbox;
+
+  // Effect 1: Filter/pagination changes abort any previous query and load the new slice.
   useEffect(() => {
-    const isLiveRefresh = refreshToken !== lastRefreshTokenRef.current;
+    if (skipNextLoadRef.current) {
+      skipNextLoadRef.current = false;
+    } else {
+      pendingLiveRefreshRef.current = false;
+      void loadInbox({ force: false, refreshLive: false });
+    }
+    return () => {
+      pendingLiveRefreshRef.current = false;
+      ctrlRef.current?.abort();
+    };
+  }, [loadInbox]);
+
+  // Effect 2: Background SSE/fallback ticks coalesce instead of aborting an in-flight fetch.
+  useEffect(() => {
+    if (refreshToken === lastRefreshTokenRef.current) return;
     lastRefreshTokenRef.current = refreshToken;
-    void loadInbox({ force: isLiveRefresh });
-    return () => ctrlRef.current?.abort();
-  }, [loadInbox, refreshToken]);
+    if (ctrlRef.current !== null) {
+      pendingLiveRefreshRef.current = true;
+      return;
+    }
+    void loadInboxRef.current({ force: true, refreshLive: false });
+  }, [refreshToken]);
+
+  // Effect 3: Explicit manual Refresh always preempts immediately.
+  useEffect(() => {
+    if (manualRefreshToken === lastManualRefreshTokenRef.current) return;
+    lastManualRefreshTokenRef.current = manualRefreshToken;
+    pendingLiveRefreshRef.current = false;
+    void loadInboxRef.current({ force: true, refreshLive: true });
+  }, [manualRefreshToken]);
 
   const hasActiveFilters = Boolean(
     queryText.trim() ||
@@ -505,15 +658,15 @@ export function PullsInboxView({
   };
 
   const repoOptions = useMemo(() => {
-    const base = data?.repos || [];
+    const base = cachedRepos.length > 0 ? cachedRepos : data?.repos || [];
     if (repoFilter && !base.includes(repoFilter)) return [repoFilter, ...base];
     return base;
-  }, [data?.repos, repoFilter]);
+  }, [cachedRepos, data?.repos, repoFilter]);
   const authorOptions = useMemo(() => {
-    const base = data?.authors || [];
+    const base = cachedAuthors.length > 0 ? cachedAuthors : data?.authors || [];
     if (authorFilter && !base.includes(authorFilter)) return [authorFilter, ...base];
     return base;
-  }, [data?.authors, authorFilter]);
+  }, [cachedAuthors, data?.authors, authorFilter]);
 
   const quickChips: Array<{
     key: string;
@@ -575,6 +728,18 @@ export function PullsInboxView({
       onClick: () => onPrStateChange(prState === "closed" ? "open" : "closed"),
     },
   ];
+
+  const toggleSort = useCallback((key: InboxSortOption) => {
+    setSortState((prev) =>
+      prev.key === key
+        ? { key, dir: prev.dir === "desc" ? "asc" : "desc" }
+        : { key, dir: defaultInboxSortDir(key) }
+    );
+  }, []);
+
+  const timeSortKey: "activity" | "created" = sort === "created" ? "created" : "activity";
+  const isTimeColSorted = sort === "activity" || sort === "created";
+  const timeColLabel = sort === "created" ? "Opened" : "Updated";
 
   const items: PullInboxItem[] = data?.items || [];
   const sectionTitle =
@@ -680,13 +845,44 @@ export function PullsInboxView({
             wrapperClassName="w-[152px]"
             onChange={(e) => setConfidenceFilter(e.target.value)}
           />
-          <Select
-            aria-label="Sort pull requests"
-            value={sort}
-            options={SORT_OPTIONS}
-            wrapperClassName="w-[180px]"
-            onChange={(e) => setSort(e.target.value as InboxSortOption)}
-          />
+          <div className="flex items-center gap-1.5">
+            <Select
+              aria-label="Sort pull requests"
+              value={sort}
+              options={SORT_OPTIONS}
+              wrapperClassName="w-[180px]"
+              onChange={(e) => {
+                const next = e.target.value as InboxSortOption;
+                setSortState({ key: next, dir: defaultInboxSortDir(next) });
+              }}
+            />
+            <button
+              type="button"
+              onClick={() =>
+                setSortState((prev) => ({
+                  ...prev,
+                  dir: prev.dir === "desc" ? "asc" : "desc",
+                }))
+              }
+              aria-label={
+                sortDir === "desc"
+                  ? "Sort descending — click to switch to ascending"
+                  : "Sort ascending — click to switch to descending"
+              }
+              title={
+                sortDir === "desc"
+                  ? "Sorted descending — click for ascending"
+                  : "Sorted ascending — click for descending"
+              }
+              className={buttonIconCls}
+            >
+              {sortDir === "desc" ? (
+                <ArrowDown className="h-3.5 w-3.5" />
+              ) : (
+                <ArrowUp className="h-3.5 w-3.5" />
+              )}
+            </button>
+          </div>
         </div>
 
         {/* Suggested quick-filter chips */}
@@ -729,23 +925,71 @@ export function PullsInboxView({
         />
       )}
 
+      {data?.truncated && (
+        <div className="border-b border-[var(--border-hairline)] bg-[var(--p1-soft)] px-6 py-2 text-[12px] text-[var(--p1)]">
+          Showing results from the 1,500 most recently updated pull requests matching your repository/author scope. Narrow by repository or author to inspect older pull requests.
+        </div>
+      )}
+
       {loading && !data ? (
         <DashboardSkeleton variant="table" label="Loading pull requests" />
       ) : (
         <div className="overflow-x-auto bg-[var(--bg-surface)]">
-          <table className="w-full min-w-[980px] table-fixed border-collapse text-left text-[13px]">
+          <table className="w-full min-w-[1000px] table-fixed border-collapse text-left text-[13px]">
             <thead>
               <tr className={tableHeaderRowCls}>
-                <th className="py-2.5 pl-6 pr-3">Pull Request</th>
-                <th className="w-[245px] px-3 py-2.5">Merge status</th>
-                <th className="w-[155px] px-3 py-2.5">Review</th>
-                <th className="w-[265px] py-2.5 pl-3 pr-6 text-right">Actions</th>
+                <th
+                  aria-sort={ariaSortValue(sort === "title", sortDir)}
+                  className="py-2.5 pl-6 pr-3"
+                >
+                  <SortHeaderButton
+                    label="Pull Request"
+                    active={sort === "title"}
+                    direction={sortDir}
+                    onClick={() => toggleSort("title")}
+                  />
+                </th>
+                <th
+                  aria-sort={ariaSortValue(sort === "merge_status", sortDir)}
+                  className="w-[195px] px-3 py-2.5"
+                >
+                  <SortHeaderButton
+                    label="Merge status"
+                    active={sort === "merge_status"}
+                    direction={sortDir}
+                    onClick={() => toggleSort("merge_status")}
+                  />
+                </th>
+                <th
+                  aria-sort={ariaSortValue(sort === "confidence", sortDir)}
+                  className="w-[185px] px-3 py-2.5"
+                >
+                  <SortHeaderButton
+                    label="Review"
+                    active={sort === "confidence"}
+                    direction={sortDir}
+                    onClick={() => toggleSort("confidence")}
+                    title="Sort by review confidence score"
+                  />
+                </th>
+                <th
+                  aria-sort={ariaSortValue(isTimeColSorted, sortDir)}
+                  className="w-[105px] px-3 py-2.5 text-right"
+                >
+                  <SortHeaderButton
+                    label={timeColLabel}
+                    active={isTimeColSorted}
+                    direction={sortDir}
+                    onClick={() => toggleSort(timeSortKey)}
+                  />
+                </th>
+                <th className="w-[250px] py-2.5 pl-3 pr-6 text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border-hairline)]">
               {items.length === 0 ? (
                 <tr>
-                  <td colSpan={4} className="p-0">
+                  <td colSpan={5} className="p-0">
                     <EmptyState
                       icon={<GitPullRequest className="h-4 w-4" />}
                       title={`No ${prState === "all" ? "" : `${prState} `}pull requests match the current filters`}
@@ -857,13 +1101,6 @@ export function PullsInboxView({
                               >
                                 {item.pr_author}
                               </a>
-                              <span>·</span>
-                              <span
-                                className="tabular"
-                                title={formatLocalDateTimeFull(item.updated_at)}
-                              >
-                                {formatRelativeTime(item.updated_at)}
-                              </span>
                               {run?.impact_level && (
                                 <>
                                   <span>·</span>
@@ -884,28 +1121,37 @@ export function PullsInboxView({
                       </td>
 
                       <td className="px-3 py-3 align-middle">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <PrMergeStatusBadge status={effectiveMergeStatus} />
-                          {run && run.confidence_score !== null && item.pr_state === "OPEN" && (
-                            <ConfidencePill score={run.confidence_score} />
-                          )}
-                          {run && run.confidence_score !== null && item.pr_state !== "OPEN" && (
-                            <span className="tabular font-mono text-[11px] text-[var(--ink-muted)]">
-                              {run.confidence_score}/5
-                            </span>
-                          )}
-                        </div>
+                        <PrMergeStatusBadge status={effectiveMergeStatus} />
                       </td>
 
                       <td className="px-3 py-3 align-middle">
                         {liveJob ? (
-                          <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent-ink)]">
-                            <Loader2 className="h-3 w-3 animate-spin" />
-                            {liveJob.status === "running" ? "Reviewing…" : "Queued"}
-                          </span>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent-ink)]">
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                              {liveJob.status === "running" ? "Reviewing…" : "Queued"}
+                            </span>
+                            {run && run.confidence_score !== null && (
+                              item.pr_state === "OPEN" ? (
+                                <ConfidencePill score={run.confidence_score} />
+                              ) : (
+                                <span className="tabular font-mono text-[11px] font-medium text-[var(--ink-secondary)]">
+                                  {run.confidence_score}/5
+                                </span>
+                              )
+                            )}
+                          </div>
                         ) : run ? (
                           <div className="space-y-0.5">
                             <div className="flex flex-wrap items-center gap-1.5">
+                              {run.confidence_score !== null &&
+                                (item.pr_state === "OPEN" ? (
+                                  <ConfidencePill score={run.confidence_score} />
+                                ) : (
+                                  <span className="tabular font-mono text-[11px] font-medium text-[var(--ink-secondary)]">
+                                    {run.confidence_score}/5
+                                  </span>
+                                ))}
                               {(agyEnabled || run.source === "bisect") && (
                                 <span
                                   className={`inline-flex rounded px-1.5 py-0.5 text-[10.5px] font-semibold ${
@@ -917,6 +1163,8 @@ export function PullsInboxView({
                                   {run.source}
                                 </span>
                               )}
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5">
                               <span className="tabular font-mono text-[11px] text-[var(--ink-muted)]">
                                 r{run.round_number}
                                 {run.thinking_level ? ` · ${run.thinking_level}` : ""}
@@ -933,6 +1181,16 @@ export function PullsInboxView({
                           </div>
                         ) : (
                           <span className="text-[12px] text-[var(--ink-muted)]">—</span>
+                        )}
+                      </td>
+
+                      <td
+                        className="tabular whitespace-nowrap px-3 py-3 text-right align-middle text-[12px] text-[var(--ink-muted)]"
+                        title={`Updated: ${formatLocalDateTimeFull(item.updated_at)} · Opened: ${formatLocalDateTimeFull(item.created_at)}`}
+                      >
+                        {formatRelativeTime(
+                          sort === "created" ? item.created_at : item.updated_at,
+                          "—"
                         )}
                       </td>
 

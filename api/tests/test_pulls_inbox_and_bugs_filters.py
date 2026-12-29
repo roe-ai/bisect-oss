@@ -679,3 +679,346 @@ def test_pulls_inbox_enforces_strict_multi_org_isolation(monkeypatch: Any) -> No
     assert res_probe.json()["items"] == []
     assert res_probe.json()["repos"] == ["org-b/public-app"]
 
+
+def test_settings_repos_default_sorted_by_last_pushed_or_reviewed() -> None:
+    sf = _make_sf()
+    now = datetime.now(UTC)
+    with sf() as db:
+        # 1. Recently reviewed (older push, newest review -> should rank #1)
+        r_rev = Repo(
+            github_id=1,
+            full_name="acme/zebra-reviewed",
+            name="zebra-reviewed",
+            default_branch="main",
+            pushed_at=now - timedelta(days=5),
+        )
+        # 2. Recently pushed (no reviews -> should rank #2)
+        r_push = Repo(
+            github_id=2,
+            full_name="acme/mid-pushed",
+            name="mid-pushed",
+            default_branch="main",
+            pushed_at=now - timedelta(hours=2),
+        )
+        # 3. Older review only, pushed_at=None -> should rank #3
+        r_old_rev = Repo(
+            github_id=3,
+            full_name="acme/alpha-old-review",
+            name="alpha-old-review",
+            default_branch="main",
+            pushed_at=None,
+        )
+        # 4 & 5. Never pushed or reviewed -> should rank last, alphabetically
+        r_idle_b = Repo(
+            github_id=4,
+            full_name="acme/beta-idle",
+            name="beta-idle",
+            default_branch="main",
+            pushed_at=None,
+        )
+        r_idle_a = Repo(
+            github_id=5,
+            full_name="acme/aardvark-idle",
+            name="aardvark-idle",
+            default_branch="main",
+            pushed_at=None,
+        )
+        db.add_all([r_rev, r_push, r_old_rev, r_idle_b, r_idle_a])
+        db.flush()
+
+        db.add_all(
+            [
+                BotReviewRun(
+                    repo_id=r_rev.id,
+                    pr_number=10,
+                    source="bisect",
+                    backend="gemini-api",
+                    status="completed",
+                    started_at=now - timedelta(minutes=15),
+                ),
+                BotReviewRun(
+                    repo_id=r_old_rev.id,
+                    pr_number=2,
+                    source="bisect",
+                    backend="gemini-api",
+                    status="completed",
+                    started_at=now - timedelta(days=3),
+                ),
+            ]
+        )
+        db.commit()
+
+    settings = Settings(_env_file=None, require_auth=False, github_org="acme")
+    client = _make_client(sf, settings)
+
+    expected = [
+        "acme/zebra-reviewed",
+        "acme/mid-pushed",
+        "acme/alpha-old-review",
+        "acme/aardvark-idle",
+        "acme/beta-idle",
+    ]
+    res = client.get("/api/settings/repos?include_kb_costs=false")
+    assert res.status_code == 200
+    items = res.json()["items"]
+    assert [r["full_name"] for r in items] == expected
+
+    by_name = {r["full_name"]: r for r in items}
+    assert by_name["acme/zebra-reviewed"]["pushed_at"] is not None
+    assert by_name["acme/zebra-reviewed"]["last_reviewed_at"] is not None
+    assert (
+        by_name["acme/zebra-reviewed"]["last_activity_at"]
+        == by_name["acme/zebra-reviewed"]["last_reviewed_at"]
+    )
+    assert by_name["acme/mid-pushed"]["last_reviewed_at"] is None
+    assert by_name["acme/mid-pushed"]["last_activity_at"] == by_name["acme/mid-pushed"]["pushed_at"]
+    assert by_name["acme/aardvark-idle"]["last_activity_at"] is None
+
+    # Paginated SQL path must match the exact same ordering.
+    p1 = client.get("/api/settings/repos?include_kb_costs=false&limit=2&offset=0").json()
+    p2 = client.get("/api/settings/repos?include_kb_costs=false&limit=3&offset=2").json()
+    assert [r["full_name"] for r in p1["items"] + p2["items"]] == expected
+
+
+def test_pulls_inbox_and_runs_multi_column_sorting() -> None:
+    reset_pr_context_cache()
+    sf = _make_sf()
+    now = datetime.now(UTC)
+    with sf() as db:
+        repo_a = Repo(github_id=11, full_name="acme/alpha", name="alpha", default_branch="main")
+        repo_b = Repo(github_id=12, full_name="acme/zeta", name="zeta", default_branch="main")
+        db.add_all([repo_a, repo_b])
+        db.flush()
+
+        # PR 1: ready_to_merge, score 5, impact medium, 0 open findings, small diff (15 lines), title "Charlie fix"
+        pr1 = PullRequest(
+            github_id=201,
+            repo_id=repo_a.id,
+            number=1,
+            title="Charlie fix",
+            state="OPEN",
+            author_login="carol",
+            head_sha="1" * 40,
+            additions=10,
+            deletions=5,
+            mergeable="MERGEABLE",
+            merge_state_status="CLEAN",
+            checks_state="SUCCESS",
+            github_context_synced_at=now,
+            created_at_github=now - timedelta(hours=10),
+            updated_at_github=now - timedelta(minutes=30),
+        )
+        # PR 2: checks_blocking, score 2, impact critical, 2 open findings, huge diff (500 lines), title "Alpha refactor"
+        pr2 = PullRequest(
+            github_id=202,
+            repo_id=repo_b.id,
+            number=2,
+            title="Alpha refactor",
+            state="OPEN",
+            author_login="alice",
+            head_sha="2" * 40,
+            additions=400,
+            deletions=100,
+            mergeable="MERGEABLE",
+            merge_state_status="BLOCKED",
+            checks_state="FAILURE",
+            checks_blocking_count=2,
+            github_context_synced_at=now,
+            created_at_github=now - timedelta(hours=2),
+            updated_at_github=now - timedelta(minutes=5),
+        )
+        # PR 3: draft, unreviewed (null score & null impact), 0 findings, medium diff (80 lines), title "Bravo wip"
+        pr3 = PullRequest(
+            github_id=203,
+            repo_id=repo_a.id,
+            number=3,
+            title="Bravo wip",
+            state="OPEN",
+            is_draft=True,
+            author_login="bob",
+            head_sha="3" * 40,
+            additions=50,
+            deletions=30,
+            github_context_synced_at=now,
+            created_at_github=now - timedelta(hours=6),
+            updated_at_github=now - timedelta(minutes=15),
+        )
+        db.add_all([pr1, pr2, pr3])
+        db.flush()
+
+        # Run 1 (PR #1): bisect, score 5, round 1, 0 findings, low effort, 80% cache, 10s, $0.10
+        run1 = BotReviewRun(
+            repo_id=repo_a.id,
+            pull_request_id=pr1.id,
+            pr_number=1,
+            pr_author_login="carol",
+            head_sha="1" * 40,
+            source="bisect",
+            backend="gemini-api",
+            round_number=1,
+            status="completed",
+            confidence_score=5,
+            impact_level="medium",
+            thinking_level="low",
+            turns_used=4,
+            prompt_tokens=1000,
+            cached_tokens=800,
+            cost_usd=0.10,
+            latency_ms=10_000,
+            started_at=now - timedelta(minutes=30),
+        )
+        # Run 2 (PR #2): bisect, score 2, round 3, 2 findings, xhigh effort, 25% cache, 45s, $0.80
+        run2 = BotReviewRun(
+            repo_id=repo_b.id,
+            pull_request_id=pr2.id,
+            pr_number=2,
+            pr_author_login="alice",
+            head_sha="2" * 40,
+            source="bisect",
+            backend="agy",
+            round_number=3,
+            status="completed",
+            confidence_score=2,
+            impact_level="critical",
+            thinking_level="xhigh",
+            turns_used=12,
+            prompt_tokens=2000,
+            cached_tokens=500,
+            cost_usd=0.80,
+            latency_ms=45_000,
+            started_at=now - timedelta(minutes=5),
+        )
+        # Run 3 (PR #1, older): greptile, null score, round 2, 1 finding, no effort/cache/cost/latency
+        run3 = BotReviewRun(
+            repo_id=repo_a.id,
+            pull_request_id=pr1.id,
+            pr_number=1,
+            pr_author_login="",
+            head_sha="1" * 40,
+            source="greptile",
+            backend="greptile",
+            round_number=2,
+            status="completed",
+            confidence_score=None,
+            impact_level=None,
+            thinking_level=None,
+            turns_used=0,
+            prompt_tokens=0,
+            cached_tokens=0,
+            cost_usd=0.0,
+            latency_ms=None,
+            started_at=now - timedelta(minutes=60),
+        )
+        db.add_all([run1, run2, run3])
+        db.flush()
+
+        db.add_all(
+            [
+                BotFinding(
+                    run_id=run2.id,
+                    repo_id=repo_b.id,
+                    pull_request_id=pr2.id,
+                    pr_number=2,
+                    source="bisect",
+                    severity="P1",
+                    path="a.py",
+                    title="Bug A",
+                    body="Detail A",
+                    status="open",
+                    fingerprint="sort-fp-1",
+                    created_at_github=now - timedelta(minutes=5),
+                ),
+                BotFinding(
+                    run_id=run2.id,
+                    repo_id=repo_b.id,
+                    pull_request_id=pr2.id,
+                    pr_number=2,
+                    source="bisect",
+                    severity="P1",
+                    path="b.py",
+                    title="Bug B",
+                    body="Detail B",
+                    status="open",
+                    fingerprint="sort-fp-2",
+                    created_at_github=now - timedelta(minutes=5),
+                ),
+                BotFinding(
+                    run_id=run3.id,
+                    repo_id=repo_a.id,
+                    pull_request_id=pr1.id,
+                    pr_number=1,
+                    source="greptile",
+                    severity="P2",
+                    path="c.py",
+                    title="Old nit",
+                    body="Detail C",
+                    status="addressed",
+                    fingerprint="sort-fp-3",
+                    created_at_github=now - timedelta(minutes=60),
+                ),
+            ]
+        )
+        db.commit()
+        r1_id, r2_id, r3_id = run1.id, run2.id, run3.id
+
+    settings = Settings(_env_file=None, require_auth=False, github_org="acme")
+    client = _make_client(sf, settings)
+
+    def _inbox_nums(sort: str, sort_dir: str = "desc") -> list[int]:
+        r = client.get(
+            "/api/pulls/inbox",
+            params={"state": "open", "sort": sort, "sort_dir": sort_dir, "refresh_live": "false"},
+        )
+        assert r.status_code == 200, r.text
+        return [item["pr_number"] for item in r.json()["items"]]
+
+    # Inbox SQL-pushed sorts (both directions)
+    assert _inbox_nums("activity", "desc") == [2, 3, 1]
+    assert _inbox_nums("activity", "asc") == [1, 3, 2]
+    assert _inbox_nums("created", "desc") == [2, 3, 1]
+    assert _inbox_nums("created", "asc") == [1, 3, 2]
+    assert _inbox_nums("title", "asc") == [2, 3, 1]
+    assert _inbox_nums("title", "desc") == [1, 3, 2]
+    assert _inbox_nums("size", "desc") == [2, 3, 1]
+    assert _inbox_nums("size", "asc") == [1, 3, 2]
+
+    # Inbox post-hydration sorts (nulls last for confidence & impact)
+    assert _inbox_nums("confidence", "desc") == [1, 2, 3]
+    assert _inbox_nums("confidence", "asc") == [2, 1, 3]
+    assert _inbox_nums("impact", "desc") == [2, 1, 3]
+    assert _inbox_nums("impact", "asc") == [1, 2, 3]
+    assert _inbox_nums("merge_status", "desc") == [1, 2, 3]
+    assert _inbox_nums("merge_status", "asc") == [3, 2, 1]
+    assert _inbox_nums("findings", "desc") == [2, 3, 1]
+    assert _inbox_nums("findings", "asc") == [3, 1, 2]
+
+    def _run_ids(sort_by: str, sort_dir: str = "desc") -> list[int]:
+        r = client.get("/api/pulls", params={"sort_by": sort_by, "sort_dir": sort_dir})
+        assert r.status_code == 200, r.text
+        return [item["id"] for item in r.json()["items"]]
+
+    # Review runs table sorting across every column (both directions, nulls/greptile last where appropriate)
+    assert _run_ids("started_at", "desc") == [r2_id, r1_id, r3_id]
+    assert _run_ids("started_at", "asc") == [r3_id, r1_id, r2_id]
+    assert _run_ids("pr", "asc") == [r1_id, r3_id, r2_id]
+    assert _run_ids("pr", "desc") == [r2_id, r3_id, r1_id]
+    assert _run_ids("confidence_score", "desc") == [r1_id, r2_id, r3_id]
+    assert _run_ids("confidence_score", "asc") == [r2_id, r1_id, r3_id]
+    assert _run_ids("round_number", "desc") == [r2_id, r3_id, r1_id]
+    assert _run_ids("round_number", "asc") == [r1_id, r3_id, r2_id]
+    assert _run_ids("findings_count", "desc") == [r2_id, r3_id, r1_id]
+    assert _run_ids("findings_count", "asc") == [r1_id, r3_id, r2_id]
+    assert _run_ids("pr_author", "asc") == [r2_id, r1_id, r3_id]
+    assert _run_ids("pr_author", "desc") == [r1_id, r2_id, r3_id]
+    assert _run_ids("reviewer", "asc") == [r2_id, r1_id, r3_id]
+    assert _run_ids("reviewer", "desc") == [r3_id, r1_id, r2_id]
+    assert _run_ids("effort", "desc") == [r2_id, r1_id, r3_id]
+    assert _run_ids("effort", "asc") == [r1_id, r2_id, r3_id]
+    assert _run_ids("cache_hit_pct", "desc") == [r1_id, r2_id, r3_id]
+    assert _run_ids("cache_hit_pct", "asc") == [r2_id, r1_id, r3_id]
+    assert _run_ids("latency_ms", "desc") == [r2_id, r1_id, r3_id]
+    assert _run_ids("latency_ms", "asc") == [r1_id, r2_id, r3_id]
+    assert _run_ids("cost", "desc") == [r2_id, r1_id, r3_id]
+    assert _run_ids("cost", "asc") == [r1_id, r2_id, r3_id]
+
+

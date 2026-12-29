@@ -11,7 +11,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { type FormEvent, useCallback, useEffect, useMemo, useState } from "react";
+import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { useAuth } from "@/components/auth-context";
 import { DashboardSkeleton } from "@/components/loading";
@@ -28,6 +28,7 @@ import {
   inputLgCls,
   PageHeader,
   PageTabs,
+  Pagination,
   ReadOnlyPill,
   SearchInput,
   Select,
@@ -46,6 +47,7 @@ import {
   apiFetchCached,
   formatPct,
   getCachedApiEntry,
+  invalidateApiCache,
   shortRepo,
 } from "@/lib/api";
 import type {
@@ -53,9 +55,9 @@ import type {
   RepoClusterItem,
   RepoClusterSuggestion,
   RepoInstructionFileItem,
-  RepoSetting,
   RuleItem,
   RulesListResponse,
+  RulesRepoOption,
 } from "@/lib/types";
 
 type RulesTab = "custom" | "repo_files" | "learnings" | "clusters";
@@ -109,8 +111,16 @@ export default function RulesPage() {
   const [search, setSearch] = useState("");
   const [scopeFilter, setScopeFilter] = useState<string>("all");
   const [kindFilter, setKindFilter] = useState<string>("all");
+  const [rulesPage, setRulesPage] = useState(1);
+  const [repoFilesPage, setRepoFilesPage] = useState(1);
+  const [learningsPage, setLearningsPage] = useState(1);
+  const [clustersPage, setClustersPage] = useState(1);
+  const RULES_PAGE_SIZE = 25;
+  const CARDS_PAGE_SIZE = 15;
 
-  const [repos, setRepos] = useState<RepoSetting[]>([]);
+  const [repos, setRepos] = useState<RulesRepoOption[]>(
+    () => initialRulesCache?.repositories || []
+  );
   const [adding, setAdding] = useState(false);
   const [scope, setScope] = useState<"repository" | "organization">("repository");
   const [repoId, setRepoId] = useState<string>("");
@@ -137,10 +147,19 @@ export default function RulesPage() {
   const [rulesError, setRulesError] = useState<string | null>(null);
 
   // Cross-repo clusters state
-  const [clusters, setClusters] = useState<RepoClusterItem[]>([]);
-  const [clusterSuggestions, setClusterSuggestions] = useState<RepoClusterSuggestion[]>([]);
-  const [loadingClusters, setLoadingClusters] = useState(true);
-  const [clustersLoaded, setClustersLoaded] = useState(false);
+  const initialClustersCache =
+    getCachedApiEntry<{ items: RepoClusterItem[]; suggestions: RepoClusterSuggestion[] }>(
+      "/api/clusters"
+    )?.data ?? null;
+  const [clusters, setClusters] = useState<RepoClusterItem[]>(
+    () => initialClustersCache?.items || []
+  );
+  const [clusterSuggestions, setClusterSuggestions] = useState<RepoClusterSuggestion[]>(
+    () => initialClustersCache?.suggestions || []
+  );
+  const [loadingClusters, setLoadingClusters] = useState(false);
+  const [clustersLoaded, setClustersLoaded] = useState(() => Boolean(initialClustersCache));
+  const clustersRevalidatedRef = useRef(false);
   const [clustersError, setClustersError] = useState<string | null>(null);
   const [clusterFormOpen, setClusterFormOpen] = useState(false);
   const [editingClusterId, setEditingClusterId] = useState<number | null>(null);
@@ -154,10 +173,23 @@ export default function RulesPage() {
   const [creatingSuggestionKey, setCreatingSuggestionKey] = useState<string | null>(null);
   const [dismissingSuggestionKey, setDismissingSuggestionKey] = useState<string | null>(null);
 
-  const reloadClusters = useCallback(() => {
-    setLoadingClusters(true);
+  const reloadClusters = useCallback((opts?: { force?: boolean }) => {
+    const cached = getCachedApiEntry<{
+      items: RepoClusterItem[];
+      suggestions: RepoClusterSuggestion[];
+    }>("/api/clusters");
+    if (opts?.force) {
+      invalidateApiCache("/api/clusters");
+    }
+    if (opts?.force || !cached) {
+      setLoadingClusters(true);
+    }
     setClustersError(null);
-    apiFetch<{ items: RepoClusterItem[]; suggestions: RepoClusterSuggestion[] }>("/api/clusters")
+    apiFetchCached<{ items: RepoClusterItem[]; suggestions: RepoClusterSuggestion[] }>(
+      "/api/clusters",
+      "/api/clusters",
+      { freshMs: 30_000, force: opts?.force }
+    )
       .then((res) => {
         setClusters(res.items || []);
         setClusterSuggestions(res.suggestions || []);
@@ -174,39 +206,43 @@ export default function RulesPage() {
       });
   }, []);
 
-  const reload = useCallback(
-    (opts?: { force?: boolean }) => {
-      if (opts?.force || !getCachedApiEntry<RulesListResponse>("/api/rules")) {
-        setLoadingRules(true);
-      }
-      setRulesError(null);
-      apiFetchCached<RulesListResponse>("/api/rules", "/api/rules", {
-        freshMs: 30_000,
-        force: opts?.force,
-      })
-        .then((res) => {
-          setRules(res.items || []);
-          setRepoFiles(res.repo_instruction_files || []);
-          setLearnings(res.learnings || []);
-          if (
-            res.github_rule_creation_policy === "admins" ||
-            res.github_rule_creation_policy === "org_members"
-          ) {
-            setTeachPolicy(res.github_rule_creation_policy);
+  const reload = useCallback((opts?: { force?: boolean }) => {
+    if (opts?.force || !getCachedApiEntry<RulesListResponse>("/api/rules")) {
+      setLoadingRules(true);
+    }
+    setRulesError(null);
+    apiFetchCached<RulesListResponse>("/api/rules", "/api/rules", {
+      freshMs: 30_000,
+      force: opts?.force,
+    })
+      .then((res) => {
+        setRules(res.items || []);
+        setRepoFiles(res.repo_instruction_files || []);
+        setLearnings(res.learnings || []);
+        if (Array.isArray(res.repositories)) {
+          setRepos(res.repositories);
+          if (res.repositories[0]) {
+            setRepoId((prev) => prev || String(res.repositories![0].id));
+          } else {
+            setScope("organization");
           }
-          setRulesLoaded(true);
-          setRulesError(null);
-        })
-        .catch((err) => {
-          setRulesError(err instanceof ApiError ? err.detail : "Could not load rules.");
-        })
-        .finally(() => {
-          setLoadingRules(false);
-        });
-      reloadClusters();
-    },
-    [reloadClusters]
-  );
+        }
+        if (
+          res.github_rule_creation_policy === "admins" ||
+          res.github_rule_creation_policy === "org_members"
+        ) {
+          setTeachPolicy(res.github_rule_creation_policy);
+        }
+        setRulesLoaded(true);
+        setRulesError(null);
+      })
+      .catch((err) => {
+        setRulesError(err instanceof ApiError ? err.detail : "Could not load rules.");
+      })
+      .finally(() => {
+        setLoadingRules(false);
+      });
+  }, []);
 
   const selectTab = (next: RulesTab) => {
     setTab(next);
@@ -231,6 +267,13 @@ export default function RulesPage() {
   }, [refreshAuth, reload]);
 
   useEffect(() => {
+    if (tab === "clusters" && !clustersRevalidatedRef.current) {
+      clustersRevalidatedRef.current = true;
+      reloadClusters();
+    }
+  }, [tab, reloadClusters]);
+
+  useEffect(() => {
     if (!canEditSettings) {
       setAdding(false);
       setEditingId(null);
@@ -238,21 +281,15 @@ export default function RulesPage() {
       setClusterFormOpen(false);
       setEditingClusterId(null);
       setConfirmDeleteClusterId(null);
-      return;
     }
-    apiFetchCached<{ items: RepoSetting[] }>("/api/settings/repos", "/api/settings/repos", {
-      freshMs: 30_000,
-    })
-      .then((res) => {
-        setRepos(res.items);
-        if (res.items[0]) {
-          setRepoId((prev) => prev || String(res.items[0].id));
-        } else {
-          setScope("organization");
-        }
-      })
-      .catch(() => {});
   }, [canEditSettings]);
+
+  useEffect(() => {
+    setRulesPage(1);
+    setRepoFilesPage(1);
+    setLearningsPage(1);
+    setClustersPage(1);
+  }, [search, scopeFilter, kindFilter]);
 
   const handleForbidden = (err: unknown) => {
     if (err instanceof ApiError && err.status === 403) {
@@ -647,6 +684,26 @@ export default function RulesPage() {
       .filter((doc) => doc.entries.length > 0);
   }, [learnings, search]);
 
+  const pagedRules = useMemo(() => {
+    const safe = Math.min(rulesPage, Math.max(1, Math.ceil(filteredRules.length / RULES_PAGE_SIZE)));
+    return filteredRules.slice((safe - 1) * RULES_PAGE_SIZE, safe * RULES_PAGE_SIZE);
+  }, [filteredRules, rulesPage]);
+
+  const pagedRepoFiles = useMemo(() => {
+    const safe = Math.min(repoFilesPage, Math.max(1, Math.ceil(filteredRepoFiles.length / RULES_PAGE_SIZE)));
+    return filteredRepoFiles.slice((safe - 1) * RULES_PAGE_SIZE, safe * RULES_PAGE_SIZE);
+  }, [filteredRepoFiles, repoFilesPage]);
+
+  const pagedLearnings = useMemo(() => {
+    const safe = Math.min(learningsPage, Math.max(1, Math.ceil(filteredLearnings.length / CARDS_PAGE_SIZE)));
+    return filteredLearnings.slice((safe - 1) * CARDS_PAGE_SIZE, safe * CARDS_PAGE_SIZE);
+  }, [filteredLearnings, learningsPage]);
+
+  const pagedClusters = useMemo(() => {
+    const safe = Math.min(clustersPage, Math.max(1, Math.ceil(filteredClusters.length / CARDS_PAGE_SIZE)));
+    return filteredClusters.slice((safe - 1) * CARDS_PAGE_SIZE, safe * CARDS_PAGE_SIZE);
+  }, [filteredClusters, clustersPage]);
+
   const adminTeams = auth?.admin_teams || [];
   const readOnlyLabel =
     adminTeams.length > 0 ? "View only · Admins can edit" : "View only · Org admins can edit";
@@ -989,7 +1046,7 @@ export default function RulesPage() {
                       </td>
                     </tr>
                   )}
-                  {filteredRules.map((r) => {
+                  {pagedRules.map((r) => {
                     const noisy =
                       r.uses >= 5 && r.addressed_rate_pct !== null && r.addressed_rate_pct < 25;
                     const isEditing = canEditSettings && editingId === r.id;
@@ -1203,6 +1260,15 @@ export default function RulesPage() {
                   })}
                 </tbody>
               </table>
+              {filteredRules.length > RULES_PAGE_SIZE && (
+                <Pagination
+                  page={rulesPage}
+                  pageSize={RULES_PAGE_SIZE}
+                  total={filteredRules.length}
+                  itemLabel="rules"
+                  onPageChange={setRulesPage}
+                />
+              )}
             </div>
           )}
         </>
@@ -1272,7 +1338,7 @@ export default function RulesPage() {
                       </td>
                     </tr>
                   )}
-                  {filteredRepoFiles.map((item) => (
+                  {pagedRepoFiles.map((item) => (
                     <tr key={`${item.repository}:${item.path}`} className={tableRowHoverCls}>
                       <td className="whitespace-nowrap py-3 pl-6 pr-3 font-mono text-[12.5px] text-[var(--ink-primary)]">
                         {shortRepo(item.repository)}
@@ -1307,6 +1373,15 @@ export default function RulesPage() {
                   ))}
                 </tbody>
               </table>
+              {filteredRepoFiles.length > RULES_PAGE_SIZE && (
+                <Pagination
+                  page={repoFilesPage}
+                  pageSize={RULES_PAGE_SIZE}
+                  total={filteredRepoFiles.length}
+                  itemLabel="files"
+                  onPageChange={setRepoFilesPage}
+                />
+              )}
             </div>
           )}
         </>
@@ -1361,7 +1436,7 @@ export default function RulesPage() {
                   }
                 />
               )}
-              {filteredLearnings.map((doc) => (
+              {pagedLearnings.map((doc) => (
                 <section key={`${doc.repository}:${doc.path}`} className="px-6 py-5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
@@ -1407,6 +1482,15 @@ export default function RulesPage() {
                   </ul>
                 </section>
               ))}
+              {filteredLearnings.length > CARDS_PAGE_SIZE && (
+                <Pagination
+                  page={learningsPage}
+                  pageSize={CARDS_PAGE_SIZE}
+                  total={filteredLearnings.length}
+                  itemLabel="learning docs"
+                  onPageChange={setLearningsPage}
+                />
+              )}
             </div>
           )}
         </>
@@ -1674,7 +1758,7 @@ export default function RulesPage() {
                         </td>
                       </tr>
                     )}
-                    {filteredClusters.map((c) => {
+                    {pagedClusters.map((c) => {
                       const confirming = canEditSettings && confirmDeleteClusterId === c.id;
                       return (
                         <tr key={c.id} className={tableRowHoverCls}>
@@ -1767,6 +1851,15 @@ export default function RulesPage() {
                     })}
                   </tbody>
                 </table>
+                {filteredClusters.length > CARDS_PAGE_SIZE && (
+                  <Pagination
+                    page={clustersPage}
+                    pageSize={CARDS_PAGE_SIZE}
+                    total={filteredClusters.length}
+                    itemLabel="clusters"
+                    onPageChange={setClustersPage}
+                  />
+                )}
               </div>
             )}
           </div>
